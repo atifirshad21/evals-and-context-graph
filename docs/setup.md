@@ -35,10 +35,10 @@ Set `LANGSMITH_API_KEY` and `LANGCHAIN_TRACING_V2=true` in `.env` to trace every
 
 ## Local development without Supabase
 
-Tests spin up an embedded Postgres through `pgserver`, so `uv run pytest` works with no `DATABASE_URL`. To run the CLI against a local database instead of Supabase, start pgserver once:
+Tests spin up an embedded Postgres through `pgserver`, so `uv run pytest` works with no `DATABASE_URL`. To run the CLI against a local database instead of Supabase:
 
 ```bash
-uv run python -c "import pgserver; s = pgserver.get_server('.pgdata'); print(s.get_uri())"
+uv run python scripts/localdb.py
 ```
 
-and put the printed URI in `.env` as `DATABASE_URL`.
+This starts an embedded Postgres with its data in `~/.relay-pgdata` (outside the repo, because pgserver cannot handle the space in this folder's name), leaves it running, and prints the URI to put in `.env` as `DATABASE_URL`. Re-run it after a reboot. Stop it with `uv run python scripts/localdb.py stop`. When you move to Supabase, change `DATABASE_URL` and run `relay migrate` again.
