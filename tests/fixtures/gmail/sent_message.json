@@ -1,0 +1,42 @@
+{
+  "id": "m-sent",
+  "threadId": "t-sent",
+  "labelIds": [
+    "SENT"
+  ],
+  "snippet": "Thanks, will do",
+  "historyId": "9000",
+  "internalDate": "1709802000000",
+  "sizeEstimate": 1234,
+  "payload": {
+    "partId": "0",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Me <ME@example.test>"
+      },
+      {
+        "name": "To",
+        "value": "Carol <carol@example.test>"
+      },
+      {
+        "name": "Subject",
+        "value": "=?UTF-8?B?UmU6IENhZsOpIG1lZXRpbmc=?="
+      },
+      {
+        "name": "Date",
+        "value": "Thu, 07 Mar 2024 09:00:00 -0500"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"utf-8\""
+      }
+    ],
+    "body": {
+      "size": 17,
+      "data": "VGhhbmtzLCB3aWxsIGRvLgo"
+    }
+  }
+}

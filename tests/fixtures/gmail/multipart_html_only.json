@@ -1,0 +1,54 @@
+{
+  "id": "m-html",
+  "threadId": "t-html",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "Hello & welcome",
+  "historyId": "9000",
+  "internalDate": "1709629200000",
+  "sizeEstimate": 1234,
+  "payload": {
+    "partId": "0",
+    "mimeType": "multipart/alternative",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "news@example.test"
+      },
+      {
+        "name": "To",
+        "value": "me@example.test"
+      },
+      {
+        "name": "Subject",
+        "value": "Newsletter"
+      },
+      {
+        "name": "Date",
+        "value": "Tue, 05 Mar 2024 09:00:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0.0",
+        "mimeType": "text/html",
+        "filename": "",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "text/html; charset=\"utf-8\""
+          }
+        ],
+        "body": {
+          "size": 207,
+          "data": "PGh0bWw-PGhlYWQ-PHRpdGxlPmlnbm9yZWQ8L3RpdGxlPjxzdHlsZT5we2NvbG9yOnJlZH08L3N0eWxlPjwvaGVhZD48Ym9keT48cD5IZWxsbyAmYW1wOyB3ZWxjb21lPC9wPjxkaXY-TGluZSB0d288YnI-TGluZSB0aHJlZTwvZGl2Pjx1bD48bGk-b25lPC9saT48bGk-dHdvPC9saT48L3VsPjxzY3JpcHQ-YWxlcnQoJ3gnKTwvc2NyaXB0PjwvYm9keT48L2h0bWw-"
+        }
+      }
+    ]
+  }
+}

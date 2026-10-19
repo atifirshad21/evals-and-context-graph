@@ -1,0 +1,112 @@
+{
+  "id": "m-nested",
+  "threadId": "t-nested",
+  "labelIds": [
+    "INBOX",
+    "IMPORTANT"
+  ],
+  "snippet": "See attached",
+  "historyId": "9000",
+  "internalDate": "1709715600000",
+  "sizeEstimate": 1234,
+  "payload": {
+    "partId": "0",
+    "mimeType": "multipart/mixed",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Bob <bob@example.test>"
+      },
+      {
+        "name": "To",
+        "value": "me@example.test"
+      },
+      {
+        "name": "Subject",
+        "value": "Contract"
+      },
+      {
+        "name": "Date",
+        "value": "Wed, 06 Mar 2024 09:00:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0.0",
+        "mimeType": "multipart/related",
+        "filename": "",
+        "headers": [],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0.0.0",
+            "mimeType": "multipart/alternative",
+            "filename": "",
+            "headers": [],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0.0.0.0",
+                "mimeType": "text/plain",
+                "filename": "",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=\"utf-8\""
+                  }
+                ],
+                "body": {
+                  "size": 33,
+                  "data": "UGxlYXNlIHNlZSB0aGUgYXR0YWNoZWQgY29udHJhY3Qu"
+                }
+              },
+              {
+                "partId": "0.0.0.1",
+                "mimeType": "text/html",
+                "filename": "",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=\"utf-8\""
+                  }
+                ],
+                "body": {
+                  "size": 47,
+                  "data": "PHA-UGxlYXNlIHNlZSB0aGUgPGI-YXR0YWNoZWQ8L2I-IGNvbnRyYWN0LjwvcD4"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "partId": "0.1",
+        "mimeType": "application/pdf",
+        "filename": "contract.pdf",
+        "headers": [],
+        "body": {
+          "attachmentId": "ATT123",
+          "size": 48213
+        }
+      },
+      {
+        "partId": "0.2",
+        "mimeType": "text/plain",
+        "filename": "notes.txt",
+        "headers": [],
+        "body": {
+          "size": 5,
+          "data": "U0VDUkVUIEFUVEFDSE1FTlQgVEVYVA"
+        }
+      }
+    ]
+  }
+}

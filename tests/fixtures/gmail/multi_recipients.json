@@ -1,0 +1,46 @@
+{
+  "id": "m-multi",
+  "threadId": "t-multi",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "Team update",
+  "historyId": "9000",
+  "internalDate": "1709888400000",
+  "sizeEstimate": 1234,
+  "payload": {
+    "partId": "0",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "\"Dana, The Boss\" <Dana@Example.TEST>"
+      },
+      {
+        "name": "To",
+        "value": "Me <me@example.test>, \"Smith, John\" <JOHN.Smith@Example.test>, plain@example.test"
+      },
+      {
+        "name": "Cc",
+        "value": "Erin <erin@example.test>, Frank <frank@example.test>, erin@example.test"
+      },
+      {
+        "name": "Subject",
+        "value": "Team update"
+      },
+      {
+        "name": "Date",
+        "value": "Fri, 08 Mar 2024 09:00:00 +0000"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"utf-8\""
+      }
+    ],
+    "body": {
+      "size": 17,
+      "data": "VGVhbSB1cGRhdGUgYm9keS4"
+    }
+  }
+}

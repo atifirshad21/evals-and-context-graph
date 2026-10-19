@@ -6,8 +6,10 @@ import typer
 from psycopg import sql
 
 from relay import db
+from relay.gmail.cli import app as gmail_app
 
 app = typer.Typer(help="Relay: email triage and drafting with an append-only context graph.")
+app.add_typer(gmail_app, name="gmail", help="Gmail accounts and sync.")
 
 
 @app.command()
