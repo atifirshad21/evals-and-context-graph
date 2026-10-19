@@ -6,6 +6,9 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+from google.auth.exceptions import RefreshError
+
 from relay import repo
 from relay.gmail.sync import (
     DEFAULT_SINCE_DAYS,
@@ -19,6 +22,10 @@ from relay.models import Account
 FIXTURES = Path(__file__).parent / "fixtures" / "gmail"
 ME = "me@example.test"
 THREE = json.loads((FIXTURES / "thread_three.json").read_text())
+WITH_DRAFT = json.loads((FIXTURES / "thread_with_draft.json").read_text())
+CALENDAR = json.loads((FIXTURES / "calendar_invite.json").read_text())
+FUTURE_DATE = "Sun, 01 Jan 2090 00:00:00 +0000"
+FIRST_SYNC = datetime(2024, 3, 5, 12, 0, tzinfo=UTC)
 NEWEST = datetime(2024, 3, 5, 10, 0, tzinfo=UTC)  # newest message in thread_three
 
 
@@ -160,37 +167,154 @@ def test_first_sync_uses_default_window_and_user_query(conn):
     assert report.query == client.queries[0]
 
 
-def test_incremental_window_after_first_sync(conn):
-    sync_account(conn, ME, client=FakeClient({"t-three": THREE}))
+def watermark(conn, email: str = ME):
+    return conn.execute(
+        "select sync_watermark, last_full_sync_at from accounts where email = %s", (email,)
+    ).fetchone()
 
-    now = datetime(2024, 3, 15, 10, 0, tzinfo=UTC)  # 10 days after the newest message
+
+def test_drafts_are_not_stored(conn):
+    report = sync_account(conn, ME, client=FakeClient({"t-draft": WITH_DRAFT}))
+    assert report.errors == []
+    assert report.messages_inserted == 1
+    ids = [r[0] for r in conn.execute("select provider_message_id from messages")]
+    assert ids == ["m-d1"]
+    assert count(conn, "messages") == 1
+    outbound = conn.execute("select count(*) from messages where direction = 'outbound'")
+    assert outbound.fetchone()[0] == 0  # the draft was not mistaken for sent mail
+
+
+def test_thread_holding_only_drafts_stores_nothing(conn):
+    only = json.loads(json.dumps(WITH_DRAFT))
+    only["messages"] = only["messages"][1:]
+    report = sync_account(conn, ME, client=FakeClient({"t-draft": only}))
+    assert report.errors == []
+    assert (count(conn, "threads"), count(conn, "messages")) == (0, 0)
+
+
+def test_calendar_invite_is_stored_with_mime_types(conn):
+    sync_account(conn, ME, client=FakeClient({"t-cal": {"id": "t-cal", "messages": [CALENDAR]}}))
+    mime_types = conn.execute("select raw->'mime_types' from messages").fetchone()[0]
+    assert "text/calendar" in mime_types
+
+
+def test_first_sync_sets_watermark_and_full_sync_time(conn):
+    sync_account(conn, ME, client=FakeClient({"t-three": THREE}), now=FIRST_SYNC)
+    assert watermark(conn) == (FIRST_SYNC, FIRST_SYNC)
+
+
+def test_incremental_window_comes_from_the_watermark(conn):
+    sync_account(conn, ME, client=FakeClient({"t-three": THREE}), now=FIRST_SYNC)
+
+    now = datetime(2024, 3, 15, 12, 0, tzinfo=UTC)  # 10 days after the watermark
     client = FakeClient({"t-three": THREE})
-    sync_account(conn, ME, client=client, now=now)
+    report = sync_account(conn, ME, client=client, now=now)
     assert client.queries == [f"newer_than:{10 + INCREMENTAL_SLACK_DAYS}d"]
+    assert report.watermark_advanced
+    assert watermark(conn) == (now, FIRST_SYNC)  # incremental leaves last_full_sync_at alone
 
     client = FakeClient({})
     sync_account(conn, ME, client=client, now=now, full=True)
     assert client.queries == [f"newer_than:{DEFAULT_SINCE_DAYS}d"]
+    assert watermark(conn) == (now, now)  # a full sync refreshes both
 
     client = FakeClient({})
     sync_account(conn, ME, client=client, now=now, since_days=30, query="is:unread")
     assert client.queries == ["newer_than:30d is:unread"]  # explicit --days wins
 
 
+def test_future_dated_message_does_not_pin_the_window(conn):
+    """Sender-controlled dates must not influence the incremental window."""
+    future = json.loads(json.dumps(THREE))
+    for m in future["messages"]:
+        m["payload"]["headers"] = [
+            h if h["name"] != "Date" else {"name": "Date", "value": FUTURE_DATE}
+            for h in m["payload"]["headers"]
+        ]
+    sync_account(conn, ME, client=FakeClient({"t-three": future}), now=FIRST_SYNC)
+
+    client = FakeClient({})
+    sync_account(conn, ME, client=client, now=datetime(2024, 3, 15, 12, 0, tzinfo=UTC))
+    assert client.queries == [f"newer_than:{10 + INCREMENTAL_SLACK_DAYS}d"]
+
+
+def test_failed_thread_leaves_watermark_and_next_run_retries_it(conn):
+    flaky = FakeClient({"t-three": THREE, "t-bad": RuntimeError("boom")})
+    report = sync_account(conn, ME, client=flaky, now=FIRST_SYNC)
+    assert len(report.errors) == 1
+    assert not report.watermark_advanced
+    assert watermark(conn) == (None, None)
+
+    # Next run: still no watermark, so it covers the full window again and
+    # picks up the thread that failed.
+    healed = FakeClient({"t-three": THREE, "t-bad": json.loads(json.dumps(WITH_DRAFT))})
+    later = datetime(2024, 3, 6, 12, 0, tzinfo=UTC)
+    report = sync_account(conn, ME, client=healed, now=later)
+    assert healed.queries == [f"newer_than:{DEFAULT_SINCE_DAYS}d"]
+    assert report.errors == []
+    assert report.threads_synced == 2
+    assert watermark(conn) == (later, later)
+
+
+def test_failure_after_a_good_sync_keeps_the_old_watermark(conn):
+    sync_account(conn, ME, client=FakeClient({"t-three": THREE}), now=FIRST_SYNC)
+
+    now = datetime(2024, 3, 15, 12, 0, tzinfo=UTC)
+    report = sync_account(conn, ME, client=FakeClient({"t-bad": RuntimeError("boom")}), now=now)
+    assert report.errors
+    assert watermark(conn) == (FIRST_SYNC, FIRST_SYNC)
+
+    client = FakeClient({"t-three": THREE})
+    sync_account(conn, ME, client=client, now=now)  # same range as the failed run
+    assert client.queries == [f"newer_than:{10 + INCREMENTAL_SLACK_DAYS}d"]
+
+
+def test_crash_mid_sync_does_not_advance_the_watermark(conn):
+    class Crashing(FakeClient):
+        def list_thread_ids(self, query, max_pages=None):
+            yield "t-three"
+            raise ConnectionError("network died after the first page")
+
+    with pytest.raises(ConnectionError):
+        sync_account(conn, ME, client=Crashing({"t-three": THREE}), now=FIRST_SYNC)
+    assert count(conn, "messages") == 3  # the first page was kept
+    assert watermark(conn) == (None, None)
+
+
+def test_partial_runs_do_not_advance_the_watermark(conn):
+    """A filtered query, a page cap or a short --days did not cover the whole window."""
+    for kwargs in ({"query": "from:alice"}, {"max_pages": 1}, {"since_days": 7}):
+        client = FakeClient({"t-three": THREE})
+        report = sync_account(conn, ME, client=client, now=FIRST_SYNC, **kwargs)
+        assert not report.watermark_advanced
+        assert watermark(conn) == (None, None)
+
+    # but an explicit window at least as long as the automatic one is fine
+    sync_account(conn, ME, client=FakeClient({}), now=FIRST_SYNC, since_days=365)
+    assert watermark(conn) == (FIRST_SYNC, FIRST_SYNC)
+
+
+def test_refresh_error_aborts_the_sync_and_keeps_the_watermark(conn):
+    client = FakeClient({"t-three": RefreshError("invalid_grant")})
+    with pytest.raises(RefreshError):
+        sync_account(conn, ME, client=client, now=FIRST_SYNC)
+    assert watermark(conn) == (None, None)
+
+
 def test_incremental_is_per_account(conn):
-    sync_account(conn, ME, client=FakeClient({"t-three": THREE}))
+    sync_account(conn, ME, client=FakeClient({"t-three": THREE}), now=FIRST_SYNC)
     other = FakeClient({})
     sync_account(conn, "other@example.test", client=other, now=datetime(2024, 3, 15, tzinfo=UTC))
-    assert other.queries == [f"newer_than:{DEFAULT_SINCE_DAYS}d"]  # no mail yet for this account
+    assert other.queries == [f"newer_than:{DEFAULT_SINCE_DAYS}d"]  # no watermark for this account
 
 
 def test_resolve_since_days_and_build_query():
     now = datetime(2024, 3, 15, 12, 0, tzinfo=UTC)
     assert resolve_since_days(None, None, False, now) == DEFAULT_SINCE_DAYS
-    assert resolve_since_days(NEWEST, None, False, now) == 10 + INCREMENTAL_SLACK_DAYS
-    assert resolve_since_days(NEWEST, None, True, now) == DEFAULT_SINCE_DAYS
-    assert resolve_since_days(NEWEST, 7, False, now) == 7
-    # a newest message "in the future" (clock skew) never yields a negative window
+    assert resolve_since_days(FIRST_SYNC, None, False, now) == 10 + INCREMENTAL_SLACK_DAYS
+    assert resolve_since_days(FIRST_SYNC, None, True, now) == DEFAULT_SINCE_DAYS
+    assert resolve_since_days(FIRST_SYNC, 7, False, now) == 7
+    # a watermark "in the future" (clock skew) never yields a negative window
     assert resolve_since_days(datetime(2024, 4, 1, tzinfo=UTC), None, False, now) == (
         INCREMENTAL_SLACK_DAYS
     )

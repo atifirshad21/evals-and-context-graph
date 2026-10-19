@@ -7,7 +7,6 @@ the first match wins.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -28,22 +27,42 @@ _INVITE_SUBJECT_PREFIXES = (
     "declined:",
     "tentatively accepted:",
 )
-_CALENDAR_MIME_MARKERS = ("text/calendar", "application/ics")
+_CALENDAR_MIME_TYPES = frozenset({"text/calendar", "application/ics"})
+
+# Gmail refreshes `labels` on every sync, so a stored message carries today's
+# IMPORTANT / STARRED / user labels, which record what the user did later. Only
+# labels that exist when a message arrives may reach the rules or the model.
+_ARRIVAL_LABELS = frozenset({"INBOX", "SENT", "DRAFT", "SPAM", "TRASH"})
+_ARRIVAL_LABEL_PREFIX = "CATEGORY_"
 
 RULE_PROMO_LABEL = "rule:promo_label"
 RULE_AUTOMATED_SENDER = "rule:automated_sender"
 RULE_LIST_UNSUBSCRIBE = "rule:list_unsubscribe"
 RULE_CALENDAR = "rule:calendar"
 RULE_UPDATES_UNKNOWN = "rule:updates_unknown_sender"
-RULES_VERSION = "triage-rules-v1"
+RULES_VERSION = "triage-rules-v2"
+
+
+def arrival_labels(labels: list[str] | None) -> list[str]:
+    """The labels Gmail applies on arrival (CATEGORY_*, INBOX, SENT, DRAFT, SPAM, TRASH).
+
+    Everything else (IMPORTANT, STARRED, user labels, UNREAD...) can reflect later
+    user behaviour, so it is dropped to keep replayed history free of future leakage.
+    """
+    return [
+        label
+        for label in labels or []
+        if label.startswith(_ARRIVAL_LABEL_PREFIX) or label in _ARRIVAL_LABELS
+    ]
 
 
 @dataclass(frozen=True)
 class TriageContext:
     """Facts about the message that the rules (and the prompt) need.
 
-    `subject` is carried here because `messages` has no subject column: it comes
-    from the thread row (falling back to the Subject header in `raw`).
+    `subject` is the thread subject. `messages` has no subject column, so the
+    message's own Subject header in `raw` is preferred (see `subject_of`) and this
+    is only the fallback when the header is absent.
     """
 
     sender_known: bool = False
@@ -92,21 +111,29 @@ def raw_headers(raw: dict[str, Any] | None) -> dict[str, str]:
 
 
 def subject_of(msg: Message, ctx: TriageContext) -> str:
-    return (ctx.subject or raw_headers(msg.raw).get("subject") or "").strip()
+    """The message's own Subject header, else the thread subject.
+
+    The thread subject is the first message's, so using it would classify a reply
+    in an "Invitation:" thread as calendar traffic.
+    """
+    return (raw_headers(msg.raw).get("subject") or ctx.subject or "").strip()
 
 
-def _has_calendar_hint(raw: dict[str, Any] | None) -> bool:
-    if not raw:
+def _has_calendar_part(raw: dict[str, Any] | None) -> bool:
+    """True when `raw["mime_types"]` (every part MIME type, from Gmail sync) has a calendar part."""
+    if not isinstance(raw, dict):
         return False
-    try:
-        blob = json.dumps(raw, default=str).lower()
-    except (TypeError, ValueError):  # pragma: no cover - defensive
+    mime_types = raw.get("mime_types")
+    if not isinstance(mime_types, list):
         return False
-    return any(marker in blob for marker in _CALENDAR_MIME_MARKERS)
+    return any(
+        isinstance(item, str) and item.split(";", 1)[0].strip().lower() in _CALENDAR_MIME_TYPES
+        for item in mime_types
+    )
 
 
 def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
-    labels = set(msg.labels or [])
+    labels = set(arrival_labels(msg.labels))
 
     # 1. Gmail already filed it as promotions / social / forums.
     hit = sorted(labels & PROMO_LABELS)
@@ -132,7 +159,8 @@ def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
                 RULE_LIST_UNSUBSCRIBE,
             )
 
-    # 3. Calendar traffic: worth knowing, nothing to reply to.
+    # 3. Calendar traffic: worth knowing, nothing to reply to. Not gated on a known
+    #    sender: an invite from a known person is still a notify.
     subject = subject_of(msg, ctx)
     lowered = subject.lower()
     if any(lowered.startswith(prefix) for prefix in _INVITE_SUBJECT_PREFIXES):
@@ -141,7 +169,7 @@ def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
             f'Subject "{subject[:60]}" is a calendar invitation or response.',
             RULE_CALENDAR,
         )
-    if _has_calendar_hint(msg.raw):
+    if _has_calendar_part(msg.raw):
         return RuleResult(
             "notify", "Message carries a calendar (text/calendar) part.", RULE_CALENDAR
         )

@@ -9,9 +9,9 @@ from typing import Literal
 from pydantic import BaseModel
 
 from relay.models import Message
-from relay.triage.rules import TriageContext, subject_of
+from relay.triage.rules import TriageContext, arrival_labels, subject_of
 
-PROMPT_VERSION = "triage-v1"
+PROMPT_VERSION = "triage-v2"
 
 BODY_CHAR_LIMIT = 4_000
 THREAD_CONTEXT_MESSAGES = 5
@@ -106,7 +106,7 @@ From: {msg.from_email or "unknown"}
 To: {", ".join(msg.to_emails or []) or "unknown"}
 Subject: {subject_of(msg, ctx) or "(no subject)"}
 Date: {_fmt_date(msg.sent_at)}
-Gmail labels: {", ".join(msg.labels or []) or "none"}
+Gmail labels: {", ".join(arrival_labels(msg.labels)) or "none"}
 
 {body or "(empty body)"}
 </message>

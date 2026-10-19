@@ -12,10 +12,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import psycopg
+import psycopg.errors
 
 from relay import repo
 from relay.models import TriageDecision
-from relay.triage.context import account_id_for, is_known_sender
+from relay.triage.context import account_id_for, is_known_sender, not_draft_sql
 
 SILENCE_RULE_ID = "rule:silence"
 SILENCE_VERSION = "triage-silence-v1"
@@ -50,8 +51,10 @@ def find_followup_candidates(
     cutoff = now - timedelta(days=silence_days)
 
     # Last message of each thread, kept only if it is the user's own and old enough.
+    # Drafts are not sent mail, so they can neither be "the user spoke last" nor
+    # hide the user's real last message.
     rows = conn.execute(
-        """
+        f"""
         select last.id, last.thread_id, t.subject, last.sent_at,
                exists (
                    select 1 from triage_decisions td
@@ -61,6 +64,7 @@ def find_followup_candidates(
             select distinct on (m.thread_id) m.id, m.thread_id, m.direction, m.sent_at
             from messages m
             where m.account_id = %s
+              and {not_draft_sql("m")}
             order by m.thread_id, m.sent_at desc nulls last, m.id desc
         ) last
         join threads t on t.id = last.thread_id
@@ -99,30 +103,34 @@ def find_followup_candidates(
             thread_message_ids = [
                 str(r[0])
                 for r in conn.execute(
-                    "select id from messages where thread_id = %s "
-                    "order by sent_at nulls last, id",
+                    f"select m.id from messages m where m.thread_id = %s "
+                    f"and {not_draft_sql('m')} order by m.sent_at nulls last, m.id",
                     (thread_id,),
                 ).fetchall()
             ]
-            cand.decision = repo.insert_triage_decision(
-                conn,
-                TriageDecision(
-                    message_id=message_id,
-                    account_id=account_id,
-                    label="draft_followup",
-                    reason=(
-                        f"No reply for {days} days after the user's last message "
-                        f"in a thread with a known person (threshold {silence_days} days)."
-                    ),
-                    confidence=1.0,
-                    model=SILENCE_RULE_ID,
-                    prompt_version=SILENCE_VERSION,
-                    trajectory={
-                        "messages_read": thread_message_ids,
-                        "rule": SILENCE_RULE_ID,
-                        "ctx": {"silence_days": silence_days, "days_silent": days},
-                    },
+            event = TriageDecision(
+                message_id=message_id,
+                account_id=account_id,
+                label="draft_followup",
+                reason=(
+                    f"No reply for {days} days after the user's last message "
+                    f"in a thread with a known person (threshold {silence_days} days)."
                 ),
+                confidence=1.0,
+                model=SILENCE_RULE_ID,
+                prompt_version=SILENCE_VERSION,
+                trajectory={
+                    "messages_read": thread_message_ids,
+                    "rule": SILENCE_RULE_ID,
+                    "ctx": {"silence_days": silence_days, "days_silent": days},
+                },
             )
+            try:
+                # Savepoint: a unique violation (a concurrent run logged the same
+                # follow-up first) must not poison the caller's transaction.
+                with conn.transaction():
+                    cand.decision = repo.insert_triage_decision(conn, event)
+            except psycopg.errors.UniqueViolation:
+                cand.already_recorded = True
         candidates.append(cand)
     return candidates

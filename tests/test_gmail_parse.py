@@ -116,21 +116,81 @@ def test_thread_of_three():
     assert messages[2].to_emails == [ME, "bob@example.test"]
 
 
-def test_date_falls_back_to_internal_date():
+def test_internal_date_is_preferred_over_the_date_header():
     message = load("plain_text.json")
+    # A sender can claim any Date; Gmail's internalDate is what we trust.
+    message["payload"]["headers"] = [
+        h if h["name"] != "Date" else {"name": "Date", "value": "Sun, 01 Jan 2090 00:00:00 +0000"}
+        for h in message["payload"]["headers"]
+    ]
+    thread, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
+    assert m.sent_at == datetime.fromtimestamp(1709542800, tz=UTC)
+    assert thread.last_message_at == m.sent_at
+
+
+def test_date_header_is_only_a_fallback_for_missing_internal_date():
+    message = load("plain_text.json")
+    message.pop("internalDate")
+    _, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
+    assert m.sent_at == datetime(2024, 3, 4, 9, 0, tzinfo=UTC)
+
+    message["internalDate"] = "not-a-number"  # unusable: fall back too
+    _, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
+    assert m.sent_at == datetime(2024, 3, 4, 9, 0, tzinfo=UTC)
+
     message["payload"]["headers"] = [
         h for h in message["payload"]["headers"] if h["name"] != "Date"
     ]
     _, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
-    assert m.sent_at == datetime.fromtimestamp(1709542800, tz=UTC)
+    assert m.sent_at is None
 
     message["payload"]["headers"].append({"name": "Date", "value": "not a date at all"})
     _, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
-    assert m.sent_at == datetime.fromtimestamp(1709542800, tz=UTC)
-
-    message.pop("internalDate")
-    _, [m] = parse_thread({"id": "t", "messages": [message]}, ME)
     assert m.sent_at is None
+
+
+def test_drafts_are_skipped_entirely():
+    thread, messages = parse_thread(load("thread_with_draft.json"), ME)
+    assert [m.provider_message_id for m in messages] == ["m-d1"]
+    assert messages[0].direction == "inbound"
+    # the draft's subject and date do not leak into the thread
+    assert thread.subject == "Proposal"
+    assert thread.last_message_at == datetime(2024, 3, 4, 9, 0, tzinfo=UTC)
+
+    only_drafts = load("thread_with_draft.json")
+    only_drafts["messages"] = only_drafts["messages"][1:]
+    thread, messages = parse_thread(only_drafts, ME)
+    assert messages == []
+    assert thread.subject is None and thread.last_message_at is None
+
+
+def test_calendar_invite_exposes_mime_types():
+    _, m = parse_single("calendar_invite.json")
+    assert m.raw["mime_types"] == [
+        "multipart/mixed",
+        "multipart/alternative",
+        "text/plain",
+        "text/html",
+        "text/calendar",
+        "application/ics",
+    ]
+    assert "text/calendar" in m.raw["mime_types"]
+    assert m.body_text == "You have been invited: Intro call"  # the .ics is not body text
+    assert "VCALENDAR" not in json.dumps(m.raw)
+
+
+def test_mime_types_are_distinct_and_cover_single_part_messages():
+    _, m = parse_single("plain_text.json")
+    assert m.raw["mime_types"] == ["text/plain"]
+    _, m = parse_single("nested_attachment.json")
+    assert m.raw["mime_types"] == [
+        "multipart/mixed",
+        "multipart/related",
+        "multipart/alternative",
+        "text/plain",  # two text/plain parts, listed once
+        "text/html",
+        "application/pdf",
+    ]
 
 
 def test_body_is_truncated():
@@ -165,7 +225,7 @@ def test_raw_keeps_headers_and_ids_but_no_body():
         _, m = parse_single(name)
         assert original == before  # parsing does not mutate its input
         assert set(m.raw) == {
-            "id", "threadId", "labelIds", "historyId", "internalDate", "headers"
+            "id", "threadId", "labelIds", "historyId", "internalDate", "headers", "mime_types"
         }  # fmt: skip
         assert m.raw["id"] == original["id"]
         assert m.raw["threadId"] == original["threadId"]

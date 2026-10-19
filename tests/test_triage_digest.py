@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
 
 from relay import repo
@@ -148,3 +149,81 @@ def test_existing_miss_row_is_not_duplicated(conn, account):
     repo.insert_triage_miss(conn, TriageMiss(message_id=msg.id, detected_via="digest_flag"))
     assert detect_misses(conn, account.email) == 0
     assert len(miss_rows(conn)) == 1
+
+
+def test_notified_thanks_then_new_question_then_reply_is_not_a_miss(conn, account):
+    thanks = add(conn, account, "t1", "m1", "inbound", ago(5), body_text="thanks!")
+    question = add(conn, account, "t1", "m2", "inbound", ago(4), body_text="Can you send it?")
+    add(conn, account, "t1", "m3", "outbound", ago(3))
+    decide(conn, account, thanks, "notify")
+    decide(conn, account, question, "draft_reply")  # the agent handled the real ask
+
+    assert detect_misses(conn, account.email) == 0
+    assert miss_rows(conn) == []
+
+
+def test_only_the_latest_inbound_before_the_reply_is_blamed(conn, account):
+    thanks = add(conn, account, "t1", "m1", "inbound", ago(5))
+    question = add(conn, account, "t1", "m2", "inbound", ago(4))
+    add(conn, account, "t1", "m3", "outbound", ago(3))
+    decide(conn, account, thanks, "notify")
+    decide(conn, account, question, "ignore")  # this one was wrongly skipped
+
+    assert detect_misses(conn, account.email) == 1
+    assert miss_rows(conn) == [(question.id, "manual_reply")]
+
+
+def test_each_reply_blames_the_inbound_it_answered(conn, account):
+    first = add(conn, account, "t1", "m1", "inbound", ago(8))
+    add(conn, account, "t1", "m2", "outbound", ago(7))
+    second = add(conn, account, "t1", "m3", "inbound", ago(6))
+    add(conn, account, "t1", "m4", "outbound", ago(5))
+    decide(conn, account, first, "ignore")
+    decide(conn, account, second, "notify")
+    assert detect_misses(conn, account.email) == 2
+
+
+def test_reply_must_come_within_fourteen_days(conn, account):
+    late = add(conn, account, "t1", "m1", "inbound", ago(40))
+    add(conn, account, "t1", "m2", "outbound", ago(40 - 15))
+    timely = add(conn, account, "t2", "m3", "inbound", ago(40))
+    add(conn, account, "t2", "m4", "outbound", ago(40 - 13))
+    decide(conn, account, late, "ignore")
+    decide(conn, account, timely, "ignore")
+
+    assert detect_misses(conn, account.email) == 1
+    assert miss_rows(conn) == [(timely.id, "manual_reply")]
+
+
+def test_a_reply_to_a_later_message_can_still_blame_an_earlier_skip_if_nothing_intervenes(
+    conn, account
+):
+    # The only inbound before the reply is the skipped one, however long ago it was
+    # (within the window): it is the message the reply answered.
+    msg = add(conn, account, "t1", "m1", "inbound", ago(13))
+    add(conn, account, "t1", "m2", "outbound", ago(1))
+    decide(conn, account, msg, "notify")
+    assert detect_misses(conn, account.email) == 1
+
+
+def test_concurrent_run_logging_the_same_miss_is_treated_as_already_exists(
+    conn, fresh_db, account, monkeypatch
+):
+    msg = add(conn, account, "t1", "m1", "inbound", ago(3))
+    add(conn, account, "t1", "m2", "outbound", ago(2))
+    decide(conn, account, msg, "ignore")
+
+    real_insert = repo.insert_triage_miss
+
+    def racing_insert(c, event):
+        # Another process commits the miss between our check and our insert.
+        with psycopg.connect(fresh_db[1], autocommit=True) as other:
+            real_insert(other, TriageMiss(message_id=event.message_id, detected_via="digest_flag"))
+        return real_insert(c, event)
+
+    monkeypatch.setattr("relay.triage.digest.repo.insert_triage_miss", racing_insert)
+
+    with conn.transaction():  # an outer transaction must survive the violation
+        assert detect_misses(conn, account.email) == 0
+        assert conn.execute("select count(*) from triage_misses").fetchone()[0] == 1
+    assert miss_rows(conn) == [(msg.id, "digest_flag")]

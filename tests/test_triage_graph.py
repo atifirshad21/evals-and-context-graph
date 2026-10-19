@@ -5,11 +5,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import anthropic
+import pydantic
 import pytest
 
 from relay import repo
 from relay.models import Account, Message, Thread
-from relay.triage.graph import build_graph, triage_message, triage_pending
+from relay.triage.backfill import evaluate
+from relay.triage.graph import build_graph, pending_message_ids, triage_message, triage_pending
 from relay.triage.model import TRIAGE_MODEL, AnthropicTriageModel, TriageModelError
 from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput
 
@@ -263,6 +265,7 @@ def test_anthropic_model_uses_haiku_structured_output_without_network():
     kw = client.messages.kwargs
     assert kw["model"] == TRIAGE_MODEL == "claude-haiku-5-5"
     assert kw["output_format"] is TriageOutput
+    assert kw["max_tokens"] == 4096  # thinking tokens count against it
     assert kw["system"] == "sys"
     assert kw["messages"] == [{"role": "user", "content": "usr"}]
     assert model.model_name == "claude-haiku-5-5"
@@ -291,3 +294,173 @@ def test_api_error_from_model_is_skipped_in_pending(conn, account):
 
     add_message(conn, account, "t1", "m1", "inbound", ago(1))
     assert triage_pending(conn, account.email, model=Exploding()) == []
+
+
+# --- arrival-time labels only -------------------------------------------------
+
+
+def test_prompt_shows_only_arrival_time_labels(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        labels=["INBOX", "CATEGORY_PERSONAL", "IMPORTANT", "STARRED", "Label_9", "UNREAD"],
+    )
+    stub = StubModel()
+    triage_message(conn, msg.id, model=stub, dry_run=True)
+    assert "Gmail labels: INBOX, CATEGORY_PERSONAL\n" in stub.calls[0].user
+    for later in ("IMPORTANT", "STARRED", "Label_9", "UNREAD"):
+        assert later not in stub.calls[0].user
+
+
+# --- model failures: refusal, truncation, API errors --------------------------
+
+
+class _ScriptedSDKMessages:
+    """Stands in for `client.messages`: `parse` consults a per-call script."""
+
+    def __init__(self, script):
+        self.script = script  # callable(kwargs) -> response, or raises
+        self.calls = 0
+
+    def parse(self, **kwargs):
+        self.calls += 1
+        return self.script(kwargs)
+
+
+class _ScriptedSDKClient:
+    def __init__(self, script):
+        self.messages = _ScriptedSDKMessages(script)
+
+
+def _validation_error() -> pydantic.ValidationError:
+    try:
+        TriageOutput.model_validate_json("I can't help with that.")
+    except pydantic.ValidationError as exc:
+        return exc
+    raise AssertionError("expected a ValidationError")
+
+
+def _truncated_json_error() -> pydantic.ValidationError:
+    try:
+        TriageOutput.model_validate_json('{"label": "notify", "reason": "Receipt fr')
+    except pydantic.ValidationError as exc:
+        return exc
+    raise AssertionError("expected a ValidationError")
+
+
+def test_refusal_text_that_fails_validation_becomes_triage_model_error():
+    def refuse(kwargs):
+        raise _validation_error()
+
+    model = AnthropicTriageModel(client=_ScriptedSDKClient(refuse))
+    with pytest.raises(TriageModelError, match="refusal or truncated"):
+        model.invoke(PromptPayload(system="s", user="u"))
+
+
+def test_output_cut_off_at_max_tokens_becomes_triage_model_error():
+    def truncated(kwargs):
+        raise _truncated_json_error()
+
+    model = AnthropicTriageModel(client=_ScriptedSDKClient(truncated))
+    with pytest.raises(TriageModelError):
+        model.invoke(PromptPayload(system="s", user="u"))
+
+
+def test_sdk_api_errors_become_triage_model_error():
+    def boom(kwargs):
+        raise anthropic.APIConnectionError(request=None)  # type: ignore[arg-type]
+
+    model = AnthropicTriageModel(client=_ScriptedSDKClient(boom))
+    with pytest.raises(TriageModelError, match="APIConnectionError"):
+        model.invoke(PromptPayload(system="s", user="u"))
+
+
+def _refuses_marker(marker):
+    """SDK script that refuses prompts containing `marker` and classifies the rest."""
+
+    def script(kwargs):
+        if marker in kwargs["messages"][0]["content"]:
+            raise _validation_error()
+        return _Resp(TriageOutput(label="notify", reason="Fine.", confidence=0.9))
+
+    return script
+
+
+def test_triage_pending_skips_a_refused_message_and_continues(conn, account):
+    refused = add_message(conn, account, "t1", "m1", "inbound", ago(3), body_text="REFUSE-ME")
+    ok = add_message(conn, account, "t2", "m2", "inbound", ago(2), body_text="fine")
+    client = _ScriptedSDKClient(_refuses_marker("REFUSE-ME"))
+
+    results = triage_pending(conn, account.email, model=AnthropicTriageModel(client=client))
+
+    assert [r.message_id for r in results] == [ok.id]
+    assert client.messages.calls == 2
+    assert decisions(conn) == 1
+    # The refused message stays pending for the next run.
+    assert pending_message_ids(conn, account.email) == [refused.id]
+
+
+def test_evaluate_skips_a_refused_message_and_continues(conn, account):
+    add_message(conn, account, "t1", "m1", "inbound", ago(30), body_text="REFUSE-ME")
+    add_message(conn, account, "t2", "m2", "inbound", ago(31), body_text="fine")
+    client = _ScriptedSDKClient(_refuses_marker("REFUSE-ME"))
+
+    report = evaluate(conn, account.email, model=AnthropicTriageModel(client=client))
+
+    assert (report.total, report.errors) == (1, 1)
+    assert client.messages.calls == 2
+
+
+# --- API key handling ---------------------------------------------------------
+
+
+class _Settings:
+    def __init__(self, key):
+        self.anthropic_api_key = key
+
+
+def test_client_is_built_with_the_key_from_settings_not_the_environment(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr("relay.triage.model.get_settings", lambda: _Settings("sk-from-dotenv"))
+    seen = {}
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
+    client = AnthropicTriageModel().client
+    assert isinstance(client, FakeAnthropic)
+    assert seen == {"api_key": "sk-from-dotenv"}
+
+
+@pytest.mark.parametrize("key", [None, ""])
+def test_missing_api_key_raises_a_clear_triage_model_error(monkeypatch, key):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr("relay.triage.model.get_settings", lambda: _Settings(key))
+    with pytest.raises(TriageModelError, match="ANTHROPIC_API_KEY"):
+        AnthropicTriageModel().invoke(PromptPayload(system="s", user="u"))
+
+
+def test_missing_api_key_skips_messages_instead_of_crashing_the_run(conn, account, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr("relay.triage.model.get_settings", lambda: _Settings(None))
+    add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    assert triage_pending(conn, account.email, model=AnthropicTriageModel()) == []
+
+
+# --- messages without sent_at -------------------------------------------------
+
+
+def test_pending_includes_messages_with_null_sent_at_last(conn, account):
+    dated = add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    undated = add_message(conn, account, "t2", "m2", "inbound", None)
+    old = add_message(conn, account, "t3", "m3", "inbound", ago(30))
+    assert old.id is not None
+    assert pending_message_ids(conn, account.email, since_days=7) == [dated.id, undated.id]
+    results = triage_pending(conn, account.email, since_days=7, model=StubModel(label="notify"))
+    assert [r.message_id for r in results] == [dated.id, undated.id]

@@ -22,6 +22,10 @@ from relay.settings import get_settings
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     # Needed by the later drafting phase; requested now so users authorize once.
+    # WARNING: gmail.compose permits SENDING as well as drafting. The scope does
+    # not enforce "draft only", so no code in this repo may call
+    # `users.messages.send` (or `users.drafts.send`). The no-send guarantee is a
+    # code rule enforced in review.
     "https://www.googleapis.com/auth/gmail.compose",
 ]
 

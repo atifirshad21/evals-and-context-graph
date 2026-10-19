@@ -4,6 +4,12 @@ Each thread is written inside its own transaction (thread row, then its
 messages), so an interrupted sync leaves whole threads, never half of one.
 Re-running is idempotent: `repo.upsert_thread` / `repo.upsert_message` conflict
 on (account_id, provider_*_id).
+
+Incremental windows come from `accounts.sync_watermark`: the start time of the
+last sync that finished with zero errors and covered its whole window. A crash
+or a failed thread leaves the watermark alone, so the next run re-covers the
+same range and retries. The watermark is never derived from message dates,
+which are sender-controlled.
 """
 
 from __future__ import annotations
@@ -13,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 import psycopg
+from google.auth.exceptions import RefreshError
 
 from relay import repo
 from relay.gmail.client import GmailClient
@@ -42,32 +49,51 @@ class SyncReport:
     messages_inserted: int = 0
     messages_updated: int = 0
     errors: list[tuple[str, str]] = field(default_factory=list)  # (thread id, message)
+    watermark_advanced: bool = False
 
 
-def newest_sent_at(conn: psycopg.Connection, account_id) -> datetime | None:
+def get_watermark(conn: psycopg.Connection, account_id) -> datetime | None:
     row = conn.execute(
-        "select max(sent_at) from messages where account_id = %s", (account_id,)
+        "select sync_watermark from accounts where id = %s", (account_id,)
     ).fetchone()
     return row[0] if row else None
 
 
+def record_sync_success(
+    conn: psycopg.Connection, account_id, started_at: datetime, *, full: bool
+) -> None:
+    """Advance the watermark (and, for a full sync, `last_full_sync_at`) to `started_at`.
+
+    `accounts` is a reference table, so a plain UPDATE is allowed here.
+    """
+    conn.execute(
+        """
+        update accounts
+        set sync_watermark = %(at)s,
+            last_full_sync_at = case when %(full)s then %(at)s else last_full_sync_at end
+        where id = %(id)s
+        """,
+        {"at": started_at, "full": full, "id": account_id},
+    )
+
+
 def resolve_since_days(
-    newest: datetime | None,
+    watermark: datetime | None,
     since_days: int | None,
     full: bool,
     now: datetime,
 ) -> int:
     """How many days back to search.
 
-    An explicit `since_days` always wins. Otherwise `full` or an empty account
-    gets the 180 day default, and an account with mail gets the days since its
-    newest message plus a small slack.
+    An explicit `since_days` always wins. Otherwise `full` or an account with no
+    watermark gets the 180 day default, and an account with a watermark gets the
+    days since it plus a small slack.
     """
     if since_days is not None:
         return since_days
-    if full or newest is None:
+    if full or watermark is None:
         return DEFAULT_SINCE_DAYS
-    return max(0, (now - newest).days) + INCREMENTAL_SLACK_DAYS
+    return max(0, (now - watermark).days) + INCREMENTAL_SLACK_DAYS
 
 
 def build_query(since_days: int, query: str = "") -> str:
@@ -87,16 +113,25 @@ def sync_account(
 ) -> SyncReport:
     """Sync one account. Returns counts; per-thread failures go in `report.errors`.
 
-    `since_days=None` means automatic: incremental when the account already has
-    messages (unless `full`), otherwise 180 days.
+    `since_days=None` means automatic: incremental from the account's watermark
+    (unless `full`), and a full 180 days when there is no watermark yet.
+
+    The watermark moves to this sync's start time only when the run had no
+    errors and covered the whole automatic window: no extra `query` filter, no
+    `max_pages` cap, and no explicit `since_days` shorter than the window.
+    Otherwise it is left alone so the next run covers the same range.
+
+    A `RefreshError` (revoked or expired credentials) aborts the sync and
+    propagates; it would otherwise fail every remaining thread identically.
     """
     email = email.strip().lower()
+    started_at = now or datetime.now(UTC)
     account = repo.upsert_account(conn, Account(email=email))
     assert account.id is not None
 
-    days = resolve_since_days(
-        newest_sent_at(conn, account.id), since_days, full, now or datetime.now(UTC)
-    )
+    watermark = get_watermark(conn, account.id)
+    required_days = resolve_since_days(watermark, None, full, started_at)
+    days = since_days if since_days is not None else required_days
     report = SyncReport(email=email, query=build_query(days, query))
     source = client if client is not None else GmailClient.for_account(email)
 
@@ -105,17 +140,26 @@ def sync_account(
         try:
             payload = source.get_thread(thread_id)
             inserted, updated = _store_thread(conn, account, payload)
+        except RefreshError:
+            raise
         except Exception as exc:  # noqa: BLE001 - one bad thread must not stop the sync
             report.errors.append((thread_id, f"{type(exc).__name__}: {exc}"))
             continue
         report.threads_synced += 1
         report.messages_inserted += inserted
         report.messages_updated += updated
+
+    covered_everything = not query.strip() and max_pages is None and days >= required_days
+    if not report.errors and covered_everything:
+        record_sync_success(conn, account.id, started_at, full=full or watermark is None)
+        report.watermark_advanced = True
     return report
 
 
 def _store_thread(conn: psycopg.Connection, account: Account, payload: dict) -> tuple[int, int]:
     thread_data, messages = parse_thread(payload, account.email)
+    if not messages:  # e.g. a thread that only holds drafts: nothing to store
+        return 0, 0
     with conn.transaction():
         thread = repo.upsert_thread(
             conn,

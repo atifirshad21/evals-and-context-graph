@@ -26,7 +26,7 @@ Rules for the orchestrator:
 
 ## Safety rules for any agent working here
 
-- Never send a real email or create a real Gmail draft without Atif's explicit approval in chat.
+- Never send a real email or create a real Gmail draft without Atif's explicit approval in chat. The `gmail.compose` scope technically permits sending; no code in this repo may call `users.messages.send`, and reviewers check for it.
 - Never commit secrets. Keys live in `.env`, which is git-ignored.
 - The database holds other people's emails. Use row-level security, and redact names and addresses in any demo, screenshot or write-up.
 

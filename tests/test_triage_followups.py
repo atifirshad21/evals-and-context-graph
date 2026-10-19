@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
 
 from relay import repo
-from relay.models import Account, Message, Thread
+from relay.models import Account, Message, Thread, TriageDecision
 from relay.triage.followups import find_followup_candidates
 
 NOW = datetime.now(UTC)
@@ -148,3 +149,36 @@ def test_other_accounts_threads_are_ignored(conn, account):
     add(conn, other, "t1", "in1", "inbound", ago(12))
     add(conn, other, "t1", "out1", "outbound", ago(10))
     assert find_followup_candidates(conn, account.email) == []
+
+
+def test_concurrent_run_logging_the_same_followup_is_treated_as_already_recorded(
+    conn, fresh_db, account, monkeypatch
+):
+    make_known(conn, "alice@example.test")
+    add(conn, account, "t1", "in1", "inbound", ago(12))
+    last = add(conn, account, "t1", "out1", "outbound", ago(10))
+
+    real_insert = repo.insert_triage_decision
+
+    def racing_insert(c, event):
+        # Another process commits the same follow-up between our check and our insert.
+        with psycopg.connect(fresh_db[1], autocommit=True) as other:
+            real_insert(
+                other,
+                TriageDecision(
+                    message_id=last.id,
+                    account_id=account.id,
+                    label="draft_followup",
+                    reason="other process",
+                ),
+            )
+        return real_insert(c, event)
+
+    monkeypatch.setattr("relay.triage.followups.repo.insert_triage_decision", racing_insert)
+
+    with conn.transaction():  # an outer transaction must survive the violation
+        found = find_followup_candidates(conn, account.email)
+        assert count_followups(conn) == 1
+    assert len(found) == 1
+    assert found[0].already_recorded and found[0].decision is None
+    assert count_followups(conn) == 1

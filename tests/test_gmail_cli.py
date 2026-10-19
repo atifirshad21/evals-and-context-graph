@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from google.auth.exceptions import RefreshError
 from typer.testing import CliRunner
 
 from relay.gmail import cli
@@ -85,3 +86,45 @@ def test_sync_all_covers_every_account_and_reports_auth_failures(wired, monkeypa
     assert result.exit_code == 1
     assert "a@example.test: query='newer_than:180d'" in result.output
     assert "no token for b@example.test" in result.output
+
+
+def test_sync_all_survives_a_refresh_error_and_still_syncs_the_rest(wired, monkeypatch):
+    for email in ("a@example.test", "b@example.test", "c@example.test"):
+        assert runner.invoke(cli.app, ["sync", "--email", email]).exit_code == 0
+
+    def for_account(c, email):
+        if email == "b@example.test":
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+        return FakeClient({"t-three": THREE})
+
+    monkeypatch.setattr("relay.gmail.sync.GmailClient.for_account", classmethod(for_account))
+    result = runner.invoke(cli.app, ["sync-all", "--full"])
+    assert result.exit_code == 1
+    assert "b@example.test: needs re-authorization, run `relay gmail auth`" in result.output
+    assert "a@example.test: query=" in result.output  # before the failure
+    assert "c@example.test: query=" in result.output  # after it: the loop kept going
+
+
+def test_sync_all_exits_zero_when_every_account_succeeds(wired, monkeypatch):
+    assert runner.invoke(cli.app, ["sync", "--email", "a@example.test"]).exit_code == 0
+    monkeypatch.setattr(
+        "relay.gmail.sync.GmailClient.for_account", classmethod(lambda c, e: FakeClient({}))
+    )
+    assert runner.invoke(cli.app, ["sync-all"]).exit_code == 0
+
+
+def test_sync_command_reports_refresh_error_cleanly(wired, monkeypatch):
+    def for_account(c, email):
+        raise RefreshError("invalid_grant")
+
+    monkeypatch.setattr("relay.gmail.sync.GmailClient.for_account", classmethod(for_account))
+    result = runner.invoke(cli.app, ["sync", "--email", "me@example.test"])
+    assert result.exit_code == 1
+    assert "relay gmail auth" in result.output
+
+
+def test_auth_docs_warn_that_compose_scope_can_send():
+    from relay.gmail import auth
+
+    assert "users.messages.send" in (cli.auth_command.__doc__ or "")
+    assert "SENDING" in (auth.__doc__ or "") + open(auth.__file__).read()

@@ -10,10 +10,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import psycopg
+import psycopg.errors
 
 from relay import repo
 from relay.models import TriageMiss
-from relay.triage.context import account_id_for
+from relay.triage.context import account_id_for, not_draft_sql
+
+MISS_WINDOW_DAYS = 14
 
 # Latest triage decision per message (the log is append-only, so a message can
 # carry several; the newest one is the current verdict).
@@ -60,12 +63,14 @@ def skipped_digest(
 
 
 def detect_misses(conn: psycopg.Connection, account_email: str) -> int:
-    """Log a `manual_reply` miss for each skipped message the user later replied to.
+    """Log a `manual_reply` miss for each skipped message the user then replied to by hand.
 
-    Looks at messages whose latest decision is ignore or notify and where the
-    user sent a message in the same thread after the skipped message arrived.
-    Idempotent: a message that already has a miss row is left alone. Returns the
-    number of new misses.
+    A message M whose latest decision is ignore or notify is a miss only when M is
+    the latest inbound message before some outbound message O in the same thread
+    and O was sent within 14 days after M. So a later question that O answers
+    takes the blame, not the earlier messages it buried. Drafts are not sent mail
+    and never count as O. Idempotent: a message that already has a miss row is
+    left alone. Returns the number of new misses.
     """
     account_id = account_id_for(conn, account_email)
     rows = conn.execute(
@@ -79,15 +84,32 @@ def detect_misses(conn: psycopg.Connection, account_email: str) -> int:
               select 1 from messages o
               where o.thread_id = m.thread_id
                 and o.direction = 'outbound'
+                and {not_draft_sql("o")}
                 and o.sent_at > m.sent_at
+                and o.sent_at <= m.sent_at + make_interval(days => %(window)s)
+                and not exists (
+                    select 1 from messages i
+                    where i.thread_id = m.thread_id
+                      and i.direction = 'inbound'
+                      and i.sent_at > m.sent_at
+                      and i.sent_at < o.sent_at
+                )
           )
           and not exists (select 1 from triage_misses x where x.message_id = d.message_id)
         order by m.sent_at, d.message_id
         """,
-        {"account": account_id},
+        {"account": account_id, "window": MISS_WINDOW_DAYS},
     ).fetchall()
+    logged = 0
     for (message_id,) in rows:
-        repo.insert_triage_miss(
-            conn, TriageMiss(message_id=message_id, detected_via="manual_reply")
-        )
-    return len(rows)
+        try:
+            # Savepoint: a concurrent run may log the same miss first (unique index
+            # on triage_misses.message_id); that is "already exists", not an error.
+            with conn.transaction():
+                repo.insert_triage_miss(
+                    conn, TriageMiss(message_id=message_id, detected_via="manual_reply")
+                )
+        except psycopg.errors.UniqueViolation:
+            continue
+        logged += 1
+    return logged

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 
 import typer
+from google.auth.exceptions import RefreshError
 
 from relay import db
 from relay.gmail import auth, sync
@@ -25,9 +26,18 @@ def _print_report(report: sync.SyncReport) -> None:
         typer.echo(f"  thread {thread_id} failed: {message}", err=True)
 
 
+def _auth_failure_message(email: str, exc: Exception) -> str:
+    return f"{email}: needs re-authorization, run `relay gmail auth` ({exc})"
+
+
 @app.command("auth")
 def auth_command() -> None:
-    """Authorize a Gmail account in the browser and store its token."""
+    """Authorize a Gmail account in the browser and store its token.
+
+    Note: the `gmail.compose` scope requested here permits sending as well as
+    drafting. No code in this repo may call `users.messages.send`; the no-send
+    guarantee is a code rule enforced in review, not by the scope.
+    """
     with db.connect() as conn:
         try:
             account = auth.authorize(conn)
@@ -43,15 +53,19 @@ def accounts() -> None:
     with db.connect() as conn:
         rows = conn.execute(
             """
-            select a.email, a.provider, a.display_name, count(m.id), max(m.sent_at)
+            select a.email, a.provider, a.display_name, count(m.id), max(m.sent_at),
+                   a.sync_watermark
             from accounts a left join messages m on m.account_id = a.id
             group by a.id order by a.email
             """
         ).fetchall()
     if not rows:
         typer.echo("no accounts; run `relay gmail auth`")
-    for email, provider, name, count, newest in rows:
-        typer.echo(f"{email}  {provider}  name={name or '-'}  messages={count}  newest={newest}")
+    for email, provider, name, count, newest, watermark in rows:
+        typer.echo(
+            f"{email}  {provider}  name={name or '-'}  messages={count}  newest={newest}  "
+            f"synced_through={watermark or '-'}"
+        )
 
 
 @app.command("sync")
@@ -67,8 +81,8 @@ def sync_command(
     with db.connect() as conn:
         try:
             report = sync.sync_account(conn, email, since_days=days, full=full, query=query)
-        except auth.AuthError as exc:
-            typer.echo(str(exc), err=True)
+        except (auth.AuthError, RefreshError) as exc:
+            typer.echo(_auth_failure_message(email, exc), err=True)
             raise typer.Exit(1) from exc
     _print_report(report)
     if report.errors:
@@ -81,7 +95,11 @@ def sync_all(
     full: Annotated[bool, typer.Option("--full", help="Use 180 days for every account.")] = False,
     query: Annotated[str, typer.Option("--query", help="Extra Gmail search terms.")] = "",
 ) -> None:
-    """Sync every account in the accounts table."""
+    """Sync every account in the accounts table.
+
+    An account whose credentials are missing, expired or revoked is reported and
+    skipped; the others still sync. Exits 1 if any account failed.
+    """
     failed = False
     with db.connect() as conn:
         emails = [r[0] for r in conn.execute("select email from accounts order by email")]
@@ -90,8 +108,8 @@ def sync_all(
         for email in emails:
             try:
                 report = sync.sync_account(conn, email, since_days=days, full=full, query=query)
-            except auth.AuthError as exc:
-                typer.echo(f"{email}: {exc}", err=True)
+            except (auth.AuthError, RefreshError) as exc:
+                typer.echo(_auth_failure_message(email, exc), err=True)
                 failed = True
                 continue
             _print_report(report)

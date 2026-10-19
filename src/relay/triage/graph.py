@@ -71,7 +71,12 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
 
         # Only what existed when the message arrived. Later messages in the thread
         # are not read, so replaying history cannot see the user's eventual reply.
-        thread = repo.fetch_thread_messages(conn, msg.thread_id)
+        # Drafts are not sent mail: they are neither context nor "prior user messages".
+        thread = [
+            m
+            for m in repo.fetch_thread_messages(conn, msg.thread_id)
+            if m.id == msg.id or "DRAFT" not in (m.labels or [])
+        ]
         idx = next((i for i, m in enumerate(thread) if m.id == msg.id), len(thread))
         earlier = thread[:idx]
 
@@ -178,7 +183,11 @@ def pending_message_ids(
     since_days: int = 7,
     now: datetime | None = None,
 ) -> list[UUID]:
-    """Inbound messages of the account from the last `since_days` with no triage decision."""
+    """Inbound messages of the account from the last `since_days` with no triage decision.
+
+    Messages with no `sent_at` cannot be placed in the window, so they are always
+    eligible (and come last) rather than being silently never triaged.
+    """
     account_id = account_id_for(conn, account_email)
     cutoff = (now or datetime.now(UTC)) - timedelta(days=since_days)
     rows = conn.execute(
@@ -187,9 +196,9 @@ def pending_message_ids(
         from messages m
         where m.account_id = %s
           and m.direction = 'inbound'
-          and m.sent_at >= %s
+          and (m.sent_at is null or m.sent_at >= %s)
           and not exists (select 1 from triage_decisions td where td.message_id = m.id)
-        order by m.sent_at, m.id
+        order by m.sent_at nulls last, m.id
         """,
         (account_id, cutoff),
     ).fetchall()

@@ -1,0 +1,111 @@
+{
+  "id": "m-cal",
+  "threadId": "t-cal",
+  "labelIds": [
+    "INBOX",
+    "UNREAD"
+  ],
+  "snippet": "Invitation: Intro call",
+  "historyId": "9000",
+  "internalDate": "1709889000000",
+  "sizeEstimate": 4321,
+  "payload": {
+    "partId": "0",
+    "mimeType": "multipart/mixed",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Alice <alice@example.test>"
+      },
+      {
+        "name": "To",
+        "value": "me@example.test"
+      },
+      {
+        "name": "Subject",
+        "value": "Invitation: Intro call @ Tue Mar 12, 2024"
+      },
+      {
+        "name": "Date",
+        "value": "Fri, 08 Mar 2024 09:10:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0.0",
+        "mimeType": "multipart/alternative",
+        "filename": "",
+        "headers": [],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0.0.0",
+            "mimeType": "text/plain",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/plain; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 30,
+              "data": "WW91IGhhdmUgYmVlbiBpbnZpdGVkOiBJbnRybyBjYWxs"
+            }
+          },
+          {
+            "partId": "0.0.1",
+            "mimeType": "text/html",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 40,
+              "data": "PHA-WW91IGhhdmUgYmVlbiBpbnZpdGVkOiBJbnRybyBjYWxsPC9wPg"
+            }
+          },
+          {
+            "partId": "0.0.2",
+            "mimeType": "text/calendar",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/calendar; charset=\"UTF-8\"; method=REQUEST"
+              }
+            ],
+            "body": {
+              "size": 94,
+              "data": "QkVHSU46VkNBTEVOREFSDQpNRVRIT0Q6UkVRVUVTVA0KQkVHSU46VkVWRU5UDQpTVU1NQVJZOkludHJvIGNhbGwNCkVORDpWRVZFTlQNCkVORDpWQ0FMRU5EQVINCg"
+            }
+          }
+        ]
+      },
+      {
+        "partId": "0.1",
+        "mimeType": "application/ics",
+        "filename": "invite.ics",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "application/ics; name=\"invite.ics\""
+          }
+        ],
+        "body": {
+          "attachmentId": "ATTICS",
+          "size": 94
+        }
+      }
+    ]
+  }
+}

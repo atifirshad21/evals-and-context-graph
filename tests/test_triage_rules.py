@@ -15,6 +15,8 @@ from relay.triage.rules import (
     RULE_UPDATES_UNKNOWN,
     TriageContext,
     apply_rules,
+    arrival_labels,
+    subject_of,
 )
 
 KNOWN = TriageContext(sender_known=True)
@@ -104,13 +106,51 @@ def test_rule3_subject_can_come_from_raw_headers():
     assert result is not None and result.rule_id == RULE_CALENDAR
 
 
-def test_rule3_calendar_mime_hint_notifies():
-    raw = {"parts": [{"mimeType": "text/calendar; method=REQUEST"}]}
+@pytest.mark.parametrize(
+    "mime", ["text/calendar", "text/calendar; method=REQUEST", "application/ics"]
+)
+def test_rule3_calendar_mime_part_notifies(mime):
+    raw = {"mime_types": ["text/plain", "text/html", mime]}
     result = apply_rules(msg(raw=raw), UNKNOWN)
     assert result is not None
     assert (result.label, result.rule_id) == ("notify", RULE_CALENDAR)
     # A known person sending a calendar part is still just calendar traffic.
-    assert apply_rules(msg(raw=raw), KNOWN) is not None
+    known = apply_rules(msg(raw=raw), KNOWN)
+    assert known is not None and known.rule_id == RULE_CALENDAR
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        {},
+        {"mime_types": ["text/plain", "text/html"]},
+        {"mime_types": "text/calendar"},  # not a list
+        {"mime_types": None},
+        # The old heuristic searched the whole JSON; a mention elsewhere must not count.
+        {"snippet": "see the text/calendar attachment", "parts": [{"mimeType": "text/calendar"}]},
+    ],
+)
+def test_rule3_no_calendar_part_when_mime_types_lack_it(raw):
+    assert apply_rules(msg(raw=raw), UNKNOWN) is None
+
+
+def test_rule3_known_sender_invite_subject_is_still_a_notify():
+    result = apply_rules(msg(), TriageContext(sender_known=True, subject="Invitation: Sync"))
+    assert result is not None
+    assert (result.label, result.rule_id) == ("notify", RULE_CALENDAR)
+
+
+def test_rule3_uses_the_messages_own_subject_not_the_thread_subject():
+    ctx = TriageContext(subject="Invitation: Sync @ Tue")
+    reply = msg(raw={"headers": {"Subject": "Re: Invitation: Sync @ Tue"}})
+    assert apply_rules(reply, ctx) is None
+    assert subject_of(reply, ctx) == "Re: Invitation: Sync @ Tue"
+    # With no Subject header the thread subject is the fallback.
+    assert apply_rules(msg(), ctx) is not None
+    # The message's own invitation subject wins over a plain thread subject.
+    own = msg(raw={"headers": {"Subject": "Updated invitation: Sync"}})
+    assert apply_rules(own, TriageContext(subject="Hello")) is not None
 
 
 def test_rule3_does_not_match_subject_that_merely_contains_invitation():
@@ -152,3 +192,22 @@ def test_ctx_flags_omit_subject():
         "prior_outbound_in_thread": 2,
         "thread_has_known_inbound": False,
     }
+
+
+def test_arrival_labels_keep_only_labels_present_on_arrival():
+    labels = [
+        "INBOX",
+        "UNREAD",
+        "IMPORTANT",
+        "STARRED",
+        "CATEGORY_UPDATES",
+        "Label_12",
+        "SENT",
+        "DRAFT",
+        "SPAM",
+        "TRASH",
+        "CHAT",
+    ]
+    assert arrival_labels(labels) == ["INBOX", "CATEGORY_UPDATES", "SENT", "DRAFT", "SPAM", "TRASH"]
+    assert arrival_labels(None) == []
+    assert arrival_labels([]) == []

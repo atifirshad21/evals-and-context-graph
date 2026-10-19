@@ -1,4 +1,4 @@
-"""Triage eval: ground-truth labels, confusion matrix and cost signal."""
+"""Triage eval: binary needs_reply ground truth, draft_reply precision/recall, missed replies."""
 
 from __future__ import annotations
 
@@ -8,7 +8,14 @@ import pytest
 
 from relay import repo
 from relay.models import Account, Message, Thread
-from relay.triage.backfill import EvalReport, build_labeled_set, evaluate, ground_truth
+from relay.triage.backfill import (
+    NEEDS_REPLY,
+    NO_REPLY,
+    EvalReport,
+    build_labeled_set,
+    evaluate,
+    ground_truth,
+)
 from relay.triage.prompts import TriageOutput
 
 NOW = datetime.now(UTC)
@@ -62,16 +69,16 @@ def add(conn, account, thread_key, mid, direction, sent_at, **kw):
 def history(conn):
     account = repo.upsert_account(conn, Account(email="me@example.test"))
     ids = {}
-    # A: user replied 2 days later -> draft_reply
+    # A: user replied 2 days later -> needs_reply
     ids["A"] = add(conn, account, "ta", "A-in", "inbound", ago(30), body_text="MARK-A").id
     add(conn, account, "ta", "A-out", "outbound", ago(28))
-    # B: promotions label, no reply -> ignore (decided by a rule)
+    # B: promotions label, no reply -> no_reply (decided by rule:promo_label)
     ids["B"] = add(
         conn, account, "tb", "B-in", "inbound", ago(30), labels=["INBOX", "CATEGORY_PROMOTIONS"]
     ).id
-    # C: plain mail, no reply -> notify
+    # C: plain mail, no reply -> no_reply
     ids["C"] = add(conn, account, "tc", "C-in", "inbound", ago(29), body_text="MARK-C").id
-    # D: user replied 16 days later: outside the 14 day window -> notify
+    # D: user replied 16 days later: outside the 14 day window -> no_reply
     ids["D"] = add(conn, account, "td", "D-in", "inbound", ago(40), body_text="MARK-D").id
     add(conn, account, "td", "D-out", "outbound", ago(24))
     # E: too recent to evaluate; F: outbound mail is never a case.
@@ -80,23 +87,28 @@ def history(conn):
     return account, ids
 
 
-def test_ground_truth_rules():
-    assert ground_truth(True, ["CATEGORY_PROMOTIONS"]) == "draft_reply"
-    assert ground_truth(False, ["INBOX", "CATEGORY_SOCIAL"]) == "ignore"
-    assert ground_truth(False, ["CATEGORY_FORUMS"]) == "ignore"
-    assert ground_truth(False, ["INBOX"]) == "notify"
-    assert ground_truth(False, None) == "notify"
+def test_ground_truth_is_binary():
+    assert ground_truth(True) == NEEDS_REPLY == "needs_reply"
+    assert ground_truth(False) == NO_REPLY == "no_reply"
 
 
-def test_labeled_set_has_the_three_ground_truth_cases(conn, history):
+def test_labeled_set_is_binary_and_promo_label_does_not_change_truth(conn, history):
     account, ids = history
     cases = {c.message_id: c.truth for c in build_labeled_set(conn, account.email)}
     assert cases == {
-        ids["A"]: "draft_reply",
-        ids["B"]: "ignore",
-        ids["C"]: "notify",
-        ids["D"]: "notify",
+        ids["A"]: NEEDS_REPLY,
+        ids["B"]: NO_REPLY,  # promo label is no longer its own ground-truth class
+        ids["C"]: NO_REPLY,
+        ids["D"]: NO_REPLY,
     }
+
+
+def test_a_promo_message_the_user_replied_to_needs_a_reply(conn):
+    account = repo.upsert_account(conn, Account(email="me@example.test"))
+    promo = add(conn, account, "tp", "P-in", "inbound", ago(30), labels=["CATEGORY_PROMOTIONS"])
+    add(conn, account, "tp", "P-out", "outbound", ago(29))
+    cases = {c.message_id: c.truth for c in build_labeled_set(conn, account.email)}
+    assert cases == {promo.id: NEEDS_REPLY}
 
 
 def test_labeled_set_limit_keeps_most_recent(conn, history):
@@ -107,8 +119,9 @@ def test_labeled_set_limit_keeps_most_recent(conn, history):
     assert ids["D"] not in {c.message_id for c in cases}  # oldest is cut
 
 
-def test_evaluate_builds_confusion_matrix_and_cost_signal(conn, history):
+def test_evaluate_reports_binary_confusion_precision_recall_and_missed_replies(conn, history):
     account, _ = history
+    # A needs a reply and is drafted (TP); C and D need none, C notified (TN), D drafted (FP).
     model = ScriptedModel({"MARK-A": "draft_reply", "MARK-C": "notify", "MARK-D": "draft_reply"})
 
     report = evaluate(conn, account.email, model=model)
@@ -116,22 +129,33 @@ def test_evaluate_builds_confusion_matrix_and_cost_signal(conn, history):
     assert isinstance(report, EvalReport)
     assert report.total == 4 and report.errors == 0
     assert report.matrix == {
-        "draft_reply": {"draft_reply": 1},
-        "ignore": {"ignore": 1},
-        "notify": {"notify": 1, "draft_reply": 1},
+        NEEDS_REPLY: {"draft_reply": 1},
+        NO_REPLY: {"ignore": 1, "notify": 1, "draft_reply": 1},
     }
+    assert (report.true_positives, report.false_positives) == (1, 1)
+    assert (report.true_negatives, report.missed_replies) == (2, 0)
+    assert report.precision == pytest.approx(0.5)
+    assert report.recall == pytest.approx(1.0)
+    assert report.predicted_counts() == {"ignore": 1, "notify": 1, "draft_reply": 2}
     # B was decided by a rule; the other three needed the model.
     assert (report.by_rule, report.by_model) == (1, 3)
+    assert report.rule_counts == {"rule:promo_label": 1}
     assert model.calls == 3
     assert report.rule_share == pytest.approx(0.25)
     assert report.model_share == pytest.approx(0.75)
-    assert report.precision("draft_reply") == pytest.approx(0.5)
-    assert report.recall("draft_reply") == pytest.approx(1.0)
-    assert report.precision("notify") == pytest.approx(1.0)
-    assert report.recall("notify") == pytest.approx(0.5)
-    assert report.precision("ignore") == report.recall("ignore") == 1.0
-    assert report.accuracy == pytest.approx(0.75)
-    assert report.support("notify") == 2
+
+
+def test_missed_replies_are_counted_and_broken_down_by_prediction(conn, history):
+    account, _ = history
+    model = ScriptedModel({"MARK-A": "notify", "MARK-": "notify"})  # A is missed
+    report = evaluate(conn, account.email, model=model)
+    assert report.missed_replies == 1
+    assert report.missed_replies_by_label() == {"notify": 1}
+    assert report.recall == 0.0
+    assert report.precision is None  # nothing was drafted
+    text = report.as_text()
+    assert "MISSED REPLIES: 1" in text
+    assert "predicted notify: 1" in text
 
 
 def test_evaluate_is_dry_run_only(conn, history):
@@ -161,18 +185,50 @@ def test_evaluate_does_not_leak_the_users_later_reply(conn, history):
     assert all("prior_user_messages_in_thread: 0" in text for text in seen)
 
 
-def test_as_text_renders_matrix_and_shares(conn, history):
+def test_evaluate_does_not_leak_later_labels_into_the_prompt(conn):
+    account = repo.upsert_account(conn, Account(email="me@example.test"))
+    add(
+        conn,
+        account,
+        "tl",
+        "L-in",
+        "inbound",
+        ago(30),
+        body_text="MARK-L",
+        labels=["INBOX", "CATEGORY_PERSONAL", "IMPORTANT", "STARRED", "Label_77", "UNREAD"],
+    )
+    seen = []
+
+    class Spy(ScriptedModel):
+        def invoke(self, payload):
+            seen.append(payload.user)
+            return super().invoke(payload)
+
+    evaluate(conn, account.email, model=Spy({"MARK-L": "notify"}))
+    assert len(seen) == 1
+    assert "Gmail labels: INBOX, CATEGORY_PERSONAL" in seen[0]
+    for later in ("IMPORTANT", "STARRED", "Label_77", "UNREAD"):
+        assert later not in seen[0]
+
+
+def test_as_text_renders_binary_confusion_missed_replies_and_shares(conn, history):
     account, _ = history
     model = ScriptedModel({"MARK-A": "draft_reply", "MARK-C": "notify", "MARK-D": "draft_reply"})
     text = evaluate(conn, account.email, model=model).as_text()
     assert "Confusion matrix" in text
-    assert "precision" in text and "recall" in text
+    assert "needs_reply" in text and "no_reply" in text
+    assert "draft_reply precision: 0.50" in text
+    assert "draft_reply recall:    1.00" in text
+    assert "MISSED REPLIES: 0" in text
     assert "decided by rules: 1 (25%), by model: 3 (75%)" in text
+    assert "rule:promo_label" in text
+    assert "no ground truth for ignore vs notify" in text
     for label in ("ignore", "notify", "draft_reply"):
         assert label in text
 
 
 def test_empty_report_is_safe():
     report = EvalReport()
-    assert report.precision("notify") is None and report.accuracy is None
+    assert report.precision is None and report.recall is None
+    assert report.missed_replies == 0
     assert "0 messages" in report.as_text()

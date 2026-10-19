@@ -79,7 +79,18 @@ def parse_addresses(values: list[str]) -> list[str]:
     return out
 
 
-def _parse_date(headers: list[dict[str, str]], internal_date: str | None) -> datetime | None:
+def _parse_sent_at(headers: list[dict[str, str]], internal_date: str | None) -> datetime | None:
+    """When the message arrived, preferring Gmail's own receipt time.
+
+    `internalDate` (ms since epoch) is set by Gmail, whereas the Date header is
+    chosen by the sender and can be wrong or far in the future. The header is
+    only a fallback for when `internalDate` is missing or unusable.
+    """
+    if internal_date:
+        try:
+            return datetime.fromtimestamp(int(internal_date) / 1000, tz=UTC)
+        except (ValueError, OverflowError, OSError):
+            pass
     for value in _header_values(headers, "Date"):
         try:
             parsed = parsedate_to_datetime(value)
@@ -88,11 +99,6 @@ def _parse_date(headers: list[dict[str, str]], internal_date: str | None) -> dat
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
-    if internal_date:
-        try:
-            return datetime.fromtimestamp(int(internal_date) / 1000, tz=UTC)
-        except (ValueError, OverflowError, OSError):
-            return None
     return None
 
 
@@ -192,7 +198,30 @@ def extract_body_text(payload: dict[str, Any]) -> str:
     return text.replace("\x00", "")[:MAX_BODY_CHARS]
 
 
+def collect_mime_types(payload: dict[str, Any]) -> list[str]:
+    """Distinct MIME types of every part in the payload tree, top level first.
+
+    Lets callers recognise things the headers cannot show, e.g. a calendar
+    invitation (a `text/calendar` part inside a multipart message).
+    """
+    seen: list[str] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        mime = (part.get("mimeType") or "").strip().lower()
+        if mime and mime not in seen:
+            seen.append(mime)
+        for child in part.get("parts") or []:
+            walk(child)
+
+    walk(payload)
+    return seen
+
+
 # --- messages and threads ----------------------------------------------------
+
+
+def is_draft(message: dict[str, Any]) -> bool:
+    return "DRAFT" in (message.get("labelIds") or [])
 
 
 def parse_message(message: dict[str, Any], account_email: str) -> MessageData:
@@ -213,11 +242,12 @@ def parse_message(message: dict[str, Any], account_email: str) -> MessageData:
         from_email=from_email,
         to_emails=parse_addresses(_header_values(headers, "To")),
         cc_emails=parse_addresses(_header_values(headers, "Cc")),
-        sent_at=_parse_date(headers, message.get("internalDate")),
+        sent_at=_parse_sent_at(headers, message.get("internalDate")),
         snippet=(message.get("snippet") or "").replace("\x00", "") or None,
         body_text=body or None,
         labels=labels,
-        # Deliberately small: ids, labels and headers only, never body parts.
+        # Deliberately small: ids, labels, headers and the MIME type list only,
+        # never body parts.
         raw={
             "id": message["id"],
             "threadId": message.get("threadId"),
@@ -225,6 +255,7 @@ def parse_message(message: dict[str, Any], account_email: str) -> MessageData:
             "historyId": message.get("historyId"),
             "internalDate": message.get("internalDate"),
             "headers": headers,
+            "mime_types": collect_mime_types(payload),
         },
     )
 
@@ -232,11 +263,16 @@ def parse_message(message: dict[str, Any], account_email: str) -> MessageData:
 def parse_thread(
     payload: dict[str, Any], account_email: str
 ) -> tuple[ThreadData, list[MessageData]]:
-    """Parse a `users.threads.get(format='full')` response."""
-    messages = [parse_message(m, account_email) for m in (payload.get("messages") or [])]
+    """Parse a `users.threads.get(format='full')` response.
+
+    Drafts (label `DRAFT`) are skipped entirely: they are unsent, and their From
+    is the account itself, so they would otherwise be stored as outbound mail.
+    """
+    raw_messages = [m for m in (payload.get("messages") or []) if not is_draft(m)]
+    messages = [parse_message(m, account_email) for m in raw_messages]
 
     subject: str | None = None
-    for raw_message in payload.get("messages") or []:
+    for raw_message in raw_messages:
         values = _header_values(_headers(raw_message.get("payload") or {}), "Subject")
         if values and values[0].strip():
             subject = _decode_words(values[0]).strip()

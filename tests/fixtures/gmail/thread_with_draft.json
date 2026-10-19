@@ -1,0 +1,90 @@
+{
+  "id": "t-draft",
+  "historyId": "9002",
+  "messages": [
+    {
+      "id": "m-d1",
+      "threadId": "t-draft",
+      "labelIds": [
+        "INBOX"
+      ],
+      "snippet": "Can you send the proposal?",
+      "historyId": "9000",
+      "internalDate": "1709542800000",
+      "sizeEstimate": 1234,
+      "payload": {
+        "partId": "0",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Alice <alice@example.test>"
+          },
+          {
+            "name": "To",
+            "value": "me@example.test"
+          },
+          {
+            "name": "Subject",
+            "value": "Proposal"
+          },
+          {
+            "name": "Date",
+            "value": "Mon, 04 Mar 2024 09:00:00 +0000"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=\"utf-8\""
+          }
+        ],
+        "body": {
+          "size": 26,
+          "data": "Q2FuIHlvdSBzZW5kIHRoZSBwcm9wb3NhbD8"
+        }
+      }
+    },
+    {
+      "id": "m-d2",
+      "threadId": "t-draft",
+      "labelIds": [
+        "DRAFT"
+      ],
+      "snippet": "DRAFT TEXT never sent",
+      "historyId": "9000",
+      "internalDate": "1709546400000",
+      "sizeEstimate": 1234,
+      "payload": {
+        "partId": "0",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "me@example.test"
+          },
+          {
+            "name": "To",
+            "value": "Alice <alice@example.test>"
+          },
+          {
+            "name": "Subject",
+            "value": "Re: Proposal - unsent draft subject"
+          },
+          {
+            "name": "Date",
+            "value": "Mon, 04 Mar 2024 10:00:00 +0000"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=\"utf-8\""
+          }
+        ],
+        "body": {
+          "size": 21,
+          "data": "RFJBRlQgVEVYVCBuZXZlciBzZW50"
+        }
+      }
+    }
+  ]
+}
