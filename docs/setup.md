@@ -19,7 +19,7 @@ Tokens for apps in testing mode expire after 7 days. Re-run `relay gmail auth` f
 ## 2. Supabase project
 
 1. Create a project at https://supabase.com. Pick the region closest to you.
-2. Project Settings, then Database: copy the **connection string** in URI form. Use the **session pooler** (port 5432) or direct connection, not the transaction pooler, because migrations run in transactions with advisory locks.
+2. Click the **Connect** button in the top bar of the project page. On the Connection String tab, choose type URI and method **Session pooler** (port 5432), then copy the string. Do not use the transaction pooler, because migrations run in transactions with advisory locks.
 3. Put it in `.env` as `DATABASE_URL=postgresql://postgres.<ref>:<password>@...`.
 4. Run `uv run relay migrate`. Then `uv run relay db-check` should list every table with zero rows.
 
