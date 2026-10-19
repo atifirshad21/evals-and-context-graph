@@ -22,3 +22,4 @@ pgdata/
 pgserver_data/
 
 .DS_Store
+.pgdata/

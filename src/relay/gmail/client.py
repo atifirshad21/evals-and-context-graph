@@ -9,7 +9,7 @@ from googleapiclient.discovery import build
 
 from relay.gmail.auth import load_credentials
 
-_RETRIES = 3
+_RETRIES = 8  # googleapiclient backs off exponentially on 429 and 5xx; 8 tries spans a few minutes
 
 
 class GmailClient:
