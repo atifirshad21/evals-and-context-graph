@@ -1,0 +1,220 @@
+"""LangGraph triage workflow: gather_context -> apply_rules -> (classify) -> record.
+
+Every run produces one `TriageDecision`. Unless `dry_run` is set it is appended
+to `triage_decisions` with its reason and a trajectory of what was read.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol, TypedDict
+from uuid import UUID
+
+import anthropic
+import psycopg
+from langgraph.graph import END, START, StateGraph
+from psycopg.rows import dict_row
+
+from relay import repo
+from relay.models import Message, TriageDecision
+from relay.triage.context import account_id_for, is_known_sender
+from relay.triage.model import AnthropicTriageModel, TriageModelError
+from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput, build_payload
+from relay.triage.rules import RULES_VERSION, RuleResult, TriageContext, apply_rules
+
+log = logging.getLogger(__name__)
+
+
+class TriageModel(Protocol):
+    """Anything with `invoke(payload) -> TriageOutput` can classify."""
+
+    def invoke(self, payload: PromptPayload) -> TriageOutput: ...
+
+
+class TriageState(TypedDict, total=False):
+    message_id: UUID
+    dry_run: bool
+    message: Message
+    thread_context: list[Message]
+    messages_read: list[UUID]
+    ctx: TriageContext
+    rule: RuleResult | None
+    output: TriageOutput | None
+    decision: TriageDecision
+
+
+def model_name(model: Any) -> str:
+    """Name logged in `triage_decisions.model` for a model object."""
+    return str(getattr(model, "model_name", None) or type(model).__name__)
+
+
+def _load_message(conn: psycopg.Connection, message_id: UUID) -> tuple[Message, str | None]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("select * from messages where id = %s", (message_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"unknown message: {message_id}")
+        cur.execute("select subject from threads where id = %s", (row["thread_id"],))
+        thread = cur.fetchone()
+    return Message(**row), (thread["subject"] if thread else None)
+
+
+def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
+    """Compile the triage graph. `model` defaults to Claude Haiku, built lazily."""
+    classifier: TriageModel = model if model is not None else AnthropicTriageModel()
+
+    def gather_context(state: TriageState) -> TriageState:
+        msg, subject = _load_message(conn, state["message_id"])
+        if msg.direction == "outbound":
+            raise ValueError(f"outbound messages are never triaged: {msg.id}")
+
+        # Only what existed when the message arrived. Later messages in the thread
+        # are not read, so replaying history cannot see the user's eventual reply.
+        thread = repo.fetch_thread_messages(conn, msg.thread_id)
+        idx = next((i for i, m in enumerate(thread) if m.id == msg.id), len(thread))
+        earlier = thread[:idx]
+
+        known: dict[str, bool] = {}
+
+        def known_sender(m: Message) -> bool:
+            key = (m.from_email or "").lower()
+            if key not in known:
+                known[key] = is_known_sender(conn, m.from_email, m.sent_at)
+            return known[key]
+
+        sender_known = known_sender(msg)
+        ctx = TriageContext(
+            sender_known=sender_known,
+            prior_outbound_in_thread=sum(1 for m in earlier if m.direction == "outbound"),
+            thread_has_known_inbound=sender_known
+            or any(m.direction == "inbound" and known_sender(m) for m in earlier),
+            subject=subject,
+        )
+        return {
+            "message": msg,
+            "thread_context": earlier,
+            "messages_read": [m.id for m in earlier if m.id] + [msg.id],  # type: ignore[misc]
+            "ctx": ctx,
+        }
+
+    def run_rules(state: TriageState) -> TriageState:
+        return {"rule": apply_rules(state["message"], state["ctx"])}
+
+    def route(state: TriageState) -> str:
+        return "record" if state["rule"] is not None else "classify"
+
+    def classify(state: TriageState) -> TriageState:
+        payload = build_payload(state["message"], state["ctx"], state["thread_context"])
+        return {"output": classifier.invoke(payload)}
+
+    def record(state: TriageState) -> TriageState:
+        msg = state["message"]
+        rule = state.get("rule")
+        trajectory = {
+            "messages_read": [str(i) for i in state["messages_read"]],
+            "rule": rule.rule_id if rule else None,
+            "ctx": state["ctx"].flags(),
+        }
+        if rule is not None:
+            event = TriageDecision(
+                message_id=msg.id,  # type: ignore[arg-type]
+                account_id=msg.account_id,
+                label=rule.label,
+                reason=rule.reason,
+                confidence=1.0,
+                model=rule.rule_id,
+                prompt_version=RULES_VERSION,
+                trajectory=trajectory,
+            )
+        else:
+            out = state["output"]
+            assert out is not None
+            event = TriageDecision(
+                message_id=msg.id,  # type: ignore[arg-type]
+                account_id=msg.account_id,
+                label=out.label,
+                reason=out.reason,
+                confidence=min(1.0, max(0.0, out.confidence)),
+                model=model_name(classifier),
+                prompt_version=PROMPT_VERSION,
+                trajectory=trajectory,
+            )
+        if not state.get("dry_run"):
+            event = repo.insert_triage_decision(conn, event)
+        return {"decision": event}
+
+    graph = StateGraph(TriageState)
+    graph.add_node("gather_context", gather_context)
+    graph.add_node("apply_rules", run_rules)
+    graph.add_node("classify", classify)
+    graph.add_node("record", record)
+    graph.add_edge(START, "gather_context")
+    graph.add_edge("gather_context", "apply_rules")
+    graph.add_conditional_edges("apply_rules", route, {"classify": "classify", "record": "record"})
+    graph.add_edge("classify", "record")
+    graph.add_edge("record", END)
+    return graph.compile()
+
+
+def run_graph(graph, message_id: UUID, dry_run: bool = False) -> TriageDecision:
+    result = graph.invoke({"message_id": message_id, "dry_run": dry_run})
+    return result["decision"]
+
+
+def triage_message(
+    conn: psycopg.Connection,
+    message_id: UUID,
+    model: TriageModel | None = None,
+    dry_run: bool = False,
+) -> TriageDecision:
+    """Triage one inbound message. With `dry_run=True` nothing is inserted."""
+    return run_graph(build_graph(conn, model), message_id, dry_run=dry_run)
+
+
+def pending_message_ids(
+    conn: psycopg.Connection,
+    account_email: str,
+    since_days: int = 7,
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Inbound messages of the account from the last `since_days` with no triage decision."""
+    account_id = account_id_for(conn, account_email)
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=since_days)
+    rows = conn.execute(
+        """
+        select m.id
+        from messages m
+        where m.account_id = %s
+          and m.direction = 'inbound'
+          and m.sent_at >= %s
+          and not exists (select 1 from triage_decisions td where td.message_id = m.id)
+        order by m.sent_at, m.id
+        """,
+        (account_id, cutoff),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def triage_pending(
+    conn: psycopg.Connection,
+    account_email: str,
+    since_days: int = 7,
+    dry_run: bool = False,
+    model: TriageModel | None = None,
+    now: datetime | None = None,
+) -> list[TriageDecision]:
+    """Triage every untriaged inbound message from the last `since_days`.
+
+    A message whose model call fails (refusal, API error) is logged and skipped,
+    so it stays pending for the next run.
+    """
+    ids = pending_message_ids(conn, account_email, since_days, now)
+    graph = build_graph(conn, model)
+    decisions: list[TriageDecision] = []
+    for message_id in ids:
+        try:
+            decisions.append(run_graph(graph, message_id, dry_run=dry_run))
+        except (TriageModelError, anthropic.APIError) as exc:
+            log.warning("triage failed for message %s: %s", message_id, exc)
+    return decisions

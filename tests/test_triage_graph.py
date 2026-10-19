@@ -1,0 +1,293 @@
+"""Triage graph against a real (throwaway) Postgres with a scripted stub model."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import anthropic
+import pytest
+
+from relay import repo
+from relay.models import Account, Message, Thread
+from relay.triage.graph import build_graph, triage_message, triage_pending
+from relay.triage.model import TRIAGE_MODEL, AnthropicTriageModel, TriageModelError
+from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput
+
+NOW = datetime.now(UTC)
+
+
+def ago(days: float) -> datetime:
+    return NOW - timedelta(days=days)
+
+
+class StubModel:
+    model_name = "stub-model"
+
+    def __init__(self, label="draft_reply", reason="Alice asks a direct question.", fail=False):
+        self.output = TriageOutput(label=label, reason=reason, confidence=0.8)
+        self.fail = fail
+        self.calls: list[PromptPayload] = []
+
+    def invoke(self, payload):
+        self.calls.append(payload)
+        if self.fail:
+            raise TriageModelError("boom")
+        return self.output
+
+
+def add_message(conn, account, thread_key, mid, direction, sent_at, **kw):
+    thread = repo.upsert_thread(
+        conn,
+        Thread(
+            account_id=account.id,
+            provider_thread_id=thread_key,
+            subject=kw.pop("subject", "Hello"),
+        ),
+    )
+    defaults = {
+        "from_email": "alice@example.test" if direction == "inbound" else account.email,
+        "to_emails": [account.email] if direction == "inbound" else ["alice@example.test"],
+        "body_text": f"body of {mid}",
+        "labels": ["INBOX"],
+    }
+    return repo.upsert_message(
+        conn,
+        Message(
+            thread_id=thread.id,
+            account_id=account.id,
+            provider_message_id=mid,
+            direction=direction,
+            sent_at=sent_at,
+            **{**defaults, **kw},
+        ),
+    )
+
+
+def make_known(conn, email):
+    person = conn.execute("insert into people (name) values ('P') returning id").fetchone()[0]
+    conn.execute("insert into person_emails (email, person_id) values (%s, %s)", (email, person))
+
+
+@pytest.fixture
+def account(conn):
+    return repo.upsert_account(conn, Account(email="me@example.test"))
+
+
+def decisions(conn):
+    return conn.execute("select count(*) from triage_decisions").fetchone()[0]
+
+
+def test_promo_message_never_reaches_model(conn, account):
+    msg = add_message(
+        conn, account, "t1", "m1", "inbound", ago(1), labels=["INBOX", "CATEGORY_PROMOTIONS"]
+    )
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert stub.calls == []
+    assert decision.label == "ignore"
+    assert decision.model == "rule:promo_label"
+    assert decision.id is not None
+    assert decision.trajectory["rule"] == "rule:promo_label"
+    assert decision.trajectory["messages_read"] == [str(msg.id)]
+    assert "CATEGORY_PROMOTIONS" in decision.reason
+
+
+def test_known_person_reaches_model_and_is_recorded(conn, account):
+    make_known(conn, "alice@example.test")
+    first = add_message(conn, account, "t1", "m1", "inbound", ago(3))
+    reply = add_message(conn, account, "t1", "m2", "outbound", ago(2))
+    msg = add_message(conn, account, "t1", "m3", "inbound", ago(1), body_text="Can you send it?")
+    stub = StubModel(label="draft_reply")
+
+    decision = triage_message(conn, msg.id, model=stub)
+
+    assert len(stub.calls) == 1
+    assert "Can you send it?" in stub.calls[0].user
+    assert "sender_is_known_person: true" in stub.calls[0].user
+    assert "prior_user_messages_in_thread: 1" in stub.calls[0].user
+    assert decision.label == "draft_reply"
+    assert decision.model == "stub-model"
+    assert decision.prompt_version == PROMPT_VERSION
+    assert decision.confidence == pytest.approx(0.8)
+    assert decision.reason == "Alice asks a direct question."
+    traj = decision.trajectory
+    assert traj["rule"] is None
+    assert traj["messages_read"] == [str(first.id), str(reply.id), str(msg.id)]
+    assert traj["ctx"] == {
+        "sender_known": True,
+        "prior_outbound_in_thread": 1,
+        "thread_has_known_inbound": True,
+    }
+    stored = conn.execute(
+        "select label, model, trajectory from triage_decisions where id = %s", (decision.id,)
+    ).fetchone()
+    assert stored[0] == "draft_reply" and stored[1] == "stub-model"
+    assert stored[2]["messages_read"] == traj["messages_read"]
+
+
+def test_sender_is_known_after_user_emailed_them_earlier(conn, account):
+    add_message(conn, account, "t0", "m0", "outbound", ago(10), to_emails=["alice@example.test"])
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert decision.trajectory["ctx"]["sender_known"] is True
+
+
+def test_outbound_after_the_message_does_not_make_sender_known(conn, account):
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(10))
+    add_message(conn, account, "t1", "m2", "outbound", ago(9), to_emails=["alice@example.test"])
+    decision = triage_message(conn, msg.id, model=StubModel(), dry_run=True)
+    assert decision.trajectory["ctx"]["sender_known"] is False
+    assert decision.trajectory["ctx"]["prior_outbound_in_thread"] == 0
+
+
+def test_later_messages_in_thread_are_not_read(conn, account):
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(10))
+    later = add_message(conn, account, "t1", "m2", "outbound", ago(9), body_text="LATER-SECRET")
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub, dry_run=True)
+    assert "LATER-SECRET" not in stub.calls[0].user
+    assert str(later.id) not in decision.trajectory["messages_read"]
+
+
+def test_prompt_truncates_body_and_shows_last_five_thread_messages(conn, account):
+    for i in range(7):
+        add_message(conn, account, "t1", f"old{i}", "inbound", ago(20 - i), snippet=f"OLD-{i}")
+    msg = add_message(conn, account, "t1", "new", "inbound", ago(1), body_text="x" * 5000)
+    stub = StubModel()
+    triage_message(conn, msg.id, model=stub, dry_run=True)
+    user = stub.calls[0].user
+    assert "x" * 4000 in user and "x" * 4001 not in user
+    assert "[body truncated]" in user
+    shown = [i for i in range(7) if f"OLD-{i}" in user]
+    assert shown == [2, 3, 4, 5, 6]
+
+
+def test_dry_run_inserts_nothing(conn, account):
+    promo = add_message(conn, account, "t1", "m1", "inbound", ago(1), labels=["CATEGORY_SOCIAL"])
+    plain = add_message(conn, account, "t2", "m2", "inbound", ago(1))
+    stub = StubModel(label="notify")
+    d1 = triage_message(conn, promo.id, model=stub, dry_run=True)
+    d2 = triage_message(conn, plain.id, model=stub, dry_run=True)
+    assert (d1.label, d2.label) == ("ignore", "notify")
+    assert d1.id is None and d2.id is None
+    assert decisions(conn) == 0
+
+
+def test_outbound_message_is_never_triaged(conn, account):
+    out = add_message(conn, account, "t1", "m1", "outbound", ago(1))
+    with pytest.raises(ValueError, match="outbound"):
+        triage_message(conn, out.id, model=StubModel())
+    assert decisions(conn) == 0
+
+
+def test_unknown_message_id_raises(conn, account):
+    from uuid import uuid4
+
+    with pytest.raises(ValueError, match="unknown message"):
+        triage_message(conn, uuid4(), model=StubModel())
+
+
+def test_triage_pending_skips_already_triaged_and_old_and_outbound(conn, account):
+    done = add_message(conn, account, "t1", "done", "inbound", ago(1))
+    todo = add_message(conn, account, "t2", "todo", "inbound", ago(2))
+    promo = add_message(conn, account, "t3", "promo", "inbound", ago(3), labels=["CATEGORY_FORUMS"])
+    add_message(conn, account, "t4", "old", "inbound", ago(30))
+    add_message(conn, account, "t5", "sent", "outbound", ago(1))
+    stub = StubModel(label="notify")
+
+    triage_message(conn, done.id, model=stub)
+    stub.calls.clear()
+
+    results = triage_pending(conn, account.email, since_days=7, model=stub)
+    assert {r.message_id for r in results} == {todo.id, promo.id}
+    assert len(stub.calls) == 1  # promo handled by rules
+    assert decisions(conn) == 3
+
+    # Everything in the window is triaged now.
+    assert triage_pending(conn, account.email, since_days=7, model=stub) == []
+    assert decisions(conn) == 3
+
+
+def test_triage_pending_dry_run_logs_nothing(conn, account):
+    add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    results = triage_pending(conn, account.email, dry_run=True, model=StubModel())
+    assert len(results) == 1 and results[0].id is None
+    assert decisions(conn) == 0
+
+
+def test_triage_pending_skips_messages_whose_model_call_fails(conn, account):
+    add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    assert triage_pending(conn, account.email, model=StubModel(fail=True)) == []
+    assert decisions(conn) == 0  # stays pending for the next run
+
+
+def test_triage_pending_unknown_account(conn):
+    with pytest.raises(ValueError, match="unknown account"):
+        triage_pending(conn, "nobody@example.test", model=StubModel())
+
+
+def test_default_model_is_lazy_and_needs_no_api_key(conn, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    build_graph(conn)  # must not construct a client
+    assert AnthropicTriageModel()._client is None
+
+
+class _FakeMessages:
+    def __init__(self, response):
+        self.response = response
+        self.kwargs = None
+
+    def parse(self, **kwargs):
+        self.kwargs = kwargs
+        return self.response
+
+
+class _FakeClient:
+    def __init__(self, response):
+        self.messages = _FakeMessages(response)
+
+
+class _Resp:
+    def __init__(self, parsed, stop_reason="end_turn"):
+        self.parsed_output = parsed
+        self.stop_reason = stop_reason
+
+
+def test_anthropic_model_uses_haiku_structured_output_without_network():
+    out = TriageOutput(label="notify", reason="Receipt from the shop.", confidence=0.9)
+    client = _FakeClient(_Resp(out))
+    model = AnthropicTriageModel(client=client)
+    result = model.invoke(PromptPayload(system="sys", user="usr"))
+    assert result is out
+    kw = client.messages.kwargs
+    assert kw["model"] == TRIAGE_MODEL == "claude-haiku-5-5"
+    assert kw["output_format"] is TriageOutput
+    assert kw["system"] == "sys"
+    assert kw["messages"] == [{"role": "user", "content": "usr"}]
+    assert model.model_name == "claude-haiku-5-5"
+
+
+def test_anthropic_model_raises_on_refusal_or_missing_output():
+    refused = AnthropicTriageModel(client=_FakeClient(_Resp(None, "refusal")))
+    with pytest.raises(TriageModelError):
+        refused.invoke(PromptPayload(system="s", user="u"))
+    empty = AnthropicTriageModel(client=_FakeClient(_Resp(None, "max_tokens")))
+    with pytest.raises(TriageModelError):
+        empty.invoke(PromptPayload(system="s", user="u"))
+
+
+def test_triage_output_cannot_be_draft_followup():
+    with pytest.raises(ValueError):
+        TriageOutput(label="draft_followup", reason="x", confidence=1.0)
+
+
+def test_api_error_from_model_is_skipped_in_pending(conn, account):
+    class Exploding:
+        model_name = "x"
+
+        def invoke(self, payload):
+            raise anthropic.APIConnectionError(request=None)  # type: ignore[arg-type]
+
+    add_message(conn, account, "t1", "m1", "inbound", ago(1))
+    assert triage_pending(conn, account.email, model=Exploding()) == []
