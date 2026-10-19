@@ -52,6 +52,10 @@ def build_labeled_set(
 ) -> list[LabeledCase]:
     """Labeled inbound messages, newest first (so `limit` keeps the most recent).
 
+    A message needs a reply only if it is the latest inbound before some non-draft
+    outbound in its thread and that outbound is within 14 days after it (the same
+    attribution rule as `detect_misses`); superseded earlier inbounds are no_reply.
+
     Messages without a `sent_at` are left out: their reply window cannot be placed.
     """
     account_id = account_id_for(conn, account_email)
@@ -66,6 +70,13 @@ def build_labeled_set(
                      and {not_draft_sql("o")}
                      and o.sent_at > m.sent_at
                      and o.sent_at <= m.sent_at + make_interval(days => %(window)s)
+                     and not exists (
+                         select 1 from messages i
+                         where i.thread_id = m.thread_id
+                           and i.direction = 'inbound'
+                           and i.sent_at > m.sent_at
+                           and i.sent_at < o.sent_at
+                     )
                ) as replied
         from messages m
         where m.account_id = %(account)s

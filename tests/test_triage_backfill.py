@@ -111,6 +111,15 @@ def test_a_promo_message_the_user_replied_to_needs_a_reply(conn):
     assert cases == {promo.id: NEEDS_REPLY}
 
 
+def test_only_the_latest_inbound_before_the_reply_needs_a_reply(conn):
+    account = repo.upsert_account(conn, Account(email="me@example.test"))
+    first = add(conn, account, "tx", "X-in1", "inbound", ago(30))
+    second = add(conn, account, "tx", "X-in2", "inbound", ago(29))
+    add(conn, account, "tx", "X-out", "outbound", ago(28))
+    cases = {c.message_id: c.truth for c in build_labeled_set(conn, account.email)}
+    assert cases == {first.id: NO_REPLY, second.id: NEEDS_REPLY}
+
+
 def test_labeled_set_limit_keeps_most_recent(conn, history):
     account, ids = history
     cases = build_labeled_set(conn, account.email, limit=2)
