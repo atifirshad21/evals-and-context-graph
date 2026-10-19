@@ -1,0 +1,74 @@
+from relay.db import MIGRATIONS_DIR, applied_versions, migration_files, run_migrations_on
+
+EXPECTED_TABLES = {
+    "accounts",
+    "people",
+    "person_emails",
+    "threads",
+    "messages",
+    "meetings",
+    "triage_decisions",
+    "drafts",
+    "decisions",
+    "outcomes",
+    "triage_misses",
+    "schema_migrations",
+}
+
+
+def test_migrations_apply_cleanly(fresh_db):
+    conn, _ = fresh_db
+    applied = run_migrations_on(conn)
+    assert applied == [p.stem for p in migration_files(MIGRATIONS_DIR)]
+    assert applied_versions(conn) == applied
+
+    tables = {
+        r[0]
+        for r in conn.execute(
+            "select table_name from information_schema.tables "
+            "where table_schema = 'public' and table_type = 'BASE TABLE'"
+        )
+    }
+    assert tables == EXPECTED_TABLES
+    views = {
+        r[0]
+        for r in conn.execute(
+            "select table_name from information_schema.views where table_schema = 'public'"
+        )
+    }
+    assert views == {"v_accept_rate_weekly", "v_prediction_accuracy"}
+
+
+def test_migrations_are_idempotent(fresh_db):
+    conn, _ = fresh_db
+    first = run_migrations_on(conn)
+    assert first
+    assert run_migrations_on(conn) == []
+    (count,) = conn.execute("select count(*) from schema_migrations").fetchone()
+    assert count == len(first)
+
+
+def test_failed_migration_rolls_back(fresh_db, tmp_path):
+    conn, _ = fresh_db
+    (tmp_path / "0001_good.sql").write_text("create table good (id int);")
+    (tmp_path / "0002_bad.sql").write_text("create table half (id int); select 1/0;")
+    try:
+        run_migrations_on(conn, tmp_path)
+    except Exception:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected the bad migration to fail")
+    assert applied_versions(conn) == ["0001_good"]
+    assert conn.execute("select to_regclass('public.half')").fetchone()[0] is None
+
+
+def test_row_level_security_enabled_everywhere_with_no_policies(conn):
+    rows = conn.execute(
+        "select c.relname, c.relrowsecurity from pg_class c "
+        "join pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'public' and c.relkind = 'r'"
+    ).fetchall()
+    assert {name for name, _ in rows} == EXPECTED_TABLES
+    assert all(enabled for _, enabled in rows), rows
+    (policies,) = conn.execute("select count(*) from pg_policies").fetchone()
+    assert policies == 0

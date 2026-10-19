@@ -1,0 +1,51 @@
+"""`relay` command line interface."""
+
+from __future__ import annotations
+
+import typer
+from psycopg import sql
+
+from relay import db
+
+app = typer.Typer(help="Relay: email triage and drafting with an append-only context graph.")
+
+
+@app.command()
+def migrate() -> None:
+    """Apply pending SQL migrations from migrations/."""
+    applied = db.migrate()
+    if applied:
+        for version in applied:
+            typer.echo(f"applied {version}")
+    else:
+        typer.echo("already up to date")
+
+
+@app.command("db-check")
+def db_check() -> None:
+    """Print migration status and row counts for every table."""
+    with db.connect() as conn:
+        done = db.applied_versions(conn)
+        typer.echo("migrations:")
+        for path in db.migration_files():
+            mark = "applied" if path.stem in done else "PENDING"
+            typer.echo(f"  {path.stem}  {mark}")
+
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "select table_name from information_schema.tables "
+                "where table_schema = 'public' and table_type = 'BASE TABLE' "
+                "order by table_name"
+            ).fetchall()
+        ]
+        typer.echo("row counts:")
+        for table in tables:
+            row = conn.execute(
+                sql.SQL("select count(*) from {}").format(sql.Identifier(table))
+            ).fetchone()
+            typer.echo(f"  {table:<20} {row[0] if row else 0}")
+
+
+if __name__ == "__main__":
+    app()
