@@ -27,6 +27,7 @@ from psycopg.rows import dict_row
 
 from relay import db
 from relay.drafting.backfill import backfill_drafts
+from relay.drafting.gaps import context_gap_report
 from relay.drafting.graph import build_graph
 from relay.triage.context import account_id_for
 
@@ -250,6 +251,30 @@ def backfill_cmd(
             report = backfill_drafts(
                 conn, email, limit=limit, since_days=since_days, dry_run=dry_run
             )
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(report.as_text())
+
+
+@app.command("gaps")
+def gaps_cmd(
+    email: Annotated[
+        str | None, typer.Option("--email", help="Limit to one account (default: all).")
+    ] = None,
+    since_days: Annotated[
+        int, typer.Option("--since-days", min=1, help="Only edits logged in the last D days.")
+    ] = 90,
+) -> None:
+    """Report which facts the agent keeps missing, from the edit judge's verdicts.
+
+    Clusters the judge's missing items, lists the top 20 with example thread subjects, and
+    shows which sources (meeting notes, related threads, past decisions) the agent had on
+    those drafts. Reads the database only; no model calls.
+    """
+    with db.connect() as conn:
+        try:
+            report = context_gap_report(conn, email, since_days)
         except ValueError as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(1) from exc

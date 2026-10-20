@@ -72,3 +72,14 @@ def test_row_level_security_enabled_everywhere_with_no_policies(conn):
     assert all(enabled for _, enabled in rows), rows
     (policies,) = conn.execute("select count(*) from pg_policies").fetchone()
     assert policies == 0
+
+
+def test_decisions_judge_column_exists(fresh_db):
+    conn, _ = fresh_db
+    run_migrations_on(conn)
+    assert "0003_decision_judge" in applied_versions(conn)
+    (dtype,) = conn.execute(
+        "select data_type from information_schema.columns "
+        "where table_name = 'decisions' and column_name = 'judge'"
+    ).fetchone()
+    assert dtype == "jsonb"

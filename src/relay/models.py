@@ -105,6 +105,7 @@ class Decision(_Row):
     edit_category: EditCategory | None = None
     feedback: str | None = None
     diff: dict[str, Any] | list[Any] | None = None
+    judge: dict[str, Any] | None = None  # edit judge verdict (see migration 0003)
     source: DecisionSource = "inbox"
     created_at: datetime | None = None
 

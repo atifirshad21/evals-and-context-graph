@@ -10,6 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from relay.drafting.graph import MAX_ROUNDS, build_graph, parse_response
+from relay.drafting.judge import JUDGE_PROMPT_VERSION
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput
 from test_drafting_support import StubDraftModel, StubGmail, StubJudge, seed_world
 
@@ -135,6 +136,7 @@ def test_accept_path(conn):
         }
     ]
     assert judge.calls == []
+    assert rows(conn, f"select judge from decisions where draft_id = '{draft_id}'") == [(None,)]
 
 
 def test_accept_with_the_bare_object_and_skip_gmail(conn):
@@ -192,6 +194,16 @@ def test_edit_path_classifies_and_drafts_the_edited_body(conn):
     assert "-Thursday works for me. (draft 1)" in diff
     assert "+Thursday at 3 works. Meet in the Orion room." in diff
     assert result["decision"]["edit_category"] == "missing_context"
+
+    # the full verdict is stored on the decision, not just the category
+    (judged,) = rows(conn, f"select judge from decisions where draft_id <> '{w.past_draft.id}'")[0]
+    assert judged == {
+        "category": "missing_context",
+        "explanation": "The user added the meeting room.",
+        "missing_items": ["meeting room"],
+        "model": "stub-judge",
+        "prompt_version": JUDGE_PROMPT_VERSION,
+    }
 
     # the judge saw both texts and the context the draft had
     (jp,) = judge.calls

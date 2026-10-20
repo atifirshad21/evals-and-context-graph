@@ -250,14 +250,15 @@ def insert_decision(conn: psycopg.Connection, event: Decision) -> Decision:
         }
     )
     params["diff"] = _jsonb(event.diff)
+    params["judge"] = _jsonb(event.judge)
     return _one(
         conn,
         """
         insert into decisions (
-            draft_id, label, final_body, edit_category, feedback, diff, source, created_at
+            draft_id, label, final_body, edit_category, feedback, diff, judge, source, created_at
         ) values (
             %(draft_id)s, %(label)s, %(final_body)s, %(edit_category)s, %(feedback)s,
-            %(diff)s, %(source)s, coalesce(%(created_at)s, now())
+            %(diff)s, %(judge)s, %(source)s, coalesce(%(created_at)s, now())
         )
         returning *
         """,

@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from relay import repo
 from relay.drafting import cli
 from relay.drafting.backfill import backfill_drafts, find_pairs, similarity
+from relay.drafting.judge import JUDGE_PROMPT_VERSION
 from relay.drafting.model import DraftModelError
 from relay.drafting.prompts import DraftOutput
 from relay.drafting.quoting import strip_quoted
@@ -209,6 +210,16 @@ def test_backfill_records_draft_and_decision_with_as_of_isolation(conn, world):
     assert d[3] and d[3][0].startswith("---")
     assert d[4].startswith("backfill similarity=")
     assert len(judge.calls) == 1
+    (stored,) = conn.execute(
+        "select judge from decisions where draft_id = %s", (row[0],)
+    ).fetchone()
+    assert stored == {
+        "category": "missing_context",
+        "explanation": "The user added the meeting room.",
+        "missing_items": ["meeting room"],
+        "model": "stub-judge",
+        "prompt_version": JUDGE_PROMPT_VERSION,
+    }
 
     assert report.candidates == 3 and report.processed == 1
     assert report.errors == 0 and report.edits == 1 and report.accepts == 0
@@ -234,6 +245,11 @@ def test_identical_draft_is_labelled_accept(conn, world):
     ).fetchone()
     assert d[0] == "accept" and d[1] is None and d[2] is None and d[3] == REAL_REPLY
     assert judge.calls == []  # an accept never reaches the judge
+    assert conn.execute(
+        "select d.judge from decisions d join drafts dr on dr.id = d.draft_id "
+        "where dr.thread_id = %s",
+        (world.ta.id,),
+    ).fetchone() == (None,)
     assert report.accepts == 1 and report.edits == 0
     assert report.prediction_accuracy == 1.0
 

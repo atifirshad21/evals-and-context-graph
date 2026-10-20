@@ -59,6 +59,17 @@ class JudgeModel(Protocol):
     def invoke(self, payload: JudgePayload) -> EditVerdict: ...
 
 
+def judge_record(verdict: EditVerdict, model: str) -> dict:
+    """The JSON stored in `decisions.judge`: the full verdict plus which judge made it."""
+    return {
+        "category": verdict.category,
+        "explanation": verdict.explanation,
+        "missing_items": list(verdict.missing_items),
+        "model": model,
+        "prompt_version": JUDGE_PROMPT_VERSION,
+    }
+
+
 def compute_diff(draft_body: str, final_body: str) -> list[str]:
     """Unified diff of the two bodies as a list of lines (JSON-serialisable).
 

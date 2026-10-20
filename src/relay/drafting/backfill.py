@@ -25,7 +25,7 @@ from psycopg.rows import dict_row
 from relay import repo
 from relay.drafting import context as ctx
 from relay.drafting.graph import DraftModel, model_name
-from relay.drafting.judge import JudgeModel, classify_edit, compute_diff
+from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
 from relay.drafting.model import AnthropicDraftModel, AnthropicJudgeModel, DraftModelError
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput, build_payload
 from relay.drafting.quoting import strip_quoted
@@ -252,17 +252,21 @@ def backfill_drafts(
             )
             score = similarity(out.body, final_body)
             label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
-            category, diff = None, None
+            category, diff, judged = None, None, None
             if label == "edit":
                 diff = compute_diff(out.body, final_body)
-                category = classify_edit(out.body, final_body, bundle, judge).category
+                verdict = classify_edit(out.body, final_body, bundle, judge)
+                category = verdict.category
+                judged = judge_record(verdict, model_name(judge))
         except DraftModelError as exc:
             log.warning("backfill: model error on message %s: %s", pair.message_id, exc)
             report.errors += 1
             continue
 
         if not dry_run:
-            _record(conn, pair, bundle, out, final_body, label, category, diff, score, drafter)
+            _record(
+                conn, pair, bundle, out, final_body, label, category, diff, judged, score, drafter
+            )
         _tally(report, out, score, label, category)
     return report
 
@@ -276,6 +280,7 @@ def _record(
     label: str,
     category: str | None,
     diff: list[str] | None,
+    judged: dict | None,
     score: float,
     drafter: DraftModel,
 ) -> None:
@@ -310,6 +315,7 @@ def _record(
                 final_body=final_body,
                 edit_category=category,  # type: ignore[arg-type]
                 diff=diff,
+                judge=judged,
                 feedback=f"backfill similarity={score:.2f}",
                 source="backfill",
             ),

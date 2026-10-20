@@ -31,7 +31,13 @@ from langgraph.types import interrupt
 
 from relay import repo
 from relay.drafting import context as ctx
-from relay.drafting.judge import EditVerdict, JudgeModel, classify_edit, compute_diff
+from relay.drafting.judge import (
+    EditVerdict,
+    JudgeModel,
+    classify_edit,
+    compute_diff,
+    judge_record,
+)
 from relay.drafting.model import AnthropicDraftModel, AnthropicJudgeModel
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput, DraftPayload, build_payload
 from relay.models import Decision, Draft, DraftKind
@@ -242,16 +248,18 @@ def build_graph(
                 "body": body,
             }
             diff = compute_diff(out.body, body)
-            category = None
+            category, judged = None, None
             if diff:  # unchanged body: the human only touched recipients or subject
                 verdict: EditVerdict = classify_edit(out.body, body, bundle, judge)
                 category = verdict.category
+                judged = judge_record(verdict, model_name(judge))
             event = Decision(
                 draft_id=state["draft_id"],
                 label="edit",
                 final_body=body,
                 edit_category=category,
                 diff=diff,
+                judge=judged,
             )
         elif resp["type"] == "response":
             feedback = resp["text"]
