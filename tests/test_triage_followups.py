@@ -210,3 +210,41 @@ def test_a_reaction_after_the_users_real_last_message_does_not_hide_it(conn, acc
 
     assert [c.message_id for c in found] == [real.id]
     assert found[0].days_silent == 12
+
+
+def test_thread_silent_beyond_max_silence_days_is_excluded(conn, account):
+    make_known(conn, "alice@example.test")
+    add(conn, account, "t1", "in1", "inbound", ago(50))
+    last = add(conn, account, "t1", "out1", "outbound", ago(45))
+
+    assert find_followup_candidates(conn, account.email, dry_run=True) == []
+
+    found = find_followup_candidates(conn, account.email, max_silence_days=60, dry_run=True)
+    assert [c.message_id for c in found] == [last.id]
+    assert found[0].days_silent == 45
+
+
+def test_thread_whose_last_inbound_was_ignored_is_excluded(conn, account):
+    make_known(conn, "alice@example.test")
+    inbound = add(conn, account, "t1", "in1", "inbound", ago(12))
+    add(conn, account, "t1", "out1", "outbound", ago(10))
+    repo.insert_triage_decision(
+        conn,
+        TriageDecision(
+            message_id=inbound.id, account_id=account.id, label="ignore", reason="closed"
+        ),
+    )
+    assert find_followup_candidates(conn, account.email, dry_run=True) == []
+
+    # A different last-inbound decision (not ignore) leaves the thread a candidate.
+    add(conn, account, "t2", "in2", "inbound", ago(12))
+    add(conn, account, "t2", "out2", "outbound", ago(10))
+    other = add(conn, account, "t2", "in2b", "inbound", ago(11))
+    repo.insert_triage_decision(
+        conn,
+        TriageDecision(
+            message_id=other.id, account_id=account.id, label="draft_reply", reason="r"
+        ),
+    )
+    found = find_followup_candidates(conn, account.email, dry_run=True)
+    assert [c.subject for c in found] == ["S t2"]

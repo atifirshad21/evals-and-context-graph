@@ -1,8 +1,11 @@
 """Silence detector for `draft_followup`.
 
 A thread is a follow-up candidate when the user spoke last, a known person has
-written in it, and nothing has arrived for `silence_days`. Candidates are logged
-as `draft_followup` triage decisions keyed to the user's last outbound message.
+written in it, and nothing has arrived for `silence_days` (but not for longer than
+`max_silence_days`, past which the conversation is treated as closed). A thread whose
+last inbound message was triaged `ignore` is a loop the user chose to drop, so it is
+skipped. Candidates are logged as `draft_followup` triage decisions keyed to the
+user's last outbound message.
 """
 
 from __future__ import annotations
@@ -39,10 +42,35 @@ class FollowupCandidate:
     decision: TriageDecision | None = None  # set only when this call inserted one
 
 
+def _last_inbound_ignored(conn: psycopg.Connection, thread_id: UUID) -> bool:
+    """True if the thread's last inbound message's latest triage decision is `ignore`."""
+    row = conn.execute(
+        f"""
+        select td.label
+        from (
+            select m.id
+            from messages m
+            where m.thread_id = %s
+              and m.direction = 'inbound'
+              and {not_draft_sql("m")}
+              and {not_reaction_sql("m")}
+            order by m.sent_at desc nulls last, m.id desc
+            limit 1
+        ) li
+        join triage_decisions td on td.message_id = li.id
+        order by td.created_at desc, td.id desc
+        limit 1
+        """,
+        (thread_id,),
+    ).fetchone()
+    return row is not None and row[0] == "ignore"
+
+
 def find_followup_candidates(
     conn: psycopg.Connection,
     account_email: str,
     silence_days: int = 7,
+    max_silence_days: int = 30,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[FollowupCandidate]:
@@ -50,10 +78,12 @@ def find_followup_candidates(
 
     A candidate that already has a `draft_followup` decision for the same last
     outbound message is returned with `already_recorded=True` and not duplicated.
+    Threads silent for more than `max_silence_days` are not candidates.
     """
     account_id = account_id_for(conn, account_email)
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(days=silence_days)
+    oldest = now - timedelta(days=max_silence_days)
 
     # Last message of each thread, kept only if it is the user's own and old enough.
     # Drafts are not sent mail, and a reaction (emoji, "reacted via Gmail") is not the
@@ -77,9 +107,10 @@ def find_followup_candidates(
         where last.direction = 'outbound'
           and last.sent_at is not null
           and last.sent_at <= %s
+          and last.sent_at >= %s
         order by last.sent_at
         """,
-        (account_id, cutoff),
+        (account_id, cutoff, oldest),
     ).fetchall()
 
     candidates: list[FollowupCandidate] = []
@@ -93,6 +124,8 @@ def find_followup_candidates(
             (thread_id,),
         ).fetchall()
         if not any(is_known_sender(conn, sender, None) for (sender,) in senders):
+            continue
+        if _last_inbound_ignored(conn, thread_id):
             continue
 
         days = (now - sent_at).days

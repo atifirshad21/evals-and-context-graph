@@ -32,12 +32,21 @@ def run(
 def followups_cmd(
     email: str = EmailOption,
     silence_days: int = typer.Option(7, "--silence-days"),
+    max_silence_days: int = typer.Option(
+        30,
+        "--max-silence-days",
+        help="Skip threads silent longer than this (treated as closed).",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
     """Find threads where the user spoke last and nobody has answered."""
     with db.connect() as conn:
         found = followups.find_followup_candidates(
-            conn, email, silence_days=silence_days, dry_run=dry_run
+            conn,
+            email,
+            silence_days=silence_days,
+            max_silence_days=max_silence_days,
+            dry_run=dry_run,
         )
     for c in found:
         state = "already logged" if c.already_recorded else ("dry run" if dry_run else "logged")
