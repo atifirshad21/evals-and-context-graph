@@ -8,10 +8,11 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from relay import preferences as prefs_mod
 from relay.models import Message
 from relay.triage.rules import TriageContext, arrival_labels, is_automated_sender, subject_of
 
-PROMPT_VERSION = "triage-v3"
+PROMPT_VERSION = "triage-v4"
 
 BODY_CHAR_LIMIT = 4_000
 THREAD_CONTEXT_MESSAGES = 5
@@ -91,13 +92,21 @@ def _thread_line(m: Message) -> str:
     return f"- {date} {arrow}: {_one_line(m.snippet or m.body_text)}"
 
 
+PREFERENCES_NOTE = (
+    "If the user has said this kind of message should not get a draft, prefer notify."
+)
+
+
 def build_payload(
     msg: Message,
     ctx: TriageContext,
     thread_context: list[Message],
+    preferences: list[prefs_mod.Preference] | None = None,
 ) -> PromptPayload:
     """Render the user turn. `thread_context` is the messages that precede `msg`
-    in its thread (oldest first); only the last five are shown."""
+    in its thread (oldest first); only the last five are shown. `preferences` is what the
+    user has told the agent (account-level, this sender's items first); the block is left
+    out when there are none."""
     body = (msg.body_text or msg.snippet or "").strip()
     truncated = len(body) > BODY_CHAR_LIMIT
     body = body[:BODY_CHAR_LIMIT] + ("\n[body truncated]" if truncated else "")
@@ -106,6 +115,13 @@ def build_payload(
     thread_block = "\n".join(_thread_line(m) for m in recent) if recent else "(first message)"
 
     automated_line = f"\n{AUTOMATED_SENDER_NOTE}" if is_automated_sender(msg.from_email) else ""
+
+    rendered = prefs_mod.render(preferences or [])
+    preferences_block = (
+        f"\n\n<user_preferences>\n{rendered}\n{PREFERENCES_NOTE}\n</user_preferences>"
+        if rendered
+        else ""
+    )
 
     user = f"""\
 <message>
@@ -126,5 +142,5 @@ Gmail labels: {", ".join(arrival_labels(msg.labels)) or "none"}
 sender_is_known_person: {str(ctx.sender_known).lower()}
 prior_user_messages_in_thread: {ctx.prior_outbound_in_thread}
 thread_has_inbound_from_known_person: {str(ctx.thread_has_known_inbound).lower()}{automated_line}
-</context>"""
+</context>{preferences_block}"""
     return PromptPayload(system=SYSTEM_PROMPT, user=user)

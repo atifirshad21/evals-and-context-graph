@@ -353,6 +353,91 @@ def test_ignore_logs_a_decision_and_never_calls_gmail(conn):
     assert result.get("gmail_draft_id") is None
 
 
+def _user_decisions(conn, w):
+    return rows(
+        conn,
+        "select label, feedback, final_body from decisions "
+        f"where draft_id <> '{w.past_draft.id}' order by created_at, id",
+    )
+
+
+def test_interrupt_description_ends_with_the_ignore_hint(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn)
+    _, result = start(graph, w.thread.id)
+    desc = interrupt_payload(result)["description"]
+    assert desc.splitlines()[-1] == (
+        "To ignore with a reason, respond with: ignore: <why>. "
+        "To set a standing rule: from now on <rule>."
+    )
+
+
+def test_respond_ignore_with_a_reason_is_an_ignore_decision_without_a_redraft(conn):
+    w = seed_world(conn)
+    graph, draft, judge, gmail = make(conn)
+    config, _ = start(graph, w.thread.id)
+
+    result = graph.invoke(
+        Command(resume=[{"type": "response", "args": "  Ignore: family matter "}]), config
+    )
+
+    assert "__interrupt__" not in result
+    assert _user_decisions(conn, w) == [("ignore", "Ignore: family matter", None)]
+    assert result["decision"]["label"] == "ignore"
+    assert len(draft.calls) == 1
+    assert rows(conn, f"select count(*) from drafts where thread_id = '{w.thread.id}'") == [(1,)]
+    assert gmail.calls == [] and judge.calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "from now on never draft for school emails",
+        "In future, keep replies to one line",
+        "Never reply to cold outreach",
+        "always cc my assistant",
+        "skip",
+        "no draft needed here",
+        "Don\u2019t answer recruiters",
+        "do not reply",
+        "not needed",
+        "stop drafting these",
+    ],
+)
+def test_respond_with_a_rule_or_reason_prefix_never_redrafts(conn, text):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn)
+    config, _ = start(graph, w.thread.id)
+    result = graph.invoke(Command(resume=[{"type": "response", "args": text}]), config)
+    assert "__interrupt__" not in result and len(draft.calls) == 1
+    assert _user_decisions(conn, w) == [("ignore", text, None)]
+
+
+def test_an_ordinary_answer_still_redrafts_as_respond(conn):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn)
+    config, _ = start(graph, w.thread.id)
+    result = graph.invoke(
+        Command(resume=[{"type": "response", "args": "Skipping lunch is fine, offer Friday"}]),
+        config,
+    )
+    assert len(interrupt_payload(result)["description"]) > 0  # a second card
+    assert len(draft.calls) == 2
+    assert _user_decisions(conn, w) == [("respond", "Skipping lunch is fine, offer Friday", None)]
+
+
+def test_a_stored_rule_reaches_the_next_draft_prompt(conn):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn)
+    config, _ = start(graph, w.thread.id, name="run-1")
+    graph.invoke(
+        Command(resume=[{"type": "response", "args": "from now on never draft for Alice"}]), config
+    )
+    start(graph, w.thread.id, name="run-2")
+    assert "What the user has told the agent" not in draft.calls[0].user
+    assert "from now on never draft for Alice" in draft.calls[1].user
+
+
 # --- follow-ups -----------------------------------------------------------------------
 
 

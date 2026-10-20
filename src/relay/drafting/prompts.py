@@ -9,11 +9,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
 from relay.drafting.context import ContextBundle, one_line
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v2"
+DRAFT_PROMPT_VERSION = "draft-v3"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -232,6 +233,19 @@ def _style_block(bundle: ContextBundle) -> str:
     )
 
 
+PREFERENCES_NOTE = (
+    "Follow standing instructions. If an ignore reason says this kind of thread should not "
+    "be drafted, say so in the rationale and keep the draft minimal."
+)
+
+
+def _preferences_block(bundle: ContextBundle) -> str:
+    rendered = prefs_mod.render(bundle.preferences)
+    if not rendered:
+        return ""
+    return f"\n<user_preferences>\n{rendered}\n{PREFERENCES_NOTE}\n</user_preferences>\n"
+
+
 def build_payload(
     bundle: ContextBundle,
     kind: DraftKind,
@@ -303,5 +317,5 @@ to: {to}
 <users_recent_sent_mail purpose="voice reference only; do not reuse their content">
 {_style_block(bundle)}
 </users_recent_sent_mail>
-{calibration}{revision}"""
+{_preferences_block(bundle)}{calibration}{revision}"""
     return DraftPayload(system=system, user=user)

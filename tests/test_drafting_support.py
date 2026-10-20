@@ -177,3 +177,16 @@ def seed_world(conn) -> SimpleNamespace:
         m1=m1, m2=m2, m3=m3, draft_msg=draft_msg, reaction=reaction, r1=r1,
         past_draft=past_draft, past_decision=past_decision, style=style,
     )  # fmt: skip
+
+
+def add_feedback(conn, thread, label, feedback, created_at, draft_id=None):
+    """A decision with user text on `thread` (a fresh draft unless `draft_id` is given)."""
+    if draft_id is None:
+        draft_id = repo.insert_draft(
+            conn,
+            Draft(thread_id=thread.id, kind="reply", body="b", created_at=created_at),
+        ).id
+    return repo.insert_decision(
+        conn,
+        Decision(draft_id=draft_id, label=label, feedback=feedback, created_at=created_at),
+    )

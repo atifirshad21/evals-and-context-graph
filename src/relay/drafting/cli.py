@@ -26,6 +26,7 @@ from langgraph.types import Command
 from psycopg.rows import dict_row
 
 from relay import db
+from relay import preferences as prefs_mod
 from relay.drafting.backfill import backfill_drafts
 from relay.drafting.gaps import classify_gaps, context_gap_report
 from relay.drafting.graph import build_graph, split_questions
@@ -238,6 +239,27 @@ def run(
             typer.echo(f"gmail draft: {result.get('gmail_draft_id')}")
     elif decision["label"] == "respond":
         typer.echo("Round limit reached; feedback logged, no further draft.")
+    elif decision["label"] == "ignore" and decision.get("feedback"):
+        typer.echo("Reason logged; no further draft.")
+
+
+@app.command("prefs")
+def prefs_cmd(
+    email: Annotated[
+        str | None, typer.Option("--email", help="Limit to one account (default: all).")
+    ] = None,
+    counterpart: Annotated[
+        str | None,
+        typer.Option("--counterpart", help="Put this person's items ahead of the rest."),
+    ] = None,
+) -> None:
+    """Show what you have told the agent: ignore reasons, standing rules and answers.
+
+    This is the block the drafting and triage prompts include. Reads the database only.
+    """
+    with db.connect() as conn:
+        found = prefs_mod.collect(conn, email, counterpart)
+    typer.echo(prefs_mod.render(found) or "Nothing yet. Respond with 'ignore: <why>' on a card.")
 
 
 @app.command()

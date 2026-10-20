@@ -12,11 +12,11 @@ from relay.drafting.prompts import (
     DraftOutput,
     build_payload,
 )
-from test_drafting_support import add_message, add_thread, day, seed_world
+from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v2"
+    assert DRAFT_PROMPT_VERSION == "draft-v3"
     for phrase in ("first person", "I hope this finds you well", "bullet", "[date]", "rationale"):
         assert phrase in SYSTEM_PROMPT
 
@@ -85,3 +85,20 @@ def test_draft_output_schema():
     with pytest.raises(pydantic.ValidationError):
         DraftOutput(body="b", rationale="r", context_used=[], predicted_decision="send",
                     prediction_confidence=0.2)  # fmt: skip
+
+
+def test_payload_includes_the_preferences_block_only_when_there_are_some(conn):
+    w = seed_world(conn)
+    empty = build_payload(gather(conn, w.thread.id), "reply", None)
+    assert "What the user has told the agent" not in empty.user
+    assert "user_preferences" not in empty.user
+
+    add_feedback(conn, w.thread, "ignore", "from now on never draft for school emails", day(-2))
+    add_feedback(conn, w.thread, "ignore", "ignore: family matter", day(-3))
+    p = build_payload(gather(conn, w.thread.id), "reply", None)
+    assert "What the user has told the agent" in p.user
+    assert "instruction [alice@example.test]: from now on never draft for school emails" in p.user
+    assert "ignore_reason [alice@example.test]: ignore: family matter" in p.user
+    assert "Follow standing instructions. If an ignore reason says this kind of thread " in p.user
+    assert "keep the draft minimal." in p.user
+    assert p.user.index("from now on never") < p.user.index("ignore: family matter")

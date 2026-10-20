@@ -20,6 +20,7 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import TypeAdapter
 
+from relay import preferences as prefs_mod
 from relay import repo
 from relay.models import DraftKind, Message
 from relay.triage.context import is_reaction_body, normalize_email, not_draft_sql, not_reaction_sql
@@ -101,6 +102,7 @@ class ContextBundle:
     meetings: list[MeetingContext] = field(default_factory=list)
     decisions: list[PriorDecision] = field(default_factory=list)
     style_samples: list[StyleSample] = field(default_factory=list)
+    preferences: list[prefs_mod.Preference] = field(default_factory=list)
     as_of: datetime | None = None
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
@@ -121,6 +123,7 @@ class ContextBundle:
             "meetings": [str(m.meeting_id) for m in self.meetings],
             "decisions": [str(d.decision_id) for d in self.decisions],
             "style_samples": [str(s.message_id) for s in self.style_samples],
+            "preferences": [str(p.decision_id) for p in self.preferences],
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -416,5 +419,6 @@ def gather(
         meetings=_meetings(conn, addr, as_of) if addr else [],
         decisions=_prior_decisions(conn, addr, as_of) if addr else [],
         style_samples=_style_samples(conn, as_of),
+        preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),
         as_of=as_of,
     )

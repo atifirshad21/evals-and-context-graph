@@ -7,9 +7,9 @@ from datetime import UTC, datetime
 import pytest
 
 from relay import repo
-from relay.drafting.context import SUMMARY_CHARS, gather
+from relay.drafting.context import SUMMARY_CHARS, ContextBundle, gather
 from relay.models import Decision, Draft, Meeting
-from test_drafting_support import add_message, add_thread, day, seed_world
+from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
 
 def test_gather_collects_each_kind_of_context(conn):
@@ -51,7 +51,15 @@ def test_trajectory_lists_the_ids_read(conn):
     w = seed_world(conn)
     b = gather(conn, w.thread.id)
     t = b.trajectory()
-    assert set(t) == {"messages_read", "related_threads", "meetings", "decisions", "style_samples"}
+    assert set(t) == {
+        "messages_read",
+        "related_threads",
+        "meetings",
+        "decisions",
+        "style_samples",
+        "preferences",
+    }
+    assert t["preferences"] == []
     assert t["messages_read"] == [str(w.m1.id), str(w.m2.id), str(w.m3.id)]
     assert t["related_threads"] == [str(w.related.id)]
     assert t["meetings"] == [str(w.meeting.id)]
@@ -176,3 +184,17 @@ def test_items_are_tagged_for_the_prompt_and_judge(conn):
     assert any("Q3 planning" in line for line in b.context_items())
     assert isinstance(b.as_of, (type(None), datetime))
     assert datetime(2026, 9, 1, tzinfo=UTC) <= w.m1.sent_at
+
+
+def test_gather_carries_preferences_and_lists_their_ids_in_the_trajectory(conn):
+    w = seed_world(conn)
+    d = add_feedback(conn, w.thread, "ignore", "ignore: family matter", day(-2))
+    b = gather(conn, w.thread.id)
+    assert [(p.kind, p.text, p.counterpart) for p in b.preferences] == [
+        ("ignore_reason", "ignore: family matter", "alice@example.test")
+    ]
+    assert b.trajectory()["preferences"] == [str(d.id)]
+    # survives the checkpointer round trip
+    assert ContextBundle.from_state(b.to_state()).preferences == b.preferences
+    # a later decision is invisible to a replay as of an earlier date
+    assert gather(conn, w.thread.id, as_of=day(-3)).preferences == []

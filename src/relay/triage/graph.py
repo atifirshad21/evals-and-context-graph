@@ -16,9 +16,15 @@ import psycopg
 from langgraph.graph import END, START, StateGraph
 from psycopg.rows import dict_row
 
+from relay import preferences as prefs_mod
 from relay import repo
 from relay.models import Message, TriageDecision
-from relay.triage.context import account_id_for, is_known_sender, is_reaction_body
+from relay.triage.context import (
+    account_id_for,
+    is_known_sender,
+    is_reaction_body,
+    normalize_email,
+)
 from relay.triage.model import AnthropicTriageModel, TriageModelError
 from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput, build_payload
 from relay.triage.rules import (
@@ -127,7 +133,16 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
         return "record" if state["rule"] is not None else "classify"
 
     def classify(state: TriageState) -> TriageState:
-        payload = build_payload(state["message"], state["ctx"], state["thread_context"])
+        msg = state["message"]
+        account = conn.execute(
+            "select email from accounts where id = %s", (msg.account_id,)
+        ).fetchone()
+        prefs = prefs_mod.collect(
+            conn,
+            account[0] if account else None,
+            normalize_email(msg.from_email) or None,
+        )
+        payload = build_payload(msg, state["ctx"], state["thread_context"], prefs)
         return {"output": classifier.invoke(payload)}
 
     def record(state: TriageState) -> TriageState:

@@ -9,11 +9,11 @@ import pydantic
 import pytest
 
 from relay import repo
-from relay.models import Account, Message, Thread
+from relay.models import Account, Decision, Draft, Message, Thread
 from relay.triage.backfill import evaluate
 from relay.triage.graph import build_graph, pending_message_ids, triage_message, triage_pending
 from relay.triage.model import TRIAGE_MODEL, AnthropicTriageModel, TriageModelError
-from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput
+from relay.triage.prompts import PREFERENCES_NOTE, PROMPT_VERSION, PromptPayload, TriageOutput
 from relay.triage.rules import RULES_VERSION
 
 NOW = datetime.now(UTC)
@@ -78,6 +78,43 @@ def account(conn):
 
 def decisions(conn):
     return conn.execute("select count(*) from triage_decisions").fetchone()[0]
+
+
+def tell_the_agent(conn, account, thread_key, sender, text, label="ignore"):
+    """A decision with user text on a thread whose other party is `sender`."""
+    m = add_message(
+        conn, account, thread_key, f"{thread_key}-m", "inbound", ago(20), from_email=sender
+    )
+    draft = repo.insert_draft(conn, Draft(thread_id=m.thread_id, kind="reply", body="b"))
+    repo.insert_decision(conn, Decision(draft_id=draft.id, label=label, feedback=text))
+
+
+def test_model_prompt_carries_preferences_only_when_there_are_some(conn, account):
+    first = add_message(conn, account, "t1", "m1", "inbound", ago(2), subject="Question")
+    stub = StubModel()
+    triage_message(conn, first.id, model=stub)
+    assert "user_preferences" not in stub.calls[0].user
+    assert stub.calls[0].prompt_version == "triage-v4"
+
+    tell_the_agent(conn, account, "t-old", "bob@example.test", "ignore: bob newsletters")
+    tell_the_agent(conn, account, "t-old2", "alice@example.test", "ignore: alice jokes")
+    tell_the_agent(conn, account, "t-rule", "carol@example.test", "never draft for carol")
+    second = add_message(conn, account, "t2", "m2", "inbound", ago(1), subject="Another question")
+    triage_message(conn, second.id, model=stub)
+    user = stub.calls[1].user
+    assert "What the user has told the agent" in user
+    assert PREFERENCES_NOTE in user
+    # instruction first, then the sender's own item (Alice wrote message 2), then the rest
+    assert user.index("never draft for carol") < user.index("ignore: alice jokes")
+    assert user.index("ignore: alice jokes") < user.index("ignore: bob newsletters")
+
+
+def test_rules_only_decisions_never_look_up_preferences(conn, account):
+    tell_the_agent(conn, account, "t-old", "bob@example.test", "ignore: bob")
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(1), labels=["CATEGORY_PROMOTIONS"])
+    stub = StubModel()
+    triage_message(conn, msg.id, model=stub)
+    assert stub.calls == []
 
 
 def test_promo_message_never_reaches_model(conn, account):

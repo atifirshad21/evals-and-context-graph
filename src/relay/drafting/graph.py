@@ -29,6 +29,7 @@ import psycopg
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from relay import preferences as prefs_mod
 from relay import repo
 from relay.drafting import context as ctx
 from relay.drafting.calibration import compute_base_rates
@@ -55,6 +56,10 @@ MAX_ROUNDS = 3
 ACTION_NAME = "send_email_draft"
 HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
 QUESTIONS_HEADER = "The agent needs from you:"
+IGNORE_HINT = (
+    "To ignore with a reason, respond with: ignore: <why>. "
+    "To set a standing rule: from now on <rule>."
+)
 
 
 class DraftModel(Protocol):
@@ -138,7 +143,7 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
     ]
     if state.get("feedback"):
         lines += ["", f"Your last note: {state['feedback']}"]
-    lines += ["", "Accepting saves a Gmail draft. Nothing is sent."]
+    lines += ["", "Accepting saves a Gmail draft. Nothing is sent.", IGNORE_HINT]
 
     return {
         "action_request": {
@@ -302,6 +307,10 @@ def build_graph(
                 diff=diff,
                 judge=judged,
             )
+        elif resp["type"] == "response" and prefs_mod.is_no_redraft(resp["text"]):
+            # A reason or a standing rule, not an answer: Agent Inbox's Ignore has no text
+            # field, so this is how the user says why. Logged as an ignore, never re-drafted.
+            event = Decision(draft_id=state["draft_id"], label="ignore", feedback=resp["text"])
         elif resp["type"] == "response":
             feedback = resp["text"]
             event = Decision(draft_id=state["draft_id"], label="respond", feedback=feedback)

@@ -15,6 +15,7 @@ from test_drafting_support import (
     StubDraftModel,
     StubGmail,
     StubJudge,
+    add_feedback,
     add_message,
     add_thread,
     day,
@@ -103,6 +104,42 @@ def test_run_respond_then_ignore(conn, wired):
     assert [d[0] for d in decisions(conn, w)] == ["respond", "ignore"]
     assert "(draft 2)" in result.output
     assert gmail.calls == []
+
+
+def test_run_respond_with_an_ignore_reason_stops_without_a_redraft(conn, wired):
+    w, gmail, _ = wired
+    result = invoke(w, input="r\nignore: family matter\n")
+    assert result.exit_code == 0, result.output
+    assert "ignore: <why>" in result.output  # the card tells the user how
+    assert "Reason logged; no further draft." in result.output
+    assert "(draft 2)" not in result.output
+    assert conn.execute(
+        f"select label, feedback from decisions where draft_id <> '{w.past_draft.id}'"
+    ).fetchall() == [("ignore", "ignore: family matter")]
+    assert gmail.calls == []
+
+
+def test_prefs_prints_what_the_user_has_told_the_agent(conn, wired):
+    w, _, _ = wired
+    empty = runner.invoke(cli.app, ["prefs", "--email", "me@example.test"])
+    assert empty.exit_code == 0, empty.output
+    assert "What the user has told the agent" not in empty.output
+    assert "Nothing yet" in empty.output
+
+    add_feedback(conn, w.thread, "ignore", "ignore: family matter", day(1))
+    add_feedback(conn, w.thread, "ignore", "from now on never draft for school", day(0))
+    result = runner.invoke(
+        cli.app, ["prefs", "--email", "me@example.test", "--counterpart", "alice@example.test"]
+    )
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "What the user has told the agent:"
+    assert lines[1:] == [
+        "- 2026-09-01 instruction [alice@example.test]: from now on never draft for school",
+        "- 2026-09-02 ignore_reason [alice@example.test]: ignore: family matter",
+    ]
+    other = runner.invoke(cli.app, ["prefs", "--email", "nobody@example.test"])
+    assert "Nothing yet" in other.output
 
 
 def test_run_rejects_unknown_letters_and_hides_respond_on_the_last_round(conn, wired):

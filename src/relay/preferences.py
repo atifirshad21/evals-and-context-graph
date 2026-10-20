@@ -1,0 +1,194 @@
+"""Preference memory: what the user has told the agent, read back from the decision log.
+
+Every `respond` and `ignore` decision can carry text. That text is the only place the
+user says *why*. `collect` turns it into a short list the drafting and triage prompts
+show the model, so a reason given once ("ignore: family matter") or a standing rule
+("from now on never draft for school emails") is not lost.
+
+Nothing is stored here: the decisions table stays the single source, and it stays
+append-only. Decisions written by the backfill or by the watcher noticing a card was
+answered in Gmail carry machine text, not the user's words, and are skipped.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Literal
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+
+from relay.triage.context import normalize_email
+
+PreferenceKind = Literal["ignore_reason", "instruction", "answer"]
+
+IGNORE_PREFIXES = ("ignore", "skip", "no draft", "don't", "do not", "not needed", "stop")
+INSTRUCTION_PREFIXES = ("in future", "from now on", "never", "always")
+# Machine-written feedback, not something the user said.
+EXCLUDED_PREFIXES = ("backfill", "answered in gmail")
+
+HEADER = "What the user has told the agent"
+TEXT_CHARS = 300
+
+
+def _prefix_re(prefixes: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(r"^(?:" + "|".join(re.escape(p) for p in prefixes) + r")\b")
+
+
+_IGNORE_RE = _prefix_re(IGNORE_PREFIXES)
+_INSTRUCTION_RE = _prefix_re(INSTRUCTION_PREFIXES)
+
+
+def _norm(text: str | None) -> str:
+    return (text or "").replace("’", "'").strip().lower()
+
+
+def is_instruction(text: str | None) -> bool:
+    """A standing rule about future behaviour: starts with in future / from now on / never /
+    always."""
+    return bool(_INSTRUCTION_RE.match(_norm(text)))
+
+
+def is_ignore_reason(text: str | None) -> bool:
+    """Starts with ignore / skip / no draft / don't / do not / not needed / stop."""
+    return bool(_IGNORE_RE.match(_norm(text)))
+
+
+def is_no_redraft(text: str | None) -> bool:
+    """A `respond` text that is a reason or a rule, not an answer: it must not re-draft."""
+    return is_ignore_reason(text) or is_instruction(text)
+
+
+def classify(text: str | None, label: str = "respond") -> PreferenceKind:
+    """Instruction beats ignore reason beats answer. A bare ignore decision with other text
+    is still an ignore reason."""
+    if is_instruction(text):
+        return "instruction"
+    if is_ignore_reason(text) or label == "ignore":
+        return "ignore_reason"
+    return "answer"
+
+
+@dataclass(frozen=True)
+class Preference:
+    kind: PreferenceKind
+    text: str
+    created_at: datetime | None
+    counterpart: str | None  # the thread's main non-user address
+    thread_subject: str | None
+    decision_id: UUID | None = None
+
+
+def _counterparts(
+    conn: psycopg.Connection, thread_ids: list, user_emails: set[str]
+) -> dict[object, str | None]:
+    """The non-user address that appears most in each thread (latest wins ties)."""
+    if not thread_ids:
+        return {}
+    counts: dict[object, Counter[str]] = {t: Counter() for t in thread_ids}
+    last_seen: dict[object, dict[str, int]] = {t: {} for t in thread_ids}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            select thread_id, direction, from_email, to_emails
+            from messages
+            where thread_id = any(%s) and not ('DRAFT' = any(coalesce(labels, '{}')))
+            order by sent_at nulls last, id
+            """,
+            (thread_ids,),
+        )
+        for i, m in enumerate(cur.fetchall()):
+            raw = (m["to_emails"] or []) if m["direction"] == "outbound" else [m["from_email"]]
+            for addr in (normalize_email(a) for a in raw):
+                if addr and addr not in user_emails:
+                    counts[m["thread_id"]][addr] += 1
+                    last_seen[m["thread_id"]][addr] = i
+    out: dict[object, str | None] = {}
+    for t, c in counts.items():
+        out[t] = max(c, key=lambda a: (c[a], last_seen[t][a])) if c else None
+    return out
+
+
+def collect(
+    conn: psycopg.Connection,
+    account_email: str | None = None,
+    counterpart_email: str | None = None,
+    since_days: int = 180,
+    limit: int = 12,
+    *,
+    as_of: datetime | None = None,
+) -> list[Preference]:
+    """What the user has said in `respond` / `ignore` decisions of the last `since_days`.
+
+    `account_email` limits to one mailbox (default: all). `counterpart_email` does not
+    filter; it moves that person's items ahead of the rest. Order: instructions first,
+    then counterpart-specific items, then newest. `as_of` hides decisions made after it
+    (a replay must not see the future).
+    """
+    end = as_of or datetime.now(UTC)
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            select d.id, d.label, d.feedback, d.created_at, dr.thread_id, t.subject
+            from decisions d
+            join drafts dr on dr.id = d.draft_id
+            join threads t on t.id = dr.thread_id
+            join accounts a on a.id = t.account_id
+            where d.label in ('ignore', 'respond')
+              and btrim(coalesce(d.feedback, '')) <> ''
+              and d.created_at >= %(since)s
+              and d.created_at <= %(end)s
+              and (%(account)s::text is null or lower(a.email) = %(account)s)
+            """,
+            {
+                "since": end - timedelta(days=since_days),
+                "end": end,
+                "account": account_email.strip().lower() if account_email else None,
+            },
+        )
+        rows = [r for r in cur.fetchall() if not _norm(r["feedback"]).startswith(EXCLUDED_PREFIXES)]
+        cur.execute("select email from accounts")
+        user_emails = {r["email"].lower() for r in cur.fetchall()}
+
+    who = _counterparts(conn, sorted({r["thread_id"] for r in rows}, key=str), user_emails)
+    wanted = normalize_email(counterpart_email)
+    prefs = [
+        Preference(
+            kind=classify(r["feedback"], r["label"]),
+            text=r["feedback"].strip(),
+            created_at=r["created_at"],
+            counterpart=who.get(r["thread_id"]),
+            thread_subject=r["subject"],
+            decision_id=r["id"],
+        )
+        for r in rows
+    ]
+    epoch = datetime.min.replace(tzinfo=UTC)
+    prefs.sort(
+        key=lambda p: (
+            p.kind != "instruction",
+            not (wanted and p.counterpart == wanted),
+            -(p.created_at or epoch).timestamp(),
+        )
+    )
+    return prefs[:limit]
+
+
+def render(prefs: list[Preference]) -> str:
+    """A short block, one line per item: date, kind, counterpart if any, text. Empty string
+    when there is nothing."""
+    if not prefs:
+        return ""
+    lines = [f"{HEADER}:"]
+    for p in prefs:
+        date = p.created_at.strftime("%Y-%m-%d") if p.created_at else "????-??-??"
+        who = f" [{p.counterpart}]" if p.counterpart else ""
+        text = " ".join(p.text.split())
+        if len(text) > TEXT_CHARS:
+            text = text[: TEXT_CHARS - 1] + "…"
+        lines.append(f"- {date} {p.kind}{who}: {text}")
+    return "\n".join(lines)
