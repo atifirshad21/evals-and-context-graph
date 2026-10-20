@@ -11,6 +11,7 @@ from relay.evals.cli import app as evals_app
 from relay.gmail.cli import app as gmail_app
 from relay.granola.cli import app as granola_app
 from relay.triage.cli import app as triage_app
+from relay.watch import app as watch_app
 
 app = typer.Typer(help="Relay: email triage and drafting with an append-only context graph.")
 app.add_typer(gmail_app, name="gmail", help="Gmail accounts and sync.")
@@ -18,6 +19,7 @@ app.add_typer(triage_app, name="triage", help="Triage inbound mail, detect silen
 app.add_typer(granola_app, name="granola", help="Import Granola meeting notes.")
 app.add_typer(draft_app, name="draft", help="Draft replies and follow-ups with human review.")
 app.add_typer(evals_app, name="evals", help="Link decisions to outcomes and score them.")
+app.add_typer(watch_app, name="watch", help="Keep the system live: sync, triage, submit drafts to Agent Inbox, link outcomes.")
 
 
 @app.command()

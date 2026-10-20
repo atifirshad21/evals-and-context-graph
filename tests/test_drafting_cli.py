@@ -11,7 +11,15 @@ from relay import repo
 from relay.drafting import cli
 from relay.drafting.graph import build_graph
 from relay.models import Draft, TriageDecision
-from test_drafting_support import StubDraftModel, StubGmail, StubJudge, day, seed_world
+from test_drafting_support import (
+    StubDraftModel,
+    StubGmail,
+    StubJudge,
+    add_message,
+    add_thread,
+    day,
+    seed_world,
+)
 
 runner = CliRunner()
 
@@ -106,35 +114,83 @@ def test_run_rejects_unknown_letters_and_hides_respond_on_the_last_round(conn, w
     assert [d[0] for d in decisions(conn, w)] == ["respond", "respond", "ignore"]
 
 
-def test_pending_lists_triaged_threads_without_a_draft(conn):
+def _triage(conn, w, message, label, created_at, reason="r"):
+    repo.insert_triage_decision(
+        conn,
+        TriageDecision(message_id=message.id, account_id=w.me.id, label=label,
+                       reason=reason, created_at=created_at),
+    )  # fmt: skip
+
+
+def _silent_thread(conn, w):
+    """A second thread where the user spoke last (a follow-up candidate)."""
+    t = add_thread(conn, w.me, "t-silent", "Quiet thread")
+    add_message(conn, w.me, t, "s1", "inbound", day(0), "Hello?")
+    s2 = add_message(conn, w.me, t, "s2", "outbound", day(1), "Here is the proposal.")
+    return t, s2
+
+
+def test_pending_returns_both_kinds_one_per_thread(conn):
     w = seed_world(conn)
-
-    def triage(message, label, created_at, reason="r"):
-        repo.insert_triage_decision(
-            conn,
-            TriageDecision(message_id=message.id, account_id=w.me.id, label=label,
-                           reason=reason, created_at=created_at),
-        )  # fmt: skip
-
-    triage(w.m3, "draft_reply", day(3.1), "Alice asks about Thursday")
-    triage(w.m2, "draft_followup", day(9), "silent for a week")
-    triage(w.m1, "notify", day(1))  # not a draft label
+    _, s2 = _silent_thread(conn, w)
+    _triage(conn, w, w.m3, "draft_reply", day(3.1), "Alice asks about Thursday")
+    _triage(conn, w, s2, "draft_followup", day(9), "silent for a week")
+    _triage(conn, w, w.m1, "notify", day(1))  # not a draft label
     # a later triage supersedes an earlier draft_reply on the same message
-    triage(w.m1, "draft_reply", day(0.1))
-    triage(w.m1, "ignore", day(0.2))
+    _triage(conn, w, w.m1, "draft_reply", day(0.1))
+    _triage(conn, w, w.m1, "ignore", day(0.2))
 
     found = cli.pending_candidates(conn, "me@example.test")
-    assert [(c.kind, c.message_id) for c in found] == [("followup", w.m2.id), ("reply", w.m3.id)]
+    assert [(c.kind, c.message_id) for c in found] == [("followup", s2.id), ("reply", w.m3.id)]
     assert found[1].subject == "Planning sync" and found[1].reason == "Alice asks about Thursday"
+    assert found[1].from_email == "alice@example.test" and found[1].decided_at == day(3.1)
 
-    # once a draft was triggered by that message it is no longer pending
+    with pytest.raises(ValueError, match="unknown account"):
+        cli.pending_candidates(conn, "nobody@example.test")
+
+
+def test_pending_keeps_the_latest_decision_per_thread(conn):
+    w = seed_world(conn)
+    # m1 is buried by the user's own reply m2, so only m3 (newer decision) qualifies anyway
+    _triage(conn, w, w.m1, "draft_reply", day(0.1))
+    _triage(conn, w, w.m3, "draft_reply", day(3.1))
+    found = cli.pending_candidates(conn, "me@example.test")
+    assert [c.message_id for c in found] == [w.m3.id]
+
+
+def test_pending_excludes_a_thread_the_user_already_replied_to(conn):
+    w = seed_world(conn)
+    _triage(conn, w, w.m3, "draft_reply", day(3.1))
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 1
+    # a Gmail draft and an emoji reaction after m3 are not a reply
+    add_message(conn, w.me, w.thread, "d2", "outbound", day(3.2), "wip", labels=["DRAFT"])
+    add_message(conn, w.me, w.thread, "r2", "outbound", day(3.3), "\U0001f44d")
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 1
+    # the user's real reply removes it
+    add_message(conn, w.me, w.thread, "m4", "outbound", day(3.5), "Thursday works.")
+    assert cli.pending_candidates(conn, "me@example.test") == []
+
+
+def test_pending_excludes_an_already_drafted_message(conn):
+    w = seed_world(conn)
+    t, s2 = _silent_thread(conn, w)
+    _triage(conn, w, w.m3, "draft_reply", day(3.1))
+    _triage(conn, w, s2, "draft_followup", day(9))
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 2
+
+    # a draft triggered by that message
     repo.insert_draft(
         conn, Draft(thread_id=w.thread.id, trigger_message_id=w.m3.id, kind="reply", body="b")
     )
     assert [c.kind for c in cli.pending_candidates(conn, "me@example.test")] == ["followup"]
 
-    with pytest.raises(ValueError, match="unknown account"):
-        cli.pending_candidates(conn, "nobody@example.test")
+    # a followup is also covered by any draft on the thread created after the decision
+    repo.insert_draft(
+        conn, Draft(thread_id=t.id, kind="followup", body="early", created_at=day(8))
+    )  # before the decision at day 9: still pending
+    assert [c.kind for c in cli.pending_candidates(conn, "me@example.test")] == ["followup"]
+    repo.insert_draft(conn, Draft(thread_id=t.id, kind="followup", body="f", created_at=day(10)))
+    assert cli.pending_candidates(conn, "me@example.test") == []
 
 
 def test_pending_command_output(conn, fresh_db, monkeypatch):

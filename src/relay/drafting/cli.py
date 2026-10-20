@@ -30,7 +30,7 @@ from relay.drafting.backfill import backfill_drafts
 from relay.drafting.gaps import classify_gaps, context_gap_report
 from relay.drafting.graph import build_graph, split_questions
 from relay.drafting.model import DraftModelError
-from relay.triage.context import account_id_for
+from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
 
 app = typer.Typer(help="Drafting: write a reply or follow-up and log the human decision.")
 
@@ -53,12 +53,18 @@ class Candidate:
 
 
 def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Candidate]:
-    """Threads whose latest triage decision is draft_reply / draft_followup and that have
-    no draft yet (no draft was triggered by that message). Newest decision first."""
+    """Threads that still want a draft. Newest decision first, one entry per thread.
+
+    A message qualifies when its latest triage decision is draft_reply / draft_followup,
+    the user has sent nothing in that thread after it (drafts and reactions are not sent
+    mail), and no draft exists for it: none triggered by that message, and for a
+    followup none on the thread created after the decision. Of a thread's qualifying
+    messages the one with the latest decision is returned.
+    """
     account_id_for(conn, account_email)  # unknown account -> ValueError
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            """
+            f"""
             with latest as (
                 select distinct on (td.message_id)
                        td.message_id, td.label, td.reason, td.created_at
@@ -67,16 +73,35 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
                 where a.email = %s
                 order by td.message_id, td.created_at desc, td.id
             )
-            select l.message_id, m.thread_id, t.subject, m.from_email, m.sent_at,
+            select distinct on (m.thread_id)
+                   l.message_id, m.thread_id, t.subject, m.from_email, m.sent_at,
                    l.label, l.reason, l.created_at
             from latest l
             join messages m on m.id = l.message_id
             join threads t on t.id = m.thread_id
             where l.label in ('draft_reply', 'draft_followup')
               and not exists (select 1 from drafts d where d.trigger_message_id = l.message_id)
-            order by l.created_at desc, l.message_id
+              and not (
+                  l.label = 'draft_followup'
+                  and exists (
+                      select 1 from drafts d
+                      where d.thread_id = m.thread_id and d.created_at > l.created_at
+                  )
+              )
+              and not exists (
+                  select 1 from messages o
+                  where o.thread_id = m.thread_id
+                    and o.direction = 'outbound'
+                    and {not_draft_sql("o")}
+                    and {not_reaction_sql("o")}
+                    and o.sent_at > m.sent_at
+              )
+            order by m.thread_id, l.created_at desc, l.message_id
             """,
             (account_email,),
+        )
+        rows = sorted(
+            cur.fetchall(), key=lambda r: (r["created_at"], r["message_id"]), reverse=True
         )
         return [
             Candidate(
@@ -89,7 +114,7 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
                 reason=r["reason"],
                 decided_at=r["created_at"],
             )
-            for r in cur.fetchall()
+            for r in rows
         ]
 
 
