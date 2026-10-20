@@ -21,7 +21,7 @@ from relay.models import Message, TriageDecision
 from relay.triage.context import account_id_for, is_known_sender, is_reaction_body
 from relay.triage.model import AnthropicTriageModel, TriageModelError
 from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput, build_payload
-from relay.triage.rules import RULES_VERSION, RuleResult, TriageContext, apply_rules
+from relay.triage.rules import RULES_VERSION, RuleResult, TriageContext, action_gate, apply_rules
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class TriageState(TypedDict, total=False):
     messages_read: list[UUID]
     ctx: TriageContext
     rule: RuleResult | None
+    gate: str | None
     output: TriageOutput | None
     decision: TriageDecision
 
@@ -108,7 +109,8 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
         }
 
     def run_rules(state: TriageState) -> TriageState:
-        return {"rule": apply_rules(state["message"], state["ctx"])}
+        msg, ctx = state["message"], state["ctx"]
+        return {"rule": apply_rules(msg, ctx), "gate": action_gate(msg, ctx)}
 
     def route(state: TriageState) -> str:
         return "record" if state["rule"] is not None else "classify"
@@ -124,6 +126,9 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
             "messages_read": [str(i) for i in state["messages_read"]],
             "rule": rule.rule_id if rule else None,
             "ctx": state["ctx"].flags(),
+            # The action phrase that opened the gate (automated/bulk rules stand down
+            # and the model decides), or None.
+            "gate": state.get("gate"),
         }
         if rule is not None:
             event = TriageDecision(

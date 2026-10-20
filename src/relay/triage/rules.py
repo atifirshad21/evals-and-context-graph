@@ -20,6 +20,35 @@ UPDATES_LABEL = "CATEGORY_UPDATES"
 _AUTOMATED_LOCAL_PART = re.compile(
     r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|mailer-daemon)([+._-].*)?$"
 )
+
+# Phrases that suggest a person may need to act on a message. When one appears in the
+# subject or the first GATE_BODY_CHARS of the body, the automated-sender and
+# List-Unsubscribe rules stand down and the model decides: a "no-reply" address still
+# sends "Online Interview Request" mail that the user has to answer. Matching is
+# case-insensitive with a leading word boundary (so "interviews" and "scheduled"
+# match, "unrequested" does not). Over-matching only costs a model call.
+ACTION_PHRASES: tuple[str, ...] = (
+    "interview",
+    "action required",
+    "action needed",
+    "please respond",
+    "please reply",
+    "please confirm",
+    "respond by",
+    "reply by",
+    "schedule",
+    "your application",
+    "offer letter",
+    "next steps",
+    "requested",
+    "awaiting your",
+)
+GATE_BODY_CHARS = 600
+_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (phrase, re.compile(r"\b" + r"\s+".join(map(re.escape, phrase.split())), re.IGNORECASE))
+    for phrase in ACTION_PHRASES
+)
+
 _INVITE_SUBJECT_PREFIXES = (
     "invitation:",
     "updated invitation:",
@@ -40,7 +69,7 @@ RULE_AUTOMATED_SENDER = "rule:automated_sender"
 RULE_LIST_UNSUBSCRIBE = "rule:list_unsubscribe"
 RULE_CALENDAR = "rule:calendar"
 RULE_UPDATES_UNKNOWN = "rule:updates_unknown_sender"
-RULES_VERSION = "triage-rules-v2"
+RULES_VERSION = "triage-rules-v3"
 
 
 def arrival_labels(labels: list[str] | None) -> list[str]:
@@ -84,6 +113,8 @@ class RuleResult:
     label: TriageLabel
     reason: str
     rule_id: str
+    # The action phrase the gate matched, if any (see `has_action_phrase`).
+    gate: str | None = None
 
 
 def raw_headers(raw: dict[str, Any] | None) -> dict[str, str]:
@@ -119,6 +150,28 @@ def subject_of(msg: Message, ctx: TriageContext) -> str:
     return (raw_headers(msg.raw).get("subject") or ctx.subject or "").strip()
 
 
+def has_action_phrase(subject: str | None, body: str | None) -> str | None:
+    """The first `ACTION_PHRASES` entry found in the subject or the first
+    `GATE_BODY_CHARS` characters of the body, else None."""
+    text = f"{subject or ''}\n{(body or '')[:GATE_BODY_CHARS]}"
+    for phrase, pattern in _ACTION_PATTERNS:
+        if pattern.search(text):
+            return phrase
+    return None
+
+
+def is_automated_sender(from_email: str | None) -> bool:
+    """True when the sender looks like a no-reply / notifications / mailer-daemon address."""
+    addr = normalize_email(from_email)
+    local = addr.split("@", 1)[0] if addr else ""
+    return bool(local and _AUTOMATED_LOCAL_PART.match(local))
+
+
+def action_gate(msg: Message, ctx: TriageContext) -> str | None:
+    """The action phrase found in this message's subject / opening body, if any."""
+    return has_action_phrase(subject_of(msg, ctx), msg.body_text or msg.snippet)
+
+
 def _has_calendar_part(raw: dict[str, Any] | None) -> bool:
     """True when `raw["mime_types"]` (every part MIME type, from Gmail sync) has a calendar part."""
     if not isinstance(raw, dict):
@@ -134,6 +187,8 @@ def _has_calendar_part(raw: dict[str, Any] | None) -> bool:
 
 def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
     labels = set(arrival_labels(msg.labels))
+    gate = action_gate(msg, ctx)
+    gate_note = f' (action phrase "{gate}" seen)' if gate else ""
 
     # 1. Gmail already filed it as promotions / social / forums.
     hit = sorted(labels & PROMO_LABELS)
@@ -142,14 +197,15 @@ def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
             "ignore", f"Gmail labelled this {hit[0]}, so it is bulk mail.", RULE_PROMO_LABEL
         )
 
-    # 2. Automated sender or bulk-mail header, unless a known person.
-    if not ctx.sender_known:
-        addr = normalize_email(msg.from_email)
-        local = addr.split("@", 1)[0] if addr else ""
-        if local and _AUTOMATED_LOCAL_PART.match(local):
+    # 2. Automated sender or bulk-mail header, unless a known person or the action
+    #    gate is open. An automated sender is only ever a notify: `ignore` is silent,
+    #    so a wrong call is invisible.
+    if not ctx.sender_known and gate is None:
+        if is_automated_sender(msg.from_email):
             return RuleResult(
-                "ignore",
-                f"Sender {addr} is an automated no-reply style address.",
+                "notify",
+                f"Sender {normalize_email(msg.from_email)} is an automated no-reply style "
+                "address and the text has no action phrase.",
                 RULE_AUTOMATED_SENDER,
             )
         if "list-unsubscribe" in raw_headers(msg.raw):
@@ -166,20 +222,26 @@ def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
     if any(lowered.startswith(prefix) for prefix in _INVITE_SUBJECT_PREFIXES):
         return RuleResult(
             "notify",
-            f'Subject "{subject[:60]}" is a calendar invitation or response.',
+            f'Subject "{subject[:60]}" is a calendar invitation or response{gate_note}.',
             RULE_CALENDAR,
+            gate,
         )
     if _has_calendar_part(msg.raw):
         return RuleResult(
-            "notify", "Message carries a calendar (text/calendar) part.", RULE_CALENDAR
+            "notify",
+            f"Message carries a calendar (text/calendar) part{gate_note}.",
+            RULE_CALENDAR,
+            gate,
         )
 
     # 4. Gmail "Updates" from someone we do not know.
     if UPDATES_LABEL in labels and not ctx.sender_known:
         return RuleResult(
             "notify",
-            "Gmail labelled this CATEGORY_UPDATES and the sender is not a known person.",
+            "Gmail labelled this CATEGORY_UPDATES and the sender is not a known person"
+            f"{gate_note}.",
             RULE_UPDATES_UNKNOWN,
+            gate,
         )
 
     return None

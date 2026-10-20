@@ -8,14 +8,18 @@ import pytest
 
 from relay.models import Message
 from relay.triage.rules import (
+    ACTION_PHRASES,
     RULE_AUTOMATED_SENDER,
     RULE_CALENDAR,
     RULE_LIST_UNSUBSCRIBE,
     RULE_PROMO_LABEL,
     RULE_UPDATES_UNKNOWN,
+    RULES_VERSION,
     TriageContext,
     apply_rules,
     arrival_labels,
+    has_action_phrase,
+    is_automated_sender,
     subject_of,
 )
 
@@ -61,11 +65,19 @@ def test_rule1_has_no_known_person_exception():
         "Shop <noreply@shop.test>",
     ],
 )
-def test_rule2_automated_sender_is_ignored_unless_known(sender):
+def test_rule2_automated_sender_is_notify_unless_known(sender):
     result = apply_rules(msg(from_email=sender), UNKNOWN)
     assert result is not None
-    assert (result.label, result.rule_id) == ("ignore", RULE_AUTOMATED_SENDER)
+    assert (result.label, result.rule_id) == ("notify", RULE_AUTOMATED_SENDER)
+    assert result.gate is None
+    assert "automated" in result.reason
     assert apply_rules(msg(from_email=sender), KNOWN) is None
+
+
+def test_rule2_automated_sender_never_maps_to_ignore():
+    # `ignore` is the silent bucket; only bulk-by-construction rules may use it.
+    result = apply_rules(msg(from_email="notifications@app.bamboohr.test"), UNKNOWN)
+    assert result is not None and result.label != "ignore"
 
 
 @pytest.mark.parametrize(
@@ -81,6 +93,100 @@ def test_rule2_list_unsubscribe_header_is_ignored_unless_known(raw):
     assert result is not None
     assert (result.label, result.rule_id) == ("ignore", RULE_LIST_UNSUBSCRIBE)
     assert apply_rules(msg(raw=raw), KNOWN) is None
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "Online Interview Request",
+        "ACTION REQUIRED: verify your account",
+        "Action needed on your account",
+        "Please respond to the survey",
+        "Next steps",
+        "Reply by Friday",
+    ],
+)
+def test_gate_automated_sender_with_action_subject_goes_to_model(subject):
+    ctx = TriageContext(subject=subject)
+    assert apply_rules(msg(from_email="notifications@app.bamboohr.test"), ctx) is None
+    # The message's own Subject header is what the gate reads.
+    own = msg(from_email="notifications@app.bamboohr.test", raw={"headers": {"Subject": subject}})
+    assert apply_rules(own, UNKNOWN) is None
+
+
+def test_gate_action_phrase_in_first_600_body_chars_only():
+    sender = "noreply@shop.test"
+    early = msg(from_email=sender, body_text="Hi,\n\nPlease confirm your booking.")
+    assert apply_rules(early, UNKNOWN) is None
+    late = msg(from_email=sender, body_text="x" * 600 + " please confirm")
+    result = apply_rules(late, UNKNOWN)
+    assert result is not None and result.rule_id == RULE_AUTOMATED_SENDER
+
+
+def test_gate_list_unsubscribe_mail_with_action_phrase_goes_to_model():
+    raw = {"headers": {"List-Unsubscribe": "<mailto:u@x.test>"}}
+    plain = msg(raw=raw, body_text="Check out our sale")
+    assert apply_rules(plain, UNKNOWN).rule_id == RULE_LIST_UNSUBSCRIBE
+    gated = msg(raw=raw, body_text="An update on your application to Acme.")
+    assert apply_rules(gated, UNKNOWN) is None
+
+
+def test_gate_does_not_touch_promo_label_rule():
+    promo = msg(labels=["CATEGORY_PROMOTIONS"], body_text="Interview tips, action required")
+    result = apply_rules(promo, TriageContext(subject="Schedule your free trial"))
+    assert result is not None
+    assert (result.label, result.rule_id) == ("ignore", RULE_PROMO_LABEL)
+
+
+def test_gate_known_person_with_action_phrase_is_unaffected():
+    # Known senders skip rule 2 whether or not the gate is open.
+    m = msg(from_email="noreply@shop.test")
+    assert apply_rules(m, TriageContext(sender_known=True, subject="Interview request")) is None
+    alice = msg(body_text="Can we schedule an interview?")
+    assert apply_rules(alice, TriageContext(sender_known=True)) is None
+
+
+def test_gate_phrase_is_recorded_when_a_later_rule_still_fires():
+    ctx = TriageContext(subject="Updated invitation: Interview with Sam")
+    result = apply_rules(msg(from_email="noreply@cal.test"), ctx)
+    assert result is not None and result.rule_id == RULE_CALENDAR
+    assert result.gate == "interview"
+    assert 'action phrase "interview"' in result.reason
+
+    updates = msg(labels=["INBOX", "CATEGORY_UPDATES"], body_text="Your application was received")
+    result = apply_rules(updates, UNKNOWN)
+    assert result is not None and result.rule_id == RULE_UPDATES_UNKNOWN
+    assert result.gate == "your application"
+    assert 'action phrase "your application"' in result.reason
+
+    # No phrase, no gate noise.
+    quiet = apply_rules(msg(labels=["CATEGORY_UPDATES"]), UNKNOWN)
+    assert quiet is not None and quiet.gate is None and "action phrase" not in quiet.reason
+
+
+@pytest.mark.parametrize("phrase", ACTION_PHRASES)
+def test_every_action_phrase_is_detected_case_insensitively(phrase):
+    assert has_action_phrase(f"Re: {phrase.upper()} today", None) == phrase
+    assert has_action_phrase(None, f"Hello. {phrase.title()}.") == phrase
+
+
+def test_has_action_phrase_edges():
+    assert has_action_phrase("Weekly digest", "Nothing to see") is None
+    assert has_action_phrase(None, None) is None
+    assert has_action_phrase("Interviews this week", None) == "interview"
+    assert has_action_phrase("unrequested", None) is None  # word boundary
+    assert has_action_phrase(None, "please   confirm") == "please confirm"
+
+
+def test_is_automated_sender():
+    assert is_automated_sender("Shop <noreply@shop.test>")
+    assert is_automated_sender("notifications@app.bamboohr.test")
+    assert not is_automated_sender("alice@example.test")
+    assert not is_automated_sender(None)
+
+
+def test_rules_version_bumped():
+    assert RULES_VERSION == "triage-rules-v3"
 
 
 @pytest.mark.parametrize(
@@ -182,7 +288,7 @@ def test_rules_apply_in_order():
     )
     # Rule 2 beats rule 4.
     updates_noreply = msg(from_email="noreply@x.test", labels=["CATEGORY_UPDATES"])
-    assert apply_rules(updates_noreply, UNKNOWN).label == "ignore"
+    assert apply_rules(updates_noreply, UNKNOWN).rule_id == RULE_AUTOMATED_SENDER
 
 
 def test_ctx_flags_omit_subject():

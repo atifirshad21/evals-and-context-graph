@@ -14,6 +14,7 @@ from relay.triage.backfill import evaluate
 from relay.triage.graph import build_graph, pending_message_ids, triage_message, triage_pending
 from relay.triage.model import TRIAGE_MODEL, AnthropicTriageModel, TriageModelError
 from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput
+from relay.triage.rules import RULES_VERSION
 
 NOW = datetime.now(UTC)
 
@@ -92,6 +93,70 @@ def test_promo_message_never_reaches_model(conn, account):
     assert decision.trajectory["rule"] == "rule:promo_label"
     assert decision.trajectory["messages_read"] == [str(msg.id)]
     assert "CATEGORY_PROMOTIONS" in decision.reason
+
+
+def test_automated_sender_without_action_phrase_is_a_free_notify(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        from_email="noreply@shop.test",
+        subject="Your receipt",
+        body_text="Thanks for your order.",
+    )
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert stub.calls == []
+    assert (decision.label, decision.model) == ("notify", "rule:automated_sender")
+    assert decision.prompt_version == RULES_VERSION
+    assert decision.trajectory["gate"] is None
+
+
+def test_action_gate_sends_automated_mail_to_the_model_and_is_traced(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        from_email="notifications@app.bamboohr.test",
+        subject="Online Interview Request",
+        body_text="Please pick a time.",
+    )
+    stub = StubModel(label="draft_reply", reason="Asks the user to pick an interview time.")
+    decision = triage_message(conn, msg.id, model=stub)
+    assert len(stub.calls) == 1
+    assert "Sender is an automated address" in stub.calls[0].user
+    assert decision.label == "draft_reply"
+    assert decision.trajectory["rule"] is None
+    assert decision.trajectory["gate"] == "interview"
+    stored = conn.execute(
+        "select trajectory->>'gate' from triage_decisions where id = %s", (decision.id,)
+    ).fetchone()
+    assert stored[0] == "interview"
+
+
+def test_gate_phrase_is_traced_when_a_later_rule_fires(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        from_email="noreply@cal.test",
+        subject="Invitation: Interview with Sam",
+    )
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert stub.calls == []
+    assert decision.model == "rule:calendar"
+    assert decision.trajectory["gate"] == "interview"
+    assert 'action phrase "interview"' in decision.reason
 
 
 def test_known_person_reaches_model_and_is_recorded(conn, account):

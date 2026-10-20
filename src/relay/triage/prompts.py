@@ -9,13 +9,18 @@ from typing import Literal
 from pydantic import BaseModel
 
 from relay.models import Message
-from relay.triage.rules import TriageContext, arrival_labels, subject_of
+from relay.triage.rules import TriageContext, arrival_labels, is_automated_sender, subject_of
 
-PROMPT_VERSION = "triage-v2"
+PROMPT_VERSION = "triage-v3"
 
 BODY_CHAR_LIMIT = 4_000
 THREAD_CONTEXT_MESSAGES = 5
 LINE_CHAR_LIMIT = 160
+
+AUTOMATED_SENDER_NOTE = (
+    "Sender is an automated address; decide whether the content needs a human reply "
+    "(for example an interview scheduling request) or is only a notification."
+)
 
 SYSTEM_PROMPT = """\
 You triage the inbox of one person, the mailbox owner ("the user"). For each inbound \
@@ -100,6 +105,8 @@ def build_payload(
     recent = thread_context[-THREAD_CONTEXT_MESSAGES:]
     thread_block = "\n".join(_thread_line(m) for m in recent) if recent else "(first message)"
 
+    automated_line = f"\n{AUTOMATED_SENDER_NOTE}" if is_automated_sender(msg.from_email) else ""
+
     user = f"""\
 <message>
 From: {msg.from_email or "unknown"}
@@ -118,6 +125,6 @@ Gmail labels: {", ".join(arrival_labels(msg.labels)) or "none"}
 <context>
 sender_is_known_person: {str(ctx.sender_known).lower()}
 prior_user_messages_in_thread: {ctx.prior_outbound_in_thread}
-thread_has_inbound_from_known_person: {str(ctx.thread_has_known_inbound).lower()}
+thread_has_inbound_from_known_person: {str(ctx.thread_has_known_inbound).lower()}{automated_line}
 </context>"""
     return PromptPayload(system=SYSTEM_PROMPT, user=user)
