@@ -21,15 +21,24 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Protocol
+from uuid import UUID
 
 import typer
 from google.auth.exceptions import RefreshError
+from psycopg.rows import dict_row
 
-from relay import db
+from relay import db, repo
+from relay.drafting.backfill import ACCEPT_THRESHOLD, MIN_REPLY_CHARS, similarity
 from relay.drafting.cli import pending_candidates
+from relay.drafting.context import gather
+from relay.drafting.graph import model_name
+from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
+from relay.drafting.quoting import strip_quoted
 from relay.evals.outcomes import link_outcomes
 from relay.gmail.auth import AuthError
 from relay.gmail.sync import sync_account
+from relay.models import Decision
+from relay.triage.context import not_draft_sql, not_reaction_sql
 from relay.triage.digest import detect_misses
 from relay.triage.followups import find_followup_candidates
 from relay.triage.graph import triage_pending
@@ -52,6 +61,8 @@ class Http(Protocol):
     def post(self, url: str, json: dict) -> dict: ...
 
     def get(self, url: str) -> dict: ...
+
+    def delete(self, url: str) -> dict: ...
 
 
 class UrllibHttp:
@@ -83,6 +94,9 @@ class UrllibHttp:
     def get(self, url: str) -> dict:
         return self._call(urllib.request.Request(url, method="GET"))
 
+    def delete(self, url: str) -> dict:
+        return self._call(urllib.request.Request(url, method="DELETE"))
+
 
 @dataclass
 class Submission:
@@ -104,6 +118,10 @@ class WatchReport:
     submitted: list[Submission] = field(default_factory=list)
     already_submitted: int = 0
     server_reachable: bool | None = None  # None: no submission was attempted
+    resolved_accept: int = 0  # cards the user answered in Gmail, by decision label
+    resolved_edit: int = 0
+    resolved_ignore: int = 0
+    resolved_subjects: list[str] = field(default_factory=list)
     outcomes_inserted: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -117,6 +135,13 @@ class WatchReport:
         labels = " ".join(f"{k}={v}" for k, v in sorted(self.triaged.items()))
         lines.append(f"  triage: {total} new" + (f" ({labels})" if labels else ""))
         lines.append(f"  followups: {self.followups} new; misses: {self.misses} new")
+        if self.resolved_subjects:
+            subjects = "; ".join(f'"{s}"' for s in self.resolved_subjects)
+            lines.append(
+                f"  answered in Gmail {len(self.resolved_subjects)} "
+                f"(accept={self.resolved_accept} edit={self.resolved_edit} "
+                f"ignore={self.resolved_ignore}): {subjects}"
+            )
         if self.submitted:
             items = "; ".join(f'{s.kind} "{s.subject or "(no subject)"}"' for s in self.submitted)
             lines.append(f"  submitted {len(self.submitted)}: {items}")
@@ -208,6 +233,7 @@ def run_once(
     http: Http | None = None,
     now: datetime | None = None,
     state_file: Path | None = None,
+    judge_model: JudgeModel | None = None,
 ) -> WatchReport:
     """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
     connection with one reconnect retry; pass a connection (tests) to use it throughout."""
@@ -263,7 +289,11 @@ def run_once(
             report.errors.append(_err(f"misses {email}", exc))
     report.triaged = dict(labels)
 
-    # 3. submit threads that want a draft
+    # 3a. cards the user already answered in Gmail become decisions and are closed
+    _resolve_step(conn, http, server, now, report, state_file or state_path(), judge_model,
+                  close_cards=submit)  # fmt: skip
+
+    # 3b. submit threads that want a draft
     if submit:
         _submit_candidates(conn, emails, server, http, now, report, state_file or state_path())
 
@@ -274,6 +304,47 @@ def run_once(
         report.errors.append(_err("outcomes", exc))
 
     return report
+
+
+def _resolve_step(
+    conn,
+    http: Http,
+    server: str,
+    now: datetime,
+    report: WatchReport,
+    path: Path,
+    judge_model: JudgeModel | None,
+    *,
+    close_cards: bool,
+) -> None:
+    try:
+        state = load_state(path, now)
+        if not any(
+            e.get("langgraph_thread_id") and not e.get("card_closed") for e in state.values()
+        ):
+            return
+        resolutions, errors = _step(
+            conn,
+            lambda c: resolve_answered(
+                c,
+                http=http if close_cards else None,
+                state=state,
+                judge_model=judge_model,
+                server=server,
+                now=now,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.errors.append(_err("resolving answered cards", exc))
+        return
+    report.errors.extend(errors)
+    for r in resolutions:
+        setattr(report, f"resolved_{r.label}", getattr(report, f"resolved_{r.label}") + 1)
+        report.resolved_subjects.append(r.subject or "(no subject)")
+    try:
+        save_state(path, state)
+    except OSError as exc:
+        report.errors.append(_err("saving watch state", exc))
 
 
 def _submit_candidates(
@@ -337,12 +408,171 @@ def _submit_candidates(
             "langgraph_thread_id": lg_thread,
             "run_id": run_id,
             "submitted_at": now.isoformat(),
+            "kind": c.kind,
+            "message_id": str(c.message_id),
         }
         report.submitted.append(Submission(key, c.kind, c.subject, lg_thread, run_id))
         try:
             save_state(path, state)
         except OSError as exc:
             report.errors.append(_err("saving watch state", exc))
+
+
+# --- cards answered in Gmail ---------------------------------------------------
+
+ANSWERED_FEEDBACK = "answered in Gmail"
+
+
+@dataclass
+class Resolution:
+    relay_thread_id: str
+    subject: str | None
+    label: str  # accept | edit | ignore
+    card_closed: bool
+
+
+def _find_draft(conn, thread_id: str, kind: str | None, message_id: str | None) -> dict | None:
+    """The draft the card showed: triggered by the submitted message for a reply, else the
+    latest draft on the thread (followups have no trigger of their own)."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        if message_id and kind != "followup":
+            cur.execute(
+                "select id, body, created_at from drafts where thread_id = %s "
+                "and trigger_message_id = %s order by created_at desc, id limit 1",
+                (thread_id, message_id),
+            )
+        else:
+            cur.execute(
+                "select id, body, created_at from drafts where thread_id = %s "
+                "order by created_at desc, id limit 1",
+                (thread_id,),
+            )
+        return cur.fetchone()
+
+
+def _find_reply(conn, thread_id: str, after: datetime) -> dict | None:
+    """The user's first real (non-draft, non-reaction) message in the thread after `after`."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            select o.id, o.sent_at, coalesce(o.body_text, '') as body
+            from messages o
+            where o.thread_id = %s
+              and o.direction = 'outbound'
+              and {not_draft_sql("o")}
+              and {not_reaction_sql("o")}
+              and o.sent_at > %s
+            order by o.sent_at, o.id
+            limit 1
+            """,
+            (thread_id, after),
+        )
+        return cur.fetchone()
+
+
+def _close_card(http: Http, server: str, entry: dict[str, Any]) -> str | None:
+    """DELETE the Agent Inbox card's LangGraph thread. Returns an error text, or None."""
+    try:
+        http.delete(f"{server}/threads/{entry['langgraph_thread_id']}")
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "code", None) == 404:  # already gone, e.g. closed from the inbox
+            return None
+        return _err("closing card", exc)
+    return None
+
+
+def resolve_answered(
+    conn,
+    *,
+    http: Http | None,
+    state: dict[str, dict[str, Any]],
+    judge_model: JudgeModel | None = None,
+    dry_run: bool = False,
+    server: str = DEFAULT_SERVER,
+    now: datetime | None = None,
+) -> tuple[list[Resolution], list[str]]:
+    """Turn replies the user sent from Gmail into decisions, then close their cards.
+
+    Mutates `state` (marks `resolved_at` / `card_closed`); the caller saves it. With
+    `dry_run` nothing is written or deleted. With `http=None` decisions are recorded but
+    cards are left open. Returns the resolutions and per-entry error messages.
+    """
+    now = now or datetime.now(UTC)
+    server = server.rstrip("/")
+    resolutions: list[Resolution] = []
+    errors: list[str] = []
+    judge = judge_model
+
+    for key, entry in state.items():
+        if not entry.get("langgraph_thread_id") or entry.get("card_closed"):
+            continue
+        try:
+            label = entry.get("resolved_label")
+            if not entry.get("resolved_at"):
+                draft = _find_draft(conn, key, entry.get("kind"), entry.get("message_id"))
+                if draft is None:
+                    continue
+                has_decision = conn.execute(
+                    "select 1 from decisions where draft_id = %s", (draft["id"],)
+                ).fetchone()
+                if has_decision:
+                    continue
+                reply = _find_reply(conn, key, draft["created_at"])
+                if reply is None:
+                    continue
+                final_body = strip_quoted(reply["body"])
+                label, category, diff, judged = "ignore", None, None, None
+                feedback = f"{ANSWERED_FEEDBACK} (short)"
+                if len(final_body) >= MIN_REPLY_CHARS:
+                    feedback = ANSWERED_FEEDBACK
+                    score = similarity(draft["body"], final_body)
+                    label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
+                    if label == "edit":
+                        diff = compute_diff(draft["body"], final_body)
+                        if not dry_run:
+                            if judge is None:
+                                from relay.drafting.model import AnthropicJudgeModel
+
+                                judge = AnthropicJudgeModel()
+                            bundle = gather(
+                                conn, UUID(key), as_of=reply["sent_at"] - timedelta(seconds=1)
+                            )
+                            verdict = classify_edit(draft["body"], final_body, bundle, judge)
+                            category = verdict.category
+                            judged = judge_record(verdict, model_name(judge))
+                if not dry_run:
+                    repo.insert_decision(
+                        conn,
+                        Decision(
+                            draft_id=draft["id"],
+                            label=label,  # type: ignore[arg-type]
+                            final_body=final_body,
+                            edit_category=category,  # type: ignore[arg-type]
+                            diff=diff,
+                            judge=judged,
+                            feedback=feedback,
+                            source="inbox",
+                        ),
+                    )
+                    entry["resolved_at"] = now.isoformat()
+                    entry["resolved_label"] = label
+                    entry["card_closed"] = False
+                fresh = True
+            else:
+                fresh = False  # decision recorded in an earlier cycle: only the DELETE is left
+            closed = False
+            if not dry_run and http is not None:
+                error = _close_card(http, server, entry)
+                closed = error is None
+                if error:
+                    errors.append(error)
+                entry["card_closed"] = closed
+            if fresh:
+                row = conn.execute("select subject from threads where id = %s", (key,)).fetchone()
+                resolutions.append(Resolution(key, row[0] if row else None, label, closed))
+        except Exception as exc:  # noqa: BLE001 - one bad entry must not block the rest
+            errors.append(_err(f"resolve {key}", exc))
+    return resolutions, errors
 
 
 # --- the loop ----------------------------------------------------------------
