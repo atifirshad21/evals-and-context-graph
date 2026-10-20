@@ -116,8 +116,8 @@ def skipped_digest(
 
     Shows `notify` entries only (`show_ignored=True` adds `ignore`). The header counts
     every skip by label either way. Entries rank model-decided before rule-decided,
-    then known senders first, then newest first. Receipts from automated senders
-    collapse into one summary line. A final section lists misses caught in the window,
+    then known senders first, then newest first. Rule-decided receipts from automated
+    senders collapse into one summary line. A final section lists misses caught in the window,
     so the digest doubles as the error report.
     """
     account_id = account_id_for(conn, account_email)
@@ -171,7 +171,8 @@ def skipped_digest(
         lines.append("")
         group_keys: list[str] = []
         for e in entries:
-            key = automated_group_key(e.sender, e.subject)
+            # Model-decided entries are rare and informative: always listed in full.
+            key = None if e.model_decided else automated_group_key(e.sender, e.subject)
             if key is not None:
                 group_keys.append(key)
                 continue

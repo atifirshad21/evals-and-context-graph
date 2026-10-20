@@ -346,6 +346,25 @@ def test_application_receipts_collapse_into_one_grouped_line(conn, account):
     assert "Lunch?" in text and "bob@friends.test" in text
 
 
+def test_model_decided_entries_from_automated_senders_are_never_collapsed(conn, account):
+    rule = add(
+        conn, account, "t1", "m1", "inbound", ago(0.5),
+        subject="Your application was sent to Acme", from_email="jobs@linkedin.com",
+    )  # fmt: skip
+    model = add(
+        conn, account, "t2", "m2", "inbound", ago(0.4),
+        subject="Your application: interview slot", from_email="no-reply@greenhouse-mail.io",
+    )  # fmt: skip
+    decide(conn, account, rule, "notify", model="rule:automated_sender")
+    decide(conn, account, model, "notify", model="claude-haiku")
+
+    text = skipped_digest(conn, account.email)
+
+    assert "interview slot" in text and "no-reply@greenhouse-mail.io" in text
+    assert "1 application receipts (linkedin.com \u00d71)" in text
+    assert "Your application was sent to Acme" not in text
+
+
 def test_group_line_truncates_long_breakdowns(conn, account):
     domains = [f"d{i}.test" for i in range(8)]
     for i, d in enumerate(domains):
@@ -353,7 +372,7 @@ def test_group_line_truncates_long_breakdowns(conn, account):
             conn, account, f"t{i}", f"m{i}", "inbound", ago(0.5),
             subject="Thank you for applying", from_email=f"x@{d}",
         )  # fmt: skip
-        decide(conn, account, m, "notify")
+        decide(conn, account, m, "notify", model="rule:automated_sender")
     group = next(
         line for line in lines_of(skipped_digest(conn, account.email)) if "receipts" in line
     )
