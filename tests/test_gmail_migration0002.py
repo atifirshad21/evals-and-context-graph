@@ -48,7 +48,7 @@ def test_migration_upgrades_a_database_that_already_has_data(fresh_db, tmp_path)
     assert run_migrations_on(conn, tmp_path) == ["0001_init"]
     conn.execute("insert into accounts (email) values ('old@example.test')")
 
-    assert run_migrations_on(conn) == [MIGRATION]
+    assert run_migrations_on(conn)[0] == MIGRATION  # later migrations follow
     row = conn.execute(
         "select sync_watermark, last_full_sync_at from accounts where email = 'old@example.test'"
     ).fetchone()
