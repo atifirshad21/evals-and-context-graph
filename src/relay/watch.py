@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 from uuid import UUID
 
+import psycopg
 import typer
 from google.auth.exceptions import RefreshError
 from psycopg.rows import dict_row
@@ -123,6 +124,7 @@ class WatchReport:
     resolved_edit: int = 0
     resolved_ignore: int = 0
     resolved_subjects: list[str] = field(default_factory=list)
+    cards_gone: int = 0  # entries whose server thread 404s: closed without a decision
     outcomes_inserted: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -143,6 +145,8 @@ class WatchReport:
                 f"(accept={self.resolved_accept} edit={self.resolved_edit} "
                 f"ignore={self.resolved_ignore}): {subjects}"
             )
+        if self.cards_gone:
+            lines.append(f"  cards gone from the server: {self.cards_gone}")
         if self.submitted:
             items = "; ".join(f'{s.kind} "{s.subject or "(no subject)"}"' for s in self.submitted)
             lines.append(f"  submitted {len(self.submitted)}: {items}")
@@ -324,16 +328,18 @@ def _resolve_step(
             e.get("langgraph_thread_id") and not e.get("card_closed") for e in state.values()
         ):
             return
-        resolutions, errors = _step(
+        before = {k for k, e in state.items() if e.get("resolved_label") == CARD_GONE}
+        # conn=None: resolve_answered gives each entry its own fresh connection
+        resolutions, errors = resolve_answered(
             conn,
-            lambda c: resolve_answered(
-                c,
-                http=http if close_cards else None,
-                state=state,
-                judge_model=judge_model,
-                server=server,
-                now=now,
-            ),
+            http=http if close_cards else None,
+            state=state,
+            judge_model=judge_model,
+            server=server,
+            now=now,
+        )
+        report.cards_gone = sum(
+            1 for k, e in state.items() if e.get("resolved_label") == CARD_GONE and k not in before
         )
     except Exception as exc:  # noqa: BLE001
         report.errors.append(_err("resolving answered cards", exc))
@@ -423,6 +429,7 @@ def _submit_candidates(
 
 ANSWERED_FEEDBACK = "answered in Gmail"
 ANSWERED_ELSEWHERE_FEEDBACK = "answered in Gmail (other account/thread)"
+CARD_GONE = "card_gone"  # the Agent Inbox card was deleted on the server; no decision exists
 
 
 @dataclass
@@ -504,6 +511,142 @@ def _close_card(http: Http, server: str, entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_not_found(exc: Exception) -> bool:
+    return getattr(exc, "code", None) == 404
+
+
+def _card_gone(http: Http, server: str, entry: dict[str, Any], now: datetime) -> bool | None:
+    """Does the card's LangGraph thread still exist? True when the server says 404.
+
+    Asked at most once per entry per cycle: the answer for `now` is cached in the entry.
+    Returns None when the server cannot be asked (unreachable, or any non-404 error), in
+    which case the caller carries on as if the card were there.
+    """
+    stamp = now.isoformat()
+    if entry.get("thread_checked_at") == stamp:
+        return False  # already checked this cycle and it existed
+    try:
+        http.get(f"{server}/threads/{entry['langgraph_thread_id']}")
+    except Exception as exc:  # noqa: BLE001
+        if _is_not_found(exc):
+            return True
+        return None
+    entry["thread_checked_at"] = stamp
+    return False
+
+
+def _ensure_alive(conn, reconnect, owned: list):
+    """Return `conn` if it still answers, else a new connection from `reconnect`.
+
+    A slow judge call can outlive the pooler's idle timeout. New connections are added to
+    `owned` so the caller closes them. Without `reconnect` the error propagates.
+    """
+    try:
+        conn.execute("select 1")
+        return conn
+    except psycopg.OperationalError:
+        if reconnect is None:
+            raise
+    fresh = reconnect()
+    owned.append(fresh)
+    return fresh
+
+
+def _resolve_entry(
+    conn,
+    key: str,
+    entry: dict[str, Any],
+    *,
+    http: Http | None,
+    server: str,
+    judge_box: dict[str, Any],
+    ctx: dict[str, Any],
+    errors: list[str],
+    dry_run: bool,
+    now: datetime,
+    reconnect=None,
+) -> Resolution | None:
+    """Resolve one state entry on `conn`. May be re-run on a new connection after an
+    OperationalError, so a judge verdict and the fresh flag live in `ctx` across runs."""
+    owned: list = []
+    try:
+        label = entry.get("resolved_label")
+        if not entry.get("resolved_at"):
+            draft = _find_draft(conn, key, entry.get("kind"), entry.get("message_id"))
+            if draft is None:
+                return None
+            has_decision = conn.execute(
+                "select 1 from decisions where draft_id = %s", (draft["id"],)
+            ).fetchone()
+            if has_decision:
+                return None
+            reply = _find_reply(conn, key, draft["created_at"])
+            if reply is None:
+                reply = _find_reply_elsewhere(conn, key, draft["created_at"])
+            if reply is None:
+                return None
+            answered = reply.get("feedback", ANSWERED_FEEDBACK)
+            final_body = strip_quoted(reply["body"])
+            label, category, diff, judged = "ignore", None, None, None
+            feedback = answered if "feedback" in reply else f"{answered} (short)"
+            if len(final_body) >= MIN_REPLY_CHARS:
+                feedback = answered
+                score = similarity(draft["body"], final_body)
+                label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
+                if label == "edit":
+                    diff = compute_diff(draft["body"], final_body)
+                    if not dry_run:
+                        if "verdict" not in ctx:
+                            if judge_box.get("judge") is None:
+                                from relay.drafting.model import AnthropicJudgeModel
+
+                                judge_box["judge"] = AnthropicJudgeModel()
+                            judge = judge_box["judge"]
+                            bundle = gather(
+                                conn, UUID(key), as_of=reply["sent_at"] - timedelta(seconds=1)
+                            )
+                            verdict = classify_edit(draft["body"], final_body, bundle, judge)
+                            ctx["verdict"] = (
+                                verdict.category,
+                                judge_record(verdict, model_name(judge)),
+                            )
+                        category, judged = ctx["verdict"]
+                        # the judge call is slow: the connection may be gone by now
+                        conn = _ensure_alive(conn, reconnect, owned)
+            if not dry_run:
+                repo.insert_decision(
+                    conn,
+                    Decision(
+                        draft_id=draft["id"],
+                        label=label,  # type: ignore[arg-type]
+                        final_body=final_body,
+                        edit_category=category,  # type: ignore[arg-type]
+                        diff=diff,
+                        judge=judged,
+                        feedback=feedback,
+                        source="inbox",
+                    ),
+                )
+                entry["resolved_at"] = now.isoformat()
+                entry["resolved_label"] = label
+                entry["card_closed"] = False
+            ctx["fresh"] = True
+        closed = False
+        if not dry_run and http is not None:
+            error = _close_card(http, server, entry)
+            closed = error is None
+            if error:
+                errors.append(error)
+            entry["card_closed"] = closed
+        if ctx.get("fresh"):
+            row = conn.execute("select subject from threads where id = %s", (key,)).fetchone()
+            return Resolution(key, row[0] if row else None, label, closed)
+        return None
+    finally:
+        for extra in owned:
+            db.close_quietly(extra)
+
+
 def resolve_answered(
     conn,
     *,
@@ -519,83 +662,51 @@ def resolve_answered(
     Mutates `state` (marks `resolved_at` / `card_closed`); the caller saves it. With
     `dry_run` nothing is written or deleted. With `http=None` decisions are recorded but
     cards are left open. Returns the resolutions and per-entry error messages.
+
+    With `conn=None` every entry runs under its own fresh connection (one reconnect
+    retry), so a failure or a slow judge call on one entry cannot poison the rest. An
+    entry with no reply yet whose server thread is gone (404) is marked
+    `resolved_label="card_gone"` and skipped from then on; no decision is written.
     """
     now = now or datetime.now(UTC)
     server = server.rstrip("/")
     resolutions: list[Resolution] = []
     errors: list[str] = []
-    judge = judge_model
+    judge_box: dict[str, Any] = {"judge": judge_model}
+    server_down = False
 
     for key, entry in state.items():
         if not entry.get("langgraph_thread_id") or entry.get("card_closed"):
             continue
         try:
-            label = entry.get("resolved_label")
-            if not entry.get("resolved_at"):
-                draft = _find_draft(conn, key, entry.get("kind"), entry.get("message_id"))
-                if draft is None:
-                    continue
-                has_decision = conn.execute(
-                    "select 1 from decisions where draft_id = %s", (draft["id"],)
-                ).fetchone()
-                if has_decision:
-                    continue
-                reply = _find_reply(conn, key, draft["created_at"])
-                if reply is None:
-                    reply = _find_reply_elsewhere(conn, key, draft["created_at"])
-                if reply is None:
-                    continue
-                answered = reply.get("feedback", ANSWERED_FEEDBACK)
-                final_body = strip_quoted(reply["body"])
-                label, category, diff, judged = "ignore", None, None, None
-                feedback = answered if "feedback" in reply else f"{answered} (short)"
-                if len(final_body) >= MIN_REPLY_CHARS:
-                    feedback = answered
-                    score = similarity(draft["body"], final_body)
-                    label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
-                    if label == "edit":
-                        diff = compute_diff(draft["body"], final_body)
-                        if not dry_run:
-                            if judge is None:
-                                from relay.drafting.model import AnthropicJudgeModel
-
-                                judge = AnthropicJudgeModel()
-                            bundle = gather(
-                                conn, UUID(key), as_of=reply["sent_at"] - timedelta(seconds=1)
-                            )
-                            verdict = classify_edit(draft["body"], final_body, bundle, judge)
-                            category = verdict.category
-                            judged = judge_record(verdict, model_name(judge))
-                if not dry_run:
-                    repo.insert_decision(
-                        conn,
-                        Decision(
-                            draft_id=draft["id"],
-                            label=label,  # type: ignore[arg-type]
-                            final_body=final_body,
-                            edit_category=category,  # type: ignore[arg-type]
-                            diff=diff,
-                            judge=judged,
-                            feedback=feedback,
-                            source="inbox",
-                        ),
-                    )
+            if (
+                http is not None
+                and not dry_run
+                and not entry.get("resolved_at")
+                and not server_down
+            ):
+                gone = _card_gone(http, server, entry, now)
+                if gone is None:
+                    server_down = True  # do not wait on a dead server once per entry
+                elif gone:
+                    entry["card_closed"] = True
                     entry["resolved_at"] = now.isoformat()
-                    entry["resolved_label"] = label
-                    entry["card_closed"] = False
-                fresh = True
+                    entry["resolved_label"] = CARD_GONE
+                    continue
+            ctx: dict[str, Any] = {}
+
+            def run(c, key=key, entry=entry, ctx=ctx, reconnect=None):
+                return _resolve_entry(
+                    c, key, entry, http=http, server=server, judge_box=judge_box, ctx=ctx,
+                    errors=errors, dry_run=dry_run, now=now, reconnect=reconnect,
+                )  # fmt: skip
+
+            if conn is None:
+                resolution = db.with_fresh_conn(lambda c: run(c, reconnect=db.connect))
             else:
-                fresh = False  # decision recorded in an earlier cycle: only the DELETE is left
-            closed = False
-            if not dry_run and http is not None:
-                error = _close_card(http, server, entry)
-                closed = error is None
-                if error:
-                    errors.append(error)
-                entry["card_closed"] = closed
-            if fresh:
-                row = conn.execute("select subject from threads where id = %s", (key,)).fetchone()
-                resolutions.append(Resolution(key, row[0] if row else None, label, closed))
+                resolution = run(conn)
+            if resolution is not None:
+                resolutions.append(resolution)
         except Exception as exc:  # noqa: BLE001 - one bad entry must not block the rest
             errors.append(_err(f"resolve {key}", exc))
     return resolutions, errors
