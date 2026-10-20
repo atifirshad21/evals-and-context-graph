@@ -20,8 +20,11 @@ def _print_report(report: sync.SyncReport) -> None:
         f"{report.email}: query={report.query!r} threads_seen={report.threads_seen} "
         f"threads_synced={report.threads_synced} "
         f"messages_inserted={report.messages_inserted} "
-        f"messages_updated={report.messages_updated} errors={len(report.errors)}"
+        f"messages_updated={report.messages_updated} errors={len(report.errors)} "
+        f"api_calls={report.api_calls}"
     )
+    for note in report.notes:
+        typer.echo(f"  note: {note}")
     for thread_id, message in report.errors:
         typer.echo(f"  thread {thread_id} failed: {message}", err=True)
 
@@ -73,11 +76,12 @@ def sync_command(
     email: Annotated[str, typer.Option("--email", help="Account to sync.")],
     days: Annotated[int | None, typer.Option("--days", help="Search window in days.")] = None,
     full: Annotated[
-        bool, typer.Option("--full", help="Ignore incremental mode; use 180 days.")
+        bool,
+        typer.Option("--full", help="Skip the history cursor; search 180 days and re-seed it."),
     ] = False,
     query: Annotated[str, typer.Option("--query", help="Extra Gmail search terms.")] = "",
 ) -> None:
-    """Sync one account (incremental when it already has mail)."""
+    """Sync one account: only changes since the last sync, unless --full/--days/--query."""
     with db.connect() as conn:
         try:
             report = sync.sync_account(conn, email, since_days=days, full=full, query=query)
@@ -92,7 +96,12 @@ def sync_command(
 @app.command("sync-all")
 def sync_all(
     days: Annotated[int | None, typer.Option("--days", help="Search window in days.")] = None,
-    full: Annotated[bool, typer.Option("--full", help="Use 180 days for every account.")] = False,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full", help="Search 180 days for every account and re-seed the history cursor."
+        ),
+    ] = False,
     query: Annotated[str, typer.Option("--query", help="Extra Gmail search terms.")] = "",
 ) -> None:
     """Sync every account in the accounts table.

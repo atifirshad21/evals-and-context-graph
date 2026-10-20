@@ -78,6 +78,34 @@ class GmailClient:
         req = self.service.users().threads().get(userId="me", id=thread_id, format="full")
         return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
 
+    def get_profile(self) -> dict[str, Any]:
+        """The mailbox profile: emailAddress, messagesTotal, threadsTotal and historyId."""
+        req = self.service.users().getProfile(userId="me")
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
+    def list_history(self, start_history_id: str, page_token: str | None = None) -> dict[str, Any]:
+        """One page of mailbox changes after `start_history_id`.
+
+        Raises ``HttpError`` with status 404 when the id is too old (Gmail keeps
+        roughly a week); the caller falls back to a window search.
+        """
+        req = (
+            self.service.users()
+            .history()
+            .list(
+                userId="me",
+                startHistoryId=start_history_id,
+                historyTypes=["messageAdded", "labelAdded", "labelRemoved"],
+                pageToken=page_token,
+            )
+        )
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
+    def get_message(self, message_id: str, format: str = "minimal") -> dict[str, Any]:  # noqa: A002
+        """Fetch one message; ``minimal`` returns just ids, labels and snippet (cheap)."""
+        req = self.service.users().messages().get(userId="me", id=message_id, format=format)
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
     def get_message_metadata(self, message_id: str, headers: list[str]) -> dict[str, Any]:
         """Fetch one message with only the named headers (format=metadata)."""
         req = (
@@ -102,8 +130,10 @@ class GmailClient:
         out: list[dict[str, Any]] = []
         page_token: str | None = None
         while True:
-            req = self.service.users().drafts().list(
-                userId="me", maxResults=100, pageToken=page_token
+            req = (
+                self.service.users()
+                .drafts()
+                .list(userId="me", maxResults=100, pageToken=page_token)
             )
             resp = _with_transport_retry(lambda req=req: req.execute(num_retries=_RETRIES))
             out.extend(resp.get("drafts", []))
