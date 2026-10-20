@@ -1,3 +1,7 @@
+import psycopg
+import pytest
+
+from relay import repo
 from relay.db import MIGRATIONS_DIR, applied_versions, migration_files, run_migrations_on
 
 EXPECTED_TABLES = {
@@ -12,6 +16,7 @@ EXPECTED_TABLES = {
     "decisions",
     "outcomes",
     "triage_misses",
+    "gap_labels",
     "schema_migrations",
 }
 
@@ -83,3 +88,27 @@ def test_decisions_judge_column_exists(fresh_db):
         "where table_name = 'decisions' and column_name = 'judge'"
     ).fetchone()
     assert dtype == "jsonb"
+
+
+def test_gap_labels_is_append_only_and_unique_per_decision_item(conn, seed):
+    from relay.models import Decision, Draft
+
+    assert "0004_gap_labels" in applied_versions(conn)
+    _, thread, _ = seed
+    draft = repo.insert_draft(conn, Draft(thread_id=thread.id, kind="reply", body="Hi"))
+    decision = repo.insert_decision(conn, Decision(draft_id=draft.id, label="edit"))
+    insert = "insert into gap_labels (decision_id, item, category, kind) values (%s, %s, %s, %s)"
+    conn.execute(insert, (decision.id, "meeting time", "availability", "user_only"))
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        conn.execute(insert, (decision.id, "meeting time", "availability", "user_only"))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(insert, (decision.id, "x", "availability", "sometimes"))
+    for statement in (
+        "update gap_labels set category = 'other'",
+        "delete from gap_labels",
+        "truncate gap_labels",
+    ):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
+            conn.execute(statement)
+    assert conn.execute("select count(*) from gap_labels").fetchone() == (1,)

@@ -27,8 +27,9 @@ from psycopg.rows import dict_row
 
 from relay import db
 from relay.drafting.backfill import backfill_drafts
-from relay.drafting.gaps import context_gap_report
+from relay.drafting.gaps import classify_gaps, context_gap_report
 from relay.drafting.graph import build_graph
+from relay.drafting.model import DraftModelError
 from relay.triage.context import account_id_for
 
 app = typer.Typer(help="Drafting: write a reply or follow-up and log the human decision.")
@@ -265,17 +266,30 @@ def gaps_cmd(
     since_days: Annotated[
         int, typer.Option("--since-days", min=1, help="Only edits logged in the last D days.")
     ] = 90,
+    classify: Annotated[
+        bool,
+        typer.Option(
+            "--classify",
+            help="First label unclassified missing items as user-only vs retrievable. "
+            "Calls Haiku (claude-haiku-5-5) once per 40 items and costs API credits.",
+        ),
+    ] = False,
 ) -> None:
     """Report which facts the agent keeps missing, from the edit judge's verdicts.
 
     Clusters the judge's missing items, lists the top 20 with example thread subjects, and
     shows which sources (meeting notes, related threads, past decisions) the agent had on
-    those drafts. Reads the database only; no model calls.
+    those drafts. With labels (see --classify) it also splits missing context into what only
+    the user knows and what a source could have supplied. Without --classify it reads the
+    database only; no model calls.
     """
     with db.connect() as conn:
         try:
+            if classify:
+                n = classify_gaps(conn, email, since_days)
+                typer.echo(f"Classified {n} missing item(s).")
             report = context_gap_report(conn, email, since_days)
-        except ValueError as exc:
+        except (ValueError, DraftModelError) as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(1) from exc
     typer.echo(report.as_text())
