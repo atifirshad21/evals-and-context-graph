@@ -2,14 +2,47 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import ssl
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 
+import httplib2
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 from relay.gmail.auth import load_credentials
 
 _RETRIES = 8  # googleapiclient backs off exponentially on 429 and 5xx; 8 tries spans a few minutes
+
+
+_TRANSPORT_ATTEMPTS = 6
+_TRANSPORT_WAIT_SECONDS = 20
+_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _with_transport_retry(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run an API call, waiting out network drops and rate limits.
+
+    googleapiclient's own ``num_retries`` backs off for a few seconds at most; a
+    dropped Wi-Fi link or a sustained quota block outlasts that. This outer loop
+    waits ``_TRANSPORT_WAIT_SECONDS`` × attempt between tries, so a sync pauses
+    for a few minutes instead of dying mid-run.
+    """
+    last: Exception | None = None
+    for attempt in range(1, _TRANSPORT_ATTEMPTS + 1):
+        try:
+            return call()
+        except HttpError as exc:
+            if exc.resp.status not in _RETRYABLE_STATUSES:
+                raise
+            last = exc
+        except (httplib2.ServerNotFoundError, ssl.SSLError, OSError) as exc:
+            last = exc
+        if attempt < _TRANSPORT_ATTEMPTS:
+            time.sleep(_TRANSPORT_WAIT_SECONDS * attempt)
+    assert last is not None
+    raise last
 
 
 class GmailClient:
@@ -28,12 +61,12 @@ class GmailClient:
         page_token: str | None = None
         pages = 0
         while True:
-            resp = (
+            req = (
                 self.service.users()
                 .threads()
                 .list(userId="me", q=query, maxResults=100, pageToken=page_token)
-                .execute(num_retries=_RETRIES)
             )
+            resp = _with_transport_retry(lambda req=req: req.execute(num_retries=_RETRIES))
             for item in resp.get("threads", []):
                 yield item["id"]
             pages += 1
@@ -42,9 +75,5 @@ class GmailClient:
                 return
 
     def get_thread(self, thread_id: str) -> dict[str, Any]:
-        return (
-            self.service.users()
-            .threads()
-            .get(userId="me", id=thread_id, format="full")
-            .execute(num_retries=_RETRIES)
-        )
+        req = self.service.users().threads().get(userId="me", id=thread_id, format="full")
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
