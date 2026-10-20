@@ -62,3 +62,22 @@ miss is a `notify`, which appears in the skipped digest, so a wrong call is visi
 becomes a `triage_misses` row when the user replies by hand. The price is a notify
 bucket 3.6× larger (automated senders now notify instead of ignore); the digest needs
 ranking before it is pleasant to read. Rules still decide 95% of mail for free.
+
+## 2026-10-19, first draft backfill, account atifirshad0710, 10 of 108 candidate pairs
+
+For each past inbound the user replied to, the agent drafted a reply as of the moment
+before the real reply, and the real reply was scored as the human's edit.
+
+| metric | value |
+|---|---|
+| accept (similarity ≥ 0.9) | 0 |
+| edit | 10 (8 missing_context, 2 style_tone) |
+| similarity mean / median | 0.35 / 0.39 |
+| prediction accuracy | 0.30 (rewrite 2/2, edit 1/6, accept 0/2) |
+
+Reading: with only thread history and one meeting note, the agent is rarely close to
+what the user actually wrote, and the judge attributes most of the gap to facts the
+draft did not have, not to tone. That is the context-gap signal: the next question is
+*which* context, aggregated across many decisions. The judge produces an explanation and
+a list of missing items, but this first run did not persist them; fixed next so the gap
+report can be built from the log.
