@@ -77,3 +77,40 @@ class GmailClient:
     def get_thread(self, thread_id: str) -> dict[str, Any]:
         req = self.service.users().threads().get(userId="me", id=thread_id, format="full")
         return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
+    def get_message_metadata(self, message_id: str, headers: list[str]) -> dict[str, Any]:
+        """Fetch one message with only the named headers (format=metadata)."""
+        req = (
+            self.service.users()
+            .messages()
+            .get(userId="me", id=message_id, format="metadata", metadataHeaders=headers)
+        )
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
+    def create_draft(self, thread_id: str, raw: str) -> dict[str, Any]:
+        """Create a Gmail DRAFT in a thread from a base64url RFC 2822 message. Never sends."""
+        body = {"message": {"threadId": thread_id, "raw": raw}}
+        req = self.service.users().drafts().create(userId="me", body=body)
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
+
+    def delete_draft(self, draft_id: str) -> dict[str, Any]:
+        req = self.service.users().drafts().delete(userId="me", id=draft_id)
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES) or {})
+
+    def list_drafts(self) -> list[dict[str, Any]]:
+        """Return every draft stub (id and message ref), following pagination."""
+        out: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            req = self.service.users().drafts().list(
+                userId="me", maxResults=100, pageToken=page_token
+            )
+            resp = _with_transport_retry(lambda req=req: req.execute(num_retries=_RETRIES))
+            out.extend(resp.get("drafts", []))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                return out
+
+    def get_draft(self, draft_id: str) -> dict[str, Any]:
+        req = self.service.users().drafts().get(userId="me", id=draft_id, format="metadata")
+        return _with_transport_retry(lambda: req.execute(num_retries=_RETRIES))
