@@ -109,3 +109,31 @@ Two findings:
    was never right; it predicted `rewrite` 7 times and was always right. It is
    overconfident in its own drafts. Either feed it the base rate from the log, or move
    prediction to a separate cheap judge that sees the gap taxonomy.
+
+## 2026-10-19, classified gap report (80 missing items from 40 missing-context edits)
+
+| kind | share | categories |
+|---|---|---|
+| user_only | 65% (52) | availability 17, user_preference 17, user_decision 9, user_status 9 |
+| retrievable | 35% (28) | prior_thread 13, external_fact 9, attachment 5, meeting_note 1 |
+
+Two-thirds of what the drafts lacked cannot come from any data source: when the user is
+free, what start date they want, whether they will attend, what they already sent. The
+agent's correct move is to ask, which is Kal's "needs more context" outcome. The
+retrievable third is concrete roadmap: better use of earlier threads first, then links
+and attachments; meeting notes barely feature because almost no threads had one (38 of
+40 drafts had no meeting note available).
+
+## 2026-10-19, replay: Haiku as the draft model (25 backfill cases)
+
+| | Sonnet (baseline) | Haiku (candidate) |
+|---|---|---|
+| similarity mean | 0.36 | 0.36 |
+| similarity median | 0.39 | 0.41 |
+| improved / regressed / unchanged | | 6 / 7 / 12 |
+| category shift | 21 stayed missing_context, 1 style→missing, 3 style stayed | |
+
+No measurable difference. With the context the agent currently gets, model choice does
+not move draft quality; the ceiling is context. The cost implication is direct: run the
+drafter on the cheaper model until the context layer improves, and re-run this replay
+after each context change to see when the stronger model starts to matter.
