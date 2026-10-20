@@ -33,6 +33,31 @@ Create a key at https://console.anthropic.com and put it in `.env` as `ANTHROPIC
 
 Set `LANGSMITH_API_KEY` and `LANGCHAIN_TRACING_V2=true` in `.env` to trace every graph run. Useful once the Agent Inbox phase starts.
 
+## Running the Agent Inbox server
+
+Agent Inbox talks to a LangGraph server. `langgraph-cli[inmem]` is a dev dependency, so no Docker or LangSmith account is needed.
+
+```bash
+uv run langgraph dev --no-browser --port 2024
+```
+
+- Server URL: `http://localhost:2024` (health check: `curl localhost:2024/ok`, API docs at `/docs`). It loads the graph `relay_draft` from `langgraph.json` (`src/relay/drafting/graph.py:graph`) and reads `.env`, so `DATABASE_URL` and `ANTHROPIC_API_KEY` must be set. If `DATABASE_URL` points at the local embedded Postgres, start it first with `uv run python scripts/localdb.py`.
+- `LANGSMITH_API_KEY` is not required. Verified with it empty: the server starts, `/ok` returns `{"ok":true,...}`, and `POST /assistants/search` lists `relay_draft`. The in-memory server runs without a license key; the key only matters for LangSmith tracing and for opening LangSmith Studio.
+- In Agent Inbox (https://dev.agentinbox.ai), add an inbox with graph/assistant ID `relay_draft` and deployment URL `http://localhost:2024`. Leave the LangSmith API key field blank. The server answers CORS preflights from any origin (including private-network requests), so Chrome works. Safari and Firefox may block an https page from calling `http://localhost`; use Chrome if the inbox shows a connection error.
+- State is in memory and also pickled to `.langgraph_api/` (git-ignored). Restarting the server loses the in-memory runs and threads unless that folder is kept. The decision log in Postgres is unaffected.
+- The `.claude/launch.json` entry `agent-inbox-server` runs the same command.
+
+To trigger a run, create a thread and start a run with the graph input. This calls the drafting model, so only do it when you mean to. Use a real `thread_id` from the `threads` table and set `skip_gmail` to avoid creating a Gmail draft.
+
+```bash
+THREAD=$(curl -s -X POST localhost:2024/threads -H 'content-type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["thread_id"])')
+curl -s -N -X POST localhost:2024/threads/$THREAD/runs/stream \
+  -H 'content-type: application/json' \
+  -d '{"assistant_id":"relay_draft","stream_mode":["updates"],"input":{"thread_id":"<relay-thread-uuid>","kind":"followup","skip_gmail":true}}'
+```
+
+The stateless form works too: `POST /runs/stream` with the same body. Note that the LangGraph thread (`$THREAD`) is the server's checkpoint thread and is separate from the relay email `thread_id` in the input. The `review` node pauses for a human decision, which is what shows up in Agent Inbox.
+
 ## Local development without Supabase
 
 Tests spin up an embedded Postgres through `pgserver`, so `uv run pytest` works with no `DATABASE_URL`. To run the CLI against a local database instead of Supabase:

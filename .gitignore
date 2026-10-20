@@ -24,3 +24,6 @@ pgserver_data/
 .DS_Store
 .pgdata/
 reports/
+
+# langgraph dev local state
+.langgraph_api/

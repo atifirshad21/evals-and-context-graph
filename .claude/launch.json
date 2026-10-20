@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "agent-inbox-server",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "langgraph", "dev", "--no-browser", "--port", "2024"],
+      "port": 2024
+    }
+  ]
+}

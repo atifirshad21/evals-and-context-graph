@@ -34,6 +34,7 @@ dev = [
     "pytest",
     "pgserver",
     "ruff",
+    "langgraph-cli[inmem]>=0.4.37",
 ]
 
 [tool.pytest.ini_options]
