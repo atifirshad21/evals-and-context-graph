@@ -80,6 +80,8 @@ class CaseResult:
     stored_trajectory: dict[str, list[str]]
     replay_trajectory: dict[str, list[str]]
     as_of: datetime
+    candidate_questions: list[str] = field(default_factory=list)  # asked by the candidate draft
+    baseline_questions: list[str] = field(default_factory=list)  # trajectory.questions, if any
 
     @property
     def delta(self) -> float:
@@ -130,6 +132,36 @@ class ReplayReport:
     def unchanged(self) -> int:
         return self.n - self.improved - self.regressed
 
+    @staticmethod
+    def _mean(values: list[float]) -> float | None:
+        return statistics.fmean(values) if values else None
+
+    @property
+    def asked(self) -> int:
+        """Candidate drafts that came with questions for the user."""
+        return sum(1 for c in self.cases if c.candidate_questions)
+
+    @property
+    def baseline_asked(self) -> int:
+        """Stored drafts that asked questions (drafts from before `questions` read as none)."""
+        return sum(1 for c in self.cases if c.baseline_questions)
+
+    @property
+    def candidate_mean_asked(self) -> float | None:
+        return self._mean([c.candidate_similarity for c in self.cases if c.candidate_questions])
+
+    @property
+    def candidate_mean_not_asked(self) -> float | None:
+        return self._mean([c.candidate_similarity for c in self.cases if not c.candidate_questions])
+
+    @property
+    def baseline_mean_asked(self) -> float | None:
+        return self._mean([c.baseline_similarity for c in self.cases if c.baseline_questions])
+
+    @property
+    def baseline_mean_not_asked(self) -> float | None:
+        return self._mean([c.baseline_similarity for c in self.cases if not c.baseline_questions])
+
     @property
     def trajectory_mismatches(self) -> int:
         return sum(1 for c in self.cases if c.trajectory_mismatch)
@@ -164,6 +196,12 @@ class ReplayReport:
                 "regressed": self.regressed,
                 "unchanged": self.unchanged,
                 "trajectory_mismatches": self.trajectory_mismatches,
+                "asked": self.asked,
+                "baseline_asked": self.baseline_asked,
+                "candidate_mean_asked": self.candidate_mean_asked,
+                "candidate_mean_not_asked": self.candidate_mean_not_asked,
+                "baseline_mean_asked": self.baseline_mean_asked,
+                "baseline_mean_not_asked": self.baseline_mean_not_asked,
                 "skipped": len(self.skipped),
                 "errors": len(self.errors),
                 "category_shifts": self.category_shifts,
@@ -196,6 +234,14 @@ class ReplayReport:
             f"{num(self.candidate_mean):>9}",
             f"  median                         {num(self.baseline_median):>8}  "
             f"{num(self.candidate_median):>9}",
+            "",
+            "drafts that asked the user questions (asking costs similarity: the human's real "
+            "text had the answers)",
+            f"  asked: {self.baseline_asked} of {self.n}      {self.asked} of {self.n}",
+            f"  mean, asked                    {num(self.baseline_mean_asked):>8}  "
+            f"{num(self.candidate_mean_asked):>9}",
+            f"  mean, not asked                {num(self.baseline_mean_not_asked):>8}  "
+            f"{num(self.candidate_mean_not_asked):>9}",
             "",
             f"improved (delta > +{DELTA_THRESHOLD}): {self.improved}",
             f"regressed (delta < -{DELTA_THRESHOLD}): {self.regressed}",
@@ -302,6 +348,12 @@ def _stored_trajectory(raw: Any) -> dict[str, list[str]]:
     }
 
 
+def _stored_questions(raw: Any) -> list[str]:
+    """Questions the stored draft asked (`trajectory.questions`); none for older drafts."""
+    questions = raw.get("questions") if isinstance(raw, dict) else None
+    return [str(q) for q in questions] if isinstance(questions, list) else []
+
+
 def _trajectory_diff(stored: dict[str, list[str]], replay: dict[str, list[str]]) -> list[str]:
     """Keys the stored trajectory recorded whose ids differ in the rebuilt context."""
     return [k for k, ids in stored.items() if sorted(ids) != sorted(replay.get(k, []))]
@@ -406,6 +458,8 @@ def replay(
                 stored_trajectory=stored,
                 replay_trajectory=replayed,
                 as_of=as_of,
+                candidate_questions=list(out.questions),
+                baseline_questions=_stored_questions(row["trajectory"]),
             )
         )
     return report

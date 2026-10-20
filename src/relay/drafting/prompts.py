@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from relay.drafting.calibration import BaseRates
 from relay.drafting.context import ContextBundle, one_line
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v1"
+DRAFT_PROMPT_VERSION = "draft-v2"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
 THREAD_MESSAGES = 12
 
-SYSTEM_PROMPT = """\
+_SYSTEM_PROMPT_TEMPLATE = """\
 You draft email for one person, the mailbox owner ("the user"). You write AS the user, \
 in the first person, in their voice. The draft is shown to the user, who accepts it, \
 edits it, answers with a note, or throws it away. It is never sent automatically.
@@ -41,8 +43,20 @@ sign-off from the user's recent sent mail.
 Facts:
 - Use only facts present in the context. Never invent dates, prices, names, commitments \
 or attachments.
-- If a fact you need is missing, leave a bracketed placeholder such as [date] or \
-[price] in the body and say in the rationale which placeholder needs the user's input.
+- A fact you need can be missing for two different reasons.
+  User-only facts exist nowhere but in the user's head. The kinds are:
+{user_only_kinds}
+  Retrievable facts could have come from a source (the mailbox, an attachment, a meeting \
+note, a public website). The kinds are:
+{retrievable_kinds}
+- When you need a user-only fact that is not in the context, do not guess it and do not \
+paper over it. Write the draft around a bracketed placeholder that names the fact, such \
+as [your availability] or [your start date], and add one specific question for it to \
+`questions`, for example "Which days next week are you free for a call?". One question per \
+missing fact, only for facts the user must supply, nothing the context already answers.
+- When you need a retrievable fact that is not in the context, do not ask the user. Leave \
+a bracketed placeholder such as [date] or [price] and say in the rationale that the fact \
+is missing from the context and has to be looked up.
 - Past human decisions on this contact show what the user accepted, edited, or sent \
 back with a note. Learn from them: a "missing_context" edit means the user had to add \
 facts you lacked; a "style_tone" edit means the facts were right but the wording was not.
@@ -53,11 +67,22 @@ Output fields:
 - rationale: 2 to 4 sentences. Name the context items (by tag, such as msg-3, meeting-1, \
 decision-2, style-1) that shaped the draft and why. State every placeholder you left.
 - context_used: the tags of the items you actually used.
+- questions: the specific user-only facts you need from the user, one string per question, \
+empty when you need nothing from them. Each placeholder for a user-only fact in the body \
+has a question here.
 - predicted_decision: your honest prediction of what the user will do with this draft. \
 "accept" = send as is. "edit" = right facts, the user will change wording, length or tone. \
-"rewrite" = the user will need to add or change facts you did not have.
+"rewrite" = the user will need to add or change facts you did not have. If `questions` is \
+not empty the prediction must be "rewrite": a draft with open questions cannot be sent as it is.
 - prediction_confidence: a number from 0 to 1 for that prediction. Be calibrated: lower \
 it when you left placeholders or when past decisions on this contact were edits.
+
+Calibrating the prediction: the payload carries a <base_rates> line with how this user's \
+drafts actually turned out. Start from those rates and move away from them only for \
+evidence in this thread (placeholders, open questions, a trivial one-line reply, past \
+decisions on this contact). Your drafts have been over-confident before: do not predict \
+"accept" unless the base rate for accept is high or the draft is a plain acknowledgement \
+with nothing left to fill in.
 """
 
 
@@ -69,6 +94,46 @@ class DraftOutput(BaseModel):
     context_used: list[str]
     predicted_decision: Literal["accept", "edit", "rewrite"]
     prediction_confidence: float
+    # Specific user-only facts the draft needs and the context lacks (see gaps.GAP_TAXONOMY).
+    questions: list[str] = Field(default_factory=list)
+
+
+def normalize_output(out: DraftOutput) -> DraftOutput:
+    """Code-side guarantees on what the model returned, whatever the prompt said: blank
+    questions are dropped, confidence is clamped to [0, 1], and a draft that asks questions
+    is predicted `rewrite` (it cannot be accepted as it is)."""
+    questions = [q.strip() for q in out.questions if q and q.strip()]
+    return out.model_copy(
+        update={
+            "questions": questions,
+            "prediction_confidence": min(1.0, max(0.0, out.prediction_confidence)),
+            "predicted_decision": "rewrite" if questions else out.predicted_decision,
+        }
+    )
+
+
+@functools.cache
+def system_prompt() -> str:
+    """The system prompt with the gap taxonomy filled in.
+
+    `gaps` imports `graph`, which imports this module, so the taxonomy is read on first
+    use rather than at import time.
+    """
+    from relay.drafting.gaps import GAP_TAXONOMY
+
+    def kinds(kind: str) -> str:
+        return "\n".join(f"    - {c.id}: {c.description}" for c in GAP_TAXONOMY if c.kind == kind)
+
+    return _SYSTEM_PROMPT_TEMPLATE.format(
+        user_only_kinds=kinds("user_only"), retrievable_kinds=kinds("retrievable")
+    )
+
+
+def __getattr__(name: str) -> Any:
+    # `SYSTEM_PROMPT` stays importable as a constant; it is built on first access.
+    if name == "SYSTEM_PROMPT":
+        return system_prompt()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -173,12 +238,16 @@ def build_payload(
     feedback: str | None = None,
     previous_body: str | None = None,
     system_prompt_override: str | None = None,
+    base_rates: BaseRates | None = None,
+    previous_questions: list[str] | None = None,
 ) -> DraftPayload:
     """Render the prompt. `feedback` is the user's "respond" note on a previous draft;
     `previous_body` (optional) is that draft, so the model revises instead of restarting.
     `system_prompt_override` swaps in a candidate system prompt (the replay eval); the
-    identity line is still appended, and the default is the module's `SYSTEM_PROMPT`."""
-    base = SYSTEM_PROMPT if system_prompt_override is None else system_prompt_override
+    identity line is still appended, and the default is the module's `SYSTEM_PROMPT`.
+    `base_rates` adds the calibration line for the prediction; `previous_questions` are the
+    questions the previous draft asked, so the user's note is read as their answer."""
+    base = system_prompt() if system_prompt_override is None else system_prompt_override
     system = f"{base}\nYou are writing as {bundle.user_name} <{bundle.account_email}>."
     to = ", ".join(bundle.reply_to(kind)) or "unknown"
 
@@ -187,11 +256,23 @@ def build_payload(
         previous = (
             f"\n<previous_draft>\n{previous_body}\n</previous_draft>" if previous_body else ""
         )
+        asked = ""
+        if previous_questions:
+            listed = "\n".join(f"- {q}" for q in previous_questions)
+            asked = (
+                f"\n<questions_you_asked>\n{listed}\n</questions_you_asked>\n"
+                "The note below is the user's answer to these questions. Use it to fill the "
+                "placeholders, and ask again only about a user-only fact it still leaves open."
+            )
         revision = (
             "\n<user_feedback>\nThe user read your previous draft and answered with this note. "
-            f"Write a new draft that follows it.\n{feedback.strip()}\n</user_feedback>{previous}\n"
+            f"Write a new draft that follows it.\n{feedback.strip()}\n</user_feedback>"
+            f"{previous}{asked}\n"
         )
 
+    calibration = (
+        f"\n<base_rates>\n{base_rates.line()}\n</base_rates>\n" if base_rates is not None else ""
+    )
     user = f"""\
 <task>
 kind: {kind}
@@ -222,5 +303,5 @@ to: {to}
 <users_recent_sent_mail purpose="voice reference only; do not reuse their content">
 {_style_block(bundle)}
 </users_recent_sent_mail>
-{revision}"""
+{calibration}{revision}"""
     return DraftPayload(system=system, user=user)

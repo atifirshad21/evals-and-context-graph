@@ -28,7 +28,7 @@ from psycopg.rows import dict_row
 from relay import db
 from relay.drafting.backfill import backfill_drafts
 from relay.drafting.gaps import classify_gaps, context_gap_report
-from relay.drafting.graph import build_graph
+from relay.drafting.graph import build_graph, split_questions
 from relay.drafting.model import DraftModelError
 from relay.triage.context import account_id_for
 
@@ -125,13 +125,19 @@ def _ask(request: dict[str, Any]) -> dict[str, Any]:
     """Show a HumanInterrupt and return the HumanResponse the user picks."""
     action = request["action_request"]
     args, config = action["args"], request["config"]
+    questions, description = split_questions(request.get("description", ""))
     typer.echo("")
+    if questions:
+        typer.echo("The agent needs from you:")
+        for q in questions:
+            typer.echo(f"  - {q}")
+        typer.echo("")
     typer.echo(f"To:      {args['to']}")
     typer.echo(f"Subject: {args['subject']}")
     typer.echo("-" * 60)
     typer.echo(args["body"])
     typer.echo("-" * 60)
-    typer.echo(request.get("description", ""))
+    typer.echo(description)
     typer.echo("")
 
     options = {
@@ -155,7 +161,7 @@ def _ask(request: dict[str, Any]) -> dict[str, Any]:
                 continue
             return {"type": "edit", "args": {**action, "args": {**args, "body": body}}}
         if choice == "r":
-            note = typer.prompt("What should change").strip()
+            note = typer.prompt("Your answers" if questions else "What should change").strip()
             if not note:
                 continue
             return {"type": "response", "args": note}

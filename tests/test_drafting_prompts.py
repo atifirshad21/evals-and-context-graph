@@ -16,7 +16,7 @@ from test_drafting_support import add_message, add_thread, day, seed_world
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v1"
+    assert DRAFT_PROMPT_VERSION == "draft-v2"
     for phrase in ("first person", "I hope this finds you well", "bullet", "[date]", "rationale"):
         assert phrase in SYSTEM_PROMPT
 

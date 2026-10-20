@@ -31,6 +31,7 @@ from langgraph.types import interrupt
 
 from relay import repo
 from relay.drafting import context as ctx
+from relay.drafting.calibration import compute_base_rates
 from relay.drafting.judge import (
     EditVerdict,
     JudgeModel,
@@ -39,7 +40,13 @@ from relay.drafting.judge import (
     judge_record,
 )
 from relay.drafting.model import AnthropicDraftModel, AnthropicJudgeModel
-from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput, DraftPayload, build_payload
+from relay.drafting.prompts import (
+    DRAFT_PROMPT_VERSION,
+    DraftOutput,
+    DraftPayload,
+    build_payload,
+    normalize_output,
+)
 from relay.models import Decision, Draft, DraftKind
 
 log = logging.getLogger(__name__)
@@ -47,6 +54,7 @@ log = logging.getLogger(__name__)
 MAX_ROUNDS = 3
 ACTION_NAME = "send_email_draft"
 HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
+QUESTIONS_HEADER = "The agent needs from you:"
 
 
 class DraftModel(Protocol):
@@ -66,6 +74,7 @@ class DraftState(TypedDict, total=False):
     # model_dump) so the checkpointer never has to deserialize our own classes.
     bundle: dict[str, Any]
     draft: dict[str, Any]
+    base_rates: dict[str, Any]  # the calibration shares the last draft was given
     draft_id: UUID
     feedback: str | None  # the user's last "respond" note, fed into the next draft
     round: int  # drafts produced so far in this run
@@ -83,6 +92,16 @@ def model_name(model: Any) -> str:
 # --- Agent Inbox payloads -------------------------------------------------------
 
 
+def split_questions(description: str) -> tuple[list[str], str]:
+    """Split the questions block `build_interrupt` puts first in a description from the
+    rest of it. Returns ([], description) when the description does not start with one."""
+    head, _, rest = description.partition("\n\n")
+    lines = head.splitlines()
+    if not lines or lines[0] != QUESTIONS_HEADER:
+        return [], description
+    return [line.removeprefix("- ") for line in lines[1:]], rest
+
+
 def build_interrupt(state: DraftState) -> dict[str, Any]:
     """The HumanInterrupt: action_request, config, description."""
     bundle = ctx.ContextBundle.from_state(state["bundle"])
@@ -98,7 +117,17 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
         f"thread(s), {len(bundle.meetings)} meeting(s) and {len(bundle.decisions)} past "
         f"decision(s) involving {who}."
     )
-    lines = [
+    lines: list[str] = []
+    if draft.questions:
+        lines += [QUESTIONS_HEADER, *(f"- {q}" for q in draft.questions), ""]
+        how = "Edit the placeholders yourself."
+        if round_ < MAX_ROUNDS:
+            how = (
+                "Choose respond and answer them: your note feeds a re-draft with the "
+                "placeholders filled in. Or edit the placeholders yourself."
+            )
+        lines += [how, ""]
+    lines += [
         f"**{kind.capitalize()} draft, round {round_} of {MAX_ROUNDS}**",
         "",
         draft.rationale.strip(),
@@ -193,12 +222,22 @@ def build_graph(
         feedback = state.get("feedback")
         previous = state["draft"]["body"] if feedback and state.get("draft") else None
         bundle = ctx.ContextBundle.from_state(state["bundle"])
-        payload = build_payload(bundle, state["kind"], feedback, previous)
-        out = drafter.invoke(payload)
-        out = out.model_copy(
-            update={"prediction_confidence": min(1.0, max(0.0, out.prediction_confidence))}
+        previous_questions = state["draft"].get("questions") if feedback and previous else None
+        rates = compute_base_rates(conn, bundle.account_id)
+        payload = build_payload(
+            bundle,
+            state["kind"],
+            feedback,
+            previous,
+            base_rates=rates,
+            previous_questions=previous_questions,
         )
-        return {"draft": out.model_dump(), "round": state.get("round", 0) + 1}
+        out = normalize_output(drafter.invoke(payload))
+        return {
+            "draft": out.model_dump(),
+            "base_rates": rates.as_dict(),
+            "round": state.get("round", 0) + 1,
+        }
 
     def record_draft(state: DraftState) -> DraftState:
         bundle = ctx.ContextBundle.from_state(state["bundle"])
@@ -217,6 +256,8 @@ def build_graph(
                 trajectory={
                     **bundle.trajectory(),
                     "context_used": out.context_used,
+                    "questions": out.questions,
+                    "base_rates": state.get("base_rates"),
                     "round": state["round"],
                     "feedback": state.get("feedback"),
                 },

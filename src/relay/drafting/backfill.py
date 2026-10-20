@@ -24,10 +24,16 @@ from psycopg.rows import dict_row
 
 from relay import repo
 from relay.drafting import context as ctx
+from relay.drafting.calibration import BaseRates, compute_base_rates
 from relay.drafting.graph import DraftModel, model_name
 from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
 from relay.drafting.model import AnthropicDraftModel, AnthropicJudgeModel, DraftModelError
-from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput, build_payload
+from relay.drafting.prompts import (
+    DRAFT_PROMPT_VERSION,
+    DraftOutput,
+    build_payload,
+    normalize_output,
+)
 from relay.drafting.quoting import strip_quoted
 from relay.models import Decision, Draft
 from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
@@ -72,6 +78,11 @@ class BackfillReport:
     similarities: list[float] = field(default_factory=list)
     # predicted -> [pairs, correct]
     predictions: dict[str, list[int]] = field(default_factory=dict)
+    # similarity of drafts that asked the user questions vs. those that did not; asking is
+    # scored like any other draft (the human's real reply had the answers), so the cost of
+    # asking shows up here instead of being hidden
+    asked_similarities: list[float] = field(default_factory=list)
+    unasked_similarities: list[float] = field(default_factory=list)
     dry_run: bool = False
 
     @property
@@ -85,6 +96,19 @@ class BackfillReport:
     @property
     def median_similarity(self) -> float | None:
         return statistics.median(self.similarities) if self.similarities else None
+
+    @property
+    def asked(self) -> int:
+        """Processed drafts that came with questions for the user."""
+        return len(self.asked_similarities)
+
+    @property
+    def mean_similarity_asked(self) -> float | None:
+        return statistics.fmean(self.asked_similarities) if self.asked_similarities else None
+
+    @property
+    def mean_similarity_not_asked(self) -> float | None:
+        return statistics.fmean(self.unasked_similarities) if self.unasked_similarities else None
 
     @property
     def prediction_accuracy(self) -> float | None:
@@ -119,6 +143,9 @@ class BackfillReport:
         lines += [
             "",
             f"similarity mean {num(self.mean_similarity)}, median {num(self.median_similarity)}",
+            f"asked questions: {self.asked} of {self.processed}; similarity mean "
+            f"asked {num(self.mean_similarity_asked)}, "
+            f"not asked {num(self.mean_similarity_not_asked)}",
             f"prediction accuracy: {num(self.prediction_accuracy)}",
         ]
         for predicted, (n, correct) in sorted(self.predictions.items()):
@@ -227,6 +254,8 @@ def backfill_drafts(
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
     pairs = find_pairs(conn, account_email, since_days=since_days, now=now)
     report = BackfillReport(candidates=len(pairs), dry_run=dry_run)
+    # One snapshot of the log from before this run, so cases do not calibrate on each other.
+    rates = compute_base_rates(conn, account_id_for(conn, account_email), now=now)
 
     attempted = 0
     for pair in pairs:
@@ -246,9 +275,8 @@ def backfill_drafts(
             report.skipped.append(Skipped(pair.message_id, SKIP_NO_CONTEXT))
             continue
         try:
-            out = drafter.invoke(build_payload(bundle, kind="reply"))
-            out = out.model_copy(
-                update={"prediction_confidence": min(1.0, max(0.0, out.prediction_confidence))}
+            out = normalize_output(
+                drafter.invoke(build_payload(bundle, kind="reply", base_rates=rates))
             )
             score = similarity(out.body, final_body)
             label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
@@ -265,8 +293,9 @@ def backfill_drafts(
 
         if not dry_run:
             _record(
-                conn, pair, bundle, out, final_body, label, category, diff, judged, score, drafter
-            )
+                conn, pair, bundle, out, final_body, label, category, diff, judged, score, drafter,
+                rates,
+            )  # fmt: skip
         _tally(report, out, score, label, category)
     return report
 
@@ -283,6 +312,7 @@ def _record(
     judged: dict | None,
     score: float,
     drafter: DraftModel,
+    rates: BaseRates,
 ) -> None:
     with conn.transaction():
         draft = repo.insert_draft(
@@ -298,6 +328,8 @@ def _record(
                 trajectory={
                     **bundle.trajectory(),
                     "context_used": out.context_used,
+                    "questions": out.questions,
+                    "base_rates": rates.as_dict(),
                     "round": 1,
                     "feedback": None,
                     "backfill": True,
@@ -327,6 +359,7 @@ def _tally(
 ) -> None:
     report.processed += 1
     report.similarities.append(score)
+    (report.asked_similarities if out.questions else report.unasked_similarities).append(score)
     if label == "accept":
         report.accepts += 1
     else:
