@@ -172,10 +172,14 @@ def build_payload(
     kind: DraftKind,
     feedback: str | None = None,
     previous_body: str | None = None,
+    system_prompt_override: str | None = None,
 ) -> DraftPayload:
     """Render the prompt. `feedback` is the user's "respond" note on a previous draft;
-    `previous_body` (optional) is that draft, so the model revises instead of restarting."""
-    system = f"{SYSTEM_PROMPT}\nYou are writing as {bundle.user_name} <{bundle.account_email}>."
+    `previous_body` (optional) is that draft, so the model revises instead of restarting.
+    `system_prompt_override` swaps in a candidate system prompt (the replay eval); the
+    identity line is still appended, and the default is the module's `SYSTEM_PROMPT`."""
+    base = SYSTEM_PROMPT if system_prompt_override is None else system_prompt_override
+    system = f"{base}\nYou are writing as {bundle.user_name} <{bundle.account_email}>."
     to = ", ".join(bundle.reply_to(kind)) or "unknown"
 
     revision = ""

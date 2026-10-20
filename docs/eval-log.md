@@ -81,3 +81,31 @@ draft did not have, not to tone. That is the context-gap signal: the next questi
 *which* context, aggregated across many decisions. The judge produces an explanation and
 a list of missing items, but this first run did not persist them; fixed next so the gap
 report can be built from the log.
+
+## 2026-10-19, backfill at 50 cases, first context-gap report
+
+| metric | value |
+|---|---|
+| cases | 50 (108 candidates in 180 days) |
+| accept | 0 |
+| edit: missing_context / style_tone | 40 / 10 |
+| similarity mean / median | 0.36 / 0.35 |
+| prediction accuracy | 0.23 (rewrite 7/7, edit 2/21, accept 0/12) |
+| missing-context edits with no meeting note | 38 of 40 |
+
+Two findings:
+
+1. **The missing context is mostly the user's own knowledge, not a missing source.**
+   Raw missing items: availability for a call, availability dates, chosen meeting time,
+   answer to whether Atif was joining, confirmation the call took place, start date,
+   compensation expectations. A CRM, inbox or meeting note cannot supply any of these.
+   The correct agent behaviour is to *ask* (Kal's "needs more context" outcome) rather
+   than draft a confident guess. A second bucket is retrievable: an attached spreadsheet,
+   work examples, a booking reference. That split, user-only vs retrievable, is the
+   actionable output of the gap report and needs a model-assisted clustering pass; the
+   exact-match clustering produced 20 singletons for one underlying theme.
+
+2. **The prediction step is miscalibrated.** The drafter predicted `accept` 12 times and
+   was never right; it predicted `rewrite` 7 times and was always right. It is
+   overconfident in its own drafts. Either feed it the base rate from the log, or move
+   prediction to a separate cheap judge that sees the gap taxonomy.
