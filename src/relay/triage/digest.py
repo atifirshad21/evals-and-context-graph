@@ -18,6 +18,7 @@ import psycopg.errors
 from relay import repo
 from relay.models import TriageMiss
 from relay.triage.context import account_id_for, normalize_email, not_draft_sql, not_reaction_sql
+from relay.triage.rules import RULE_AUTOMATED_SENDER, RULE_UPDATES_UNKNOWN
 
 MISS_WINDOW_DAYS = 14
 
@@ -55,6 +56,10 @@ _RECEIPT_SUBJECT = re.compile(
     re.IGNORECASE,
 )
 _GROUP_BREAKDOWN_LIMIT = 6
+_NOTICE_SENDER_LIMIT = 8
+# Rule notifies that collapse into the per-sender "automated notices" line when the
+# action gate was empty. Calendar and model/known-sender decisions are always listed.
+_NOTICE_RULES = frozenset({RULE_AUTOMATED_SENDER, RULE_UPDATES_UNKNOWN})
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,8 @@ class _Entry:
     subject: str | None
     model_decided: bool
     known: bool
+    rule: str | None = None  # the deciding rule id, None when the model decided
+    gated: bool = False  # the action gate matched (an action phrase was seen)
 
 
 def automated_group_key(sender: str | None, subject: str | None) -> str | None:
@@ -104,6 +111,13 @@ def _group_line(keys: list[str]) -> str:
     return f"{len(keys)} application receipts ({shown}{more})"
 
 
+def _notices_line(senders: list[str]) -> str:
+    counts = sorted(Counter(senders).items(), key=lambda kv: (-kv[1], kv[0]))
+    shown = ", ".join(f"{addr} \u00d7{n}" for addr, n in counts[:_NOTICE_SENDER_LIMIT])
+    more = " \u2026" if len(counts) > _NOTICE_SENDER_LIMIT else ""
+    return f"automated notices: {shown}{more}"
+
+
 def skipped_digest(
     conn: psycopg.Connection,
     account_email: str,
@@ -112,13 +126,17 @@ def skipped_digest(
     *,
     show_ignored: bool = False,
 ) -> str:
-    """Plain-text, ranked digest of messages triaged ignore/notify in the last `days` days.
+    """Plain-text, ranked digest of messages triaged ignore/notify sent in the last `days` days.
+
+    The window is on the message's `sent_at`, not when it was triaged, so a backfill
+    does not flood a short window. Only the latest decision per message counts.
 
     Shows `notify` entries only (`show_ignored=True` adds `ignore`). The header counts
     every skip by label either way. Entries rank model-decided before rule-decided,
     then known senders first, then newest first. Rule-decided receipts from automated
-    senders collapse into one summary line. A final section lists misses caught in the window,
-    so the digest doubles as the error report.
+    senders collapse into one summary line, and other ungated notifies from automated or
+    unknown "updates" senders collapse into one line per sender address. A final section
+    lists misses caught in the window, so the digest doubles as the error report.
     """
     account_id = account_id_for(conn, account_email)
     since = (now or datetime.now(UTC)) - timedelta(days=days)
@@ -128,7 +146,7 @@ def skipped_digest(
         from ({_LATEST_DECISION}) d
         join messages m on m.id = d.message_id
         join threads t on t.id = m.thread_id
-        where d.label in ('ignore', 'notify') and d.created_at >= %(since)s
+        where d.label in ('ignore', 'notify') and m.sent_at >= %(since)s
         """,
         {"account": account_id, "since": since},
     ).fetchall()
@@ -144,6 +162,8 @@ def skipped_digest(
         if label == "ignore" and not show_ignored:
             continue
         ctx = trajectory.get("ctx") if isinstance(trajectory, dict) else None
+        gate = trajectory.get("gate") if isinstance(trajectory, dict) else None
+        decided_by_rule = (model or "").startswith("rule:")
         entries.append(
             _Entry(
                 label=label,
@@ -151,8 +171,10 @@ def skipped_digest(
                 sent_at=sent_at,
                 sender=sender,
                 subject=subject,
-                model_decided=not (model or "").startswith("rule:"),
+                model_decided=not decided_by_rule,
                 known=bool(isinstance(ctx, dict) and ctx.get("sender_known")),
+                rule=model if decided_by_rule else None,
+                gated=bool(gate),
             )
         )
     entries.sort(
@@ -170,13 +192,19 @@ def skipped_digest(
     else:
         lines.append("")
         group_keys: list[str] = []
+        notice_senders: list[str] = []
         for e in entries:
             # Model-decided entries are rare and informative: always listed in full.
             key = None if e.model_decided else automated_group_key(e.sender, e.subject)
             if key is not None:
                 group_keys.append(key)
                 continue
+            if e.label == "notify" and e.rule in _NOTICE_RULES and not e.gated:
+                notice_senders.append(normalize_email(e.sender) or "unknown sender")
+                continue
             lines.extend(_format_entry(e))
+        if notice_senders:
+            lines.append(_notices_line(notice_senders))
         if group_keys:
             lines.append(_group_line(group_keys))
 
@@ -193,7 +221,7 @@ def _misses_section(conn: psycopg.Connection, account_id, since: datetime) -> li
         join messages m on m.id = x.message_id
         join threads t on t.id = m.thread_id
         left join ({_LATEST_DECISION}) d on d.message_id = x.message_id
-        where m.account_id = %(account)s and x.created_at >= %(since)s
+        where m.account_id = %(account)s and m.sent_at >= %(since)s
         order by m.sent_at desc nulls last, x.id
         """,
         {"account": account_id, "since": since},

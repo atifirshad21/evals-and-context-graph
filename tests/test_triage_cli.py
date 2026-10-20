@@ -55,11 +55,11 @@ def test_run_dry_run_then_real_then_digest_and_eval(cli_db):
     assert "ignore" in out.output
     assert conn.execute("select count(*) from triage_decisions").fetchone()[0] == 1
 
-    out = runner.invoke(app, ["digest", *base, "--days", "1"])
+    out = runner.invoke(app, ["digest", *base, "--days", "30"])
     assert out.exit_code == 0 and "Big sale" not in out.output  # ignored mail is hidden
     assert "1 message(s)" in out.output and "Caught misses" in out.output
 
-    out = runner.invoke(app, ["digest", *base, "--days", "1", "--show-ignored"])
+    out = runner.invoke(app, ["digest", *base, "--days", "30", "--show-ignored"])
     assert out.exit_code == 0 and "Big sale" in out.output
 
     out = runner.invoke(app, ["eval", *base, "--limit", "5"])

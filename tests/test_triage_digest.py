@@ -404,15 +404,17 @@ def test_digest_appends_caught_misses_with_label_and_rule(conn, account):
     )  # fmt: skip
     assert detect_misses(conn, account.email) == 1
 
-    text = skipped_digest(conn, account.email, days=1)
+    text = skipped_digest(conn, account.email, days=5)
 
     section = text[text.index("Caught misses") :]
     assert section.startswith("Caught misses: 1")
     assert "Role at Acme" in section and "rec@seq.test" in section
     assert "manual_reply" in section
     assert "wrongly labelled ignore by rule:promo_label" in section
-    # The skip itself is outside the 1-day window, so only the misses section has it.
+    # The skip itself is an ignore (hidden by default), so only the misses section lists it.
     assert "Role at Acme" not in text[: text.index("Caught misses")]
+    # The window is the miss's message sent_at: sent 3 days ago, so --days 1 omits it.
+    assert "Caught misses: 0" in skipped_digest(conn, account.email, days=1)
 
 
 def test_digest_misses_section_is_present_and_empty_when_no_misses(conn, account):
@@ -425,3 +427,95 @@ def test_digest_misses_section_is_present_and_empty_when_no_misses(conn, account
     detect_misses(conn, other.email)
     # Another account's miss never leaks into this account's digest.
     assert "Caught misses: 0" in skipped_digest(conn, account.email)
+
+
+def test_window_is_the_message_sent_at_not_the_decision_time(conn, account):
+    old = add(conn, account, "t1", "m1", "inbound", ago(3), subject="Backfilled week-old")
+    fresh = add(conn, account, "t2", "m2", "inbound", ago(0.5), subject="Fresh one")
+    decide(conn, account, old, "notify", model="claude-haiku", created_at=ago(0.01))
+    decide(conn, account, fresh, "notify", model="claude-haiku", created_at=ago(0.01))
+
+    text = skipped_digest(conn, account.email, days=1)
+
+    assert "1 message(s)" in text
+    assert "Fresh one" in text and "Backfilled week-old" not in text
+    assert "Backfilled week-old" in skipped_digest(conn, account.email, days=4)
+
+
+def _notice(conn, account, i, sender, age=0.5, model="rule:automated_sender", gate=None, **kw):
+    m = add(
+        conn, account, f"n{i}", f"nm{i}", "inbound", ago(age),
+        subject=kw.pop("subject", f"Notice {i}"), from_email=sender, **kw,
+    )  # fmt: skip
+    repo.insert_triage_decision(
+        conn,
+        TriageDecision(
+            message_id=m.id,
+            account_id=account.id,
+            label="notify",
+            reason="because",
+            model=model,
+            trajectory={"ctx": {"sender_known": False}, "gate": gate},
+        ),
+    )
+    return m
+
+
+def test_ungated_automated_notifies_collapse_per_sender_with_counts(conn, account):
+    senders = ["noreply@skool.com"] * 3 + ["no-reply@adzuna.com"] * 2 + ["NoReply@Booking.com"]
+    for i, s in enumerate(senders):
+        _notice(conn, account, i, s, subject=f"Subj {i}")
+    _notice(conn, account, 90, "info@news.test", model="rule:updates_unknown_sender", subject="U")
+
+    text = skipped_digest(conn, account.email)
+
+    line = next(x for x in lines_of(text) if x.startswith("automated notices:"))
+    assert line == (
+        "automated notices: noreply@skool.com \u00d73, no-reply@adzuna.com \u00d72, "
+        "info@news.test \u00d71, noreply@booking.com \u00d71"
+    )
+    assert "Subj 0" not in text and "[notify]" not in text
+
+
+def test_automated_notices_line_shows_top_eight_then_ellipsis(conn, account):
+    for i in range(9):
+        _notice(conn, account, i, f"noreply@s{i}.test")
+    line = next(
+        x for x in lines_of(skipped_digest(conn, account.email)) if x.startswith("automated")
+    )
+    assert line.count("\u00d7") == 8 and line.endswith(" \u2026")
+
+
+def test_automated_sender_with_action_phrase_stays_in_full(conn, account):
+    _notice(conn, account, 1, "noreply@bank.test", gate="verify", subject="Verify your account")
+    _notice(conn, account, 2, "noreply@skool.com", subject="Weekly digest")
+
+    text = skipped_digest(conn, account.email)
+
+    assert "Verify your account" in text and "noreply@bank.test" in text
+    assert "automated notices: noreply@skool.com \u00d71" in text
+    assert "noreply@bank.test \u00d7" not in text
+
+
+def test_calendar_and_model_notifies_stay_in_full_and_notices_follow_them(conn, account):
+    _notice(conn, account, 1, "noreply@skool.com", subject="Skool post")
+    _notice(conn, account, 2, "cal@corp.test", model="rule:calendar", subject="Invitation: Sync")
+    _notice(conn, account, 3, "noreply@x.test", model="claude-haiku", subject="Model call")
+    _notice(conn, account, 4, "jobs@linkedin.com", subject="Your application was sent to Acme")
+
+    text = skipped_digest(conn, account.email)
+
+    assert "Invitation: Sync" in text and "Model call" in text
+    assert "Skool post" not in text
+    assert (
+        text.index("Invitation: Sync")
+        < text.index("automated notices:")
+        < text.index("application receipts")
+    )
+
+
+def test_receipts_grouping_takes_precedence_over_automated_notices(conn, account):
+    _notice(conn, account, 1, "jobs-noreply@linkedin.com", subject="Your application was sent")
+    text = skipped_digest(conn, account.email)
+    assert "1 application receipts (linkedin.com \u00d71)" in text
+    assert "automated notices" not in text
