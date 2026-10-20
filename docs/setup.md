@@ -67,3 +67,37 @@ uv run python scripts/localdb.py
 ```
 
 This starts an embedded Postgres with its data in `~/.relay-pgdata` (outside the repo, because pgserver cannot handle the space in this folder's name), leaves it running, and prints the URI to put in `.env` as `DATABASE_URL`. Re-run it after a reboot. Stop it with `uv run python scripts/localdb.py stop`. When you move to Supabase, change `DATABASE_URL` and run `relay migrate` again.
+
+## Keeping it running (live mode)
+
+Two processes, each in its own terminal tab, both from the project folder:
+
+```bash
+uv run langgraph dev --no-browser --port 2024
+```
+
+```bash
+uv run relay watch loop --interval 10
+```
+
+The first is the server that Agent Inbox talks to. The second is the loop: every 10
+minutes it syncs new mail for every account, triages it, submits any thread that needs
+a reply or follow-up to the server (one card per thread in Agent Inbox), and links
+outcomes as replies arrive. Threads you have already answered are never submitted.
+
+What you do: keep https://dev.agentinbox.ai open in Chrome, pointed at
+`http://localhost:2024` with graph id `relay_draft`. Act on cards as they appear.
+Accept or Edit saves a Gmail draft in the right account; you send it from Gmail.
+Respond answers the agent's questions and it re-drafts. Ignore closes the card.
+
+Things that stop it:
+
+- **Gmail tokens expire every 7 days** while the Google OAuth app is in Testing mode.
+  The loop prints `run relay gmail auth for <email>` when that happens; re-run it for
+  that account and the loop continues on the next cycle.
+- **The Mac asleep or the lid closed.** Nothing runs; it catches up on wake.
+- **Server not running.** The loop reports it and skips submission that cycle; triage
+  and outcome linking still run.
+
+To check what it did, read the loop's output, or run `relay triage digest --days 1`
+and `relay evals summary`.
