@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 import psycopg
 
@@ -13,6 +15,17 @@ MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 _MIGRATION_NAME = re.compile(r"^\d{4}_[a-z0-9_]+\.sql$")
 # Arbitrary constant so concurrent `relay migrate` runs serialize.
 _MIGRATION_LOCK_ID = 7_265_001
+
+T = TypeVar("T")
+
+# TCP keepalives so a long wait (e.g. Gmail quota backoff) does not look idle to the
+# Supabase session pooler, which drops idle connections.
+KEEPALIVES = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
 
 _BOOTSTRAP_SQL = """
 create table if not exists schema_migrations (
@@ -30,7 +43,35 @@ def connect(database_url: str | None = None) -> psycopg.Connection:
     Use `with conn.transaction():` when several statements must be atomic.
     """
     url = database_url or get_settings().database_url
-    return psycopg.connect(url, autocommit=True)
+    return psycopg.connect(url, autocommit=True, **KEEPALIVES)
+
+
+def close_quietly(conn: psycopg.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001 - a dead connection may refuse to close cleanly
+        pass
+
+
+def with_fresh_conn(fn: Callable[[psycopg.Connection], T], database_url: str | None = None) -> T:
+    """Run `fn(conn)` on a new autocommit connection, then close it.
+
+    If the connection is lost or closed (`psycopg.OperationalError`, including a failure
+    to connect), reconnect once and run `fn` one more time, so `fn` must be safe to
+    repeat. Any other error, or a second OperationalError, propagates.
+    """
+    for attempt in (1, 2):
+        conn = None
+        try:
+            conn = connect(database_url)
+            return fn(conn)
+        except psycopg.OperationalError:
+            if attempt == 2:
+                raise
+        finally:
+            if conn is not None:
+                close_quietly(conn)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def migration_files(directory: Path = MIGRATIONS_DIR) -> list[Path]:

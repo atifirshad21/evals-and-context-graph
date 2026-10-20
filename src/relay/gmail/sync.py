@@ -14,6 +14,7 @@ which are sender-controlled.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
@@ -22,6 +23,7 @@ import psycopg
 from google.auth.exceptions import RefreshError
 
 from relay import repo
+from relay.db import close_quietly
 from relay.gmail.client import GmailClient
 from relay.gmail.parse import parse_thread
 from relay.models import Account, Message, Thread
@@ -110,6 +112,7 @@ def sync_account(
     client: ThreadSource | None = None,
     max_pages: int | None = None,
     now: datetime | None = None,
+    reconnect: Callable[[], psycopg.Connection] | None = None,
 ) -> SyncReport:
     """Sync one account. Returns counts; per-thread failures go in `report.errors`.
 
@@ -123,9 +126,44 @@ def sync_account(
 
     A `RefreshError` (revoked or expired credentials) aborts the sync and
     propagates; it would otherwise fail every remaining thread identically.
+
+    `reconnect` makes the sync survive a dropped database connection (Gmail quota
+    backoff can leave it idle for minutes). When a thread write or the final watermark
+    write raises `psycopg.OperationalError`, a new connection is opened with
+    `reconnect()` and that write is retried once; later threads use the new connection.
+    Connections opened here are closed before returning; the caller's `conn` is not.
     """
     email = email.strip().lower()
     started_at = now or datetime.now(UTC)
+    opened: list[psycopg.Connection] = []
+
+    def renew() -> psycopg.Connection:
+        assert reconnect is not None
+        if opened:
+            close_quietly(opened.pop())
+        fresh = reconnect()
+        opened.append(fresh)
+        return fresh
+
+    try:
+        return _sync(conn, email, started_at, since_days, full, query, client, max_pages,
+                     renew if reconnect is not None else None)  # fmt: skip
+    finally:
+        for extra in opened:
+            close_quietly(extra)
+
+
+def _sync(
+    conn: psycopg.Connection,
+    email: str,
+    started_at: datetime,
+    since_days: int | None,
+    full: bool,
+    query: str,
+    client: ThreadSource | None,
+    max_pages: int | None,
+    renew: Callable[[], psycopg.Connection] | None,
+) -> SyncReport:
     account = repo.upsert_account(conn, Account(email=email))
     assert account.id is not None
 
@@ -139,7 +177,13 @@ def sync_account(
         report.threads_seen += 1
         try:
             payload = source.get_thread(thread_id)
-            inserted, updated = _store_thread(conn, account, payload)
+            try:
+                inserted, updated = _store_thread(conn, account, payload)
+            except psycopg.OperationalError:
+                if renew is None:
+                    raise
+                conn = renew()  # dropped connection: one retry on a fresh one
+                inserted, updated = _store_thread(conn, account, payload)
         except RefreshError:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad thread must not stop the sync
@@ -151,7 +195,13 @@ def sync_account(
 
     covered_everything = not query.strip() and max_pages is None and days >= required_days
     if not report.errors and covered_everything:
-        record_sync_success(conn, account.id, started_at, full=full or watermark is None)
+        full_sync = full or watermark is None
+        try:
+            record_sync_success(conn, account.id, started_at, full=full_sync)
+        except psycopg.OperationalError:
+            if renew is None:
+                raise
+            record_sync_success(renew(), account.id, started_at, full=full_sync)
         report.watermark_advanced = True
     return report
 

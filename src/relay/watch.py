@@ -180,6 +180,15 @@ def _recently_submitted(state: dict[str, dict[str, Any]], key: str, now: datetim
 # --- the cycle --------------------------------------------------------------
 
 
+def _step(conn, fn):
+    """Run `fn(conn)` on the caller's connection, or on a fresh one when `conn` is None.
+
+    A fresh connection per step means a long step (Gmail quota backoff, an LLM call)
+    cannot leave the next step holding a connection the pooler already dropped.
+    """
+    return fn(conn) if conn is not None else db.with_fresh_conn(fn)
+
+
 def _all_accounts(conn) -> list[str]:
     return [r[0] for r in conn.execute("select email from accounts order by email")]
 
@@ -189,7 +198,7 @@ def _err(prefix: str, exc: Exception) -> str:
 
 
 def run_once(
-    conn,
+    conn=None,
     *,
     server_url: str = DEFAULT_SERVER,
     accounts: list[str] | None = None,
@@ -200,13 +209,15 @@ def run_once(
     now: datetime | None = None,
     state_file: Path | None = None,
 ) -> WatchReport:
+    """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
+    connection with one reconnect retry; pass a connection (tests) to use it throughout."""
     now = now or datetime.now(UTC)
     report = WatchReport(at=now)
     http = http or UrllibHttp()
     server = server_url.rstrip("/")
 
     try:
-        emails = list(accounts) if accounts is not None else _all_accounts(conn)
+        emails = list(accounts) if accounts is not None else _step(conn, _all_accounts)
     except Exception as exc:  # noqa: BLE001
         report.errors.append(_err("listing accounts", exc))
         emails = []
@@ -214,7 +225,10 @@ def run_once(
     # 1. incremental sync
     for email in emails:
         try:
-            result = sync_account(conn, email)
+            extra = {} if conn is not None else {"reconnect": db.connect}
+            result = _step(
+                conn, lambda c, email=email, extra=extra: sync_account(c, email, **extra)
+            )
             report.synced[email] = result.messages_inserted
             for thread_id, message in getattr(result, "errors", []):
                 report.errors.append(f"sync {email} thread {thread_id}: {message}")
@@ -227,16 +241,24 @@ def run_once(
     labels: Counter[str] = Counter()
     for email in emails:
         try:
-            labels.update(d.label for d in triage_pending(conn, email, since_days=since_days))
+            decisions = _step(
+                conn, lambda c, email=email: list(triage_pending(c, email, since_days=since_days))
+            )
+            labels.update(d.label for d in decisions)
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"triage {email}", exc))
         try:
-            found = find_followup_candidates(conn, email, silence_days=silence_days)
+            found = _step(
+                conn,
+                lambda c, email=email: list(
+                    find_followup_candidates(c, email, silence_days=silence_days)
+                ),
+            )
             report.followups += sum(1 for c in found if not getattr(c, "already_recorded", False))
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"followups {email}", exc))
         try:
-            report.misses += int(detect_misses(conn, email) or 0)
+            report.misses += int(_step(conn, lambda c, email=email: detect_misses(c, email)) or 0)
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"misses {email}", exc))
     report.triaged = dict(labels)
@@ -247,7 +269,7 @@ def run_once(
 
     # 4. link outcomes
     try:
-        report.outcomes_inserted = int(link_outcomes(conn).total_inserted)
+        report.outcomes_inserted = int(_step(conn, link_outcomes).total_inserted)
     except Exception as exc:  # noqa: BLE001
         report.errors.append(_err("outcomes", exc))
 
@@ -267,7 +289,8 @@ def _submit_candidates(
     seen: set[str] = set()
     for email in emails:
         try:
-            for c in pending_candidates(conn, email):
+            found = _step(conn, lambda cn, email=email: list(pending_candidates(cn, email)))
+            for c in found:
                 if str(c.thread_id) not in seen:
                     seen.add(str(c.thread_id))
                     candidates.append(c)
@@ -332,8 +355,7 @@ def watch(interval_minutes: float = 10, **kwargs: Any) -> None:
     try:
         while True:
             try:
-                with db.connect() as conn:
-                    report = run_once(conn, **kwargs)
+                report = run_once(None, **kwargs)  # a fresh connection per step
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 typer.echo(_err("cycle failed", exc), err=True)
             else:
@@ -364,8 +386,7 @@ def once_command(
     since_days: _SinceDays = 2,
 ) -> None:
     """Run one watch cycle and print the report."""
-    with db.connect() as conn:
-        report = run_once(conn, server_url=server, since_days=since_days, submit=not no_submit)
+    report = run_once(None, server_url=server, since_days=since_days, submit=not no_submit)
     typer.echo(report.as_text())
     for email in report.auth_failed:
         typer.echo(f"run `relay gmail auth` for {email}", err=True)
