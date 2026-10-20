@@ -26,8 +26,14 @@ def ago(days: float) -> datetime:
 class StubModel:
     model_name = "stub-model"
 
-    def __init__(self, label="draft_reply", reason="Alice asks a direct question.", fail=False):
-        self.output = TriageOutput(label=label, reason=reason, confidence=0.8)
+    def __init__(
+        self,
+        label="draft_reply",
+        reason="Alice asks a direct question.",
+        fail=False,
+        confidence=0.8,
+    ):
+        self.output = TriageOutput(label=label, reason=reason, confidence=confidence)
         self.fail = fail
         self.calls: list[PromptPayload] = []
 
@@ -203,6 +209,47 @@ def test_action_gate_sends_automated_mail_to_the_model_and_is_traced(conn, accou
         "select trajectory->>'gate' from triage_decisions where id = %s", (decision.id,)
     ).fetchone()
     assert stored[0] == "interview"
+
+
+def test_updates_interview_request_from_unknown_sender_goes_to_the_model(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        from_email="hr@acme.test",
+        labels=["INBOX", "CATEGORY_UPDATES"],
+        subject="Online Interview Request from Acme",
+        body_text="Please pick a time.",
+    )
+    stub = StubModel(label="draft_reply")
+    decision = triage_message(conn, msg.id, model=stub)
+    assert len(stub.calls) == 1
+    assert decision.model == "stub-model"
+    assert decision.trajectory["rule"] is None
+    assert decision.trajectory["gate"] == "interview"
+    assert "policy" not in decision.trajectory
+
+
+def test_updates_without_action_phrase_from_unknown_sender_is_a_free_notify(conn, account):
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        from_email="hr@acme.test",
+        labels=["INBOX", "CATEGORY_UPDATES"],
+        subject="Weekly digest",
+        body_text="Your digest is ready.",
+    )
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert stub.calls == []
+    assert (decision.label, decision.model) == ("notify", "rule:updates_unknown_sender")
 
 
 def test_gate_phrase_is_traced_when_a_later_rule_fires(conn, account):
@@ -612,3 +659,74 @@ def test_pending_includes_messages_with_null_sent_at_last(conn, account):
     assert pending_message_ids(conn, account.email, since_days=7) == [dated.id, undated.id]
     results = triage_pending(conn, account.email, since_days=7, model=StubModel(label="notify"))
     assert [r.message_id for r in results] == [dated.id, undated.id]
+
+
+def known_sender_message(conn, account, mid="m1"):
+    make_known(conn, "alice@example.test")
+    return add_message(conn, account, "t1", mid, "inbound", ago(1), body_text="FYI, no rush.")
+
+
+@pytest.mark.parametrize("confidence", [0.7, 0.6, 0.0])
+def test_known_sender_low_confidence_notify_becomes_draft_reply(conn, account, confidence):
+    msg = known_sender_message(conn, account)
+    stub = StubModel(label="notify", reason="Looks like an FYI.", confidence=confidence)
+    decision = triage_message(conn, msg.id, model=stub)
+    assert decision.label == "draft_reply"
+    assert decision.reason == (
+        "Policy: low-confidence notify from a known sender, drafting instead. Looks like an FYI."
+    )
+    assert decision.model == "stub-model"
+    assert decision.prompt_version == PROMPT_VERSION
+    assert decision.confidence == pytest.approx(confidence)
+    assert decision.trajectory["policy"] == {
+        "rule": "known_sender_low_confidence_notify",
+        "model_label": "notify",
+        "model_confidence": pytest.approx(confidence),
+        "threshold": 0.7,
+    }
+    stored = conn.execute(
+        "select label, trajectory->'policy'->>'rule' from triage_decisions where id = %s",
+        (decision.id,),
+    ).fetchone()
+    assert stored == ("draft_reply", "known_sender_low_confidence_notify")
+
+
+def test_known_sender_notify_above_threshold_is_left_alone(conn, account):
+    msg = known_sender_message(conn, account)
+    stub = StubModel(label="notify", reason="Looks like an FYI.", confidence=0.71)
+    decision = triage_message(conn, msg.id, model=stub)
+    assert decision.label == "notify"
+    assert decision.reason == "Looks like an FYI."
+    assert "policy" not in decision.trajectory
+
+
+def test_known_sender_policy_does_not_touch_ignore_or_draft_reply(conn, account):
+    msg = known_sender_message(conn, account)
+    for label in ("ignore", "draft_reply"):
+        stub = StubModel(label=label, confidence=0.3)
+        decision = triage_message(conn, msg.id, model=stub, dry_run=True)
+        assert decision.label == label
+        assert "policy" not in decision.trajectory
+
+
+def test_unknown_sender_low_confidence_notify_is_left_alone(conn, account):
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(1), body_text="FYI, no rush.")
+    stub = StubModel(label="notify", confidence=0.3)
+    decision = triage_message(conn, msg.id, model=stub)
+    assert decision.label == "notify"
+    assert "policy" not in decision.trajectory
+
+
+def test_known_sender_draft_threshold_is_overridable(conn, account):
+    msg = known_sender_message(conn, account)
+    stub = StubModel(label="notify", confidence=0.8)
+    default = build_graph(conn, stub)
+    assert default.invoke({"message_id": msg.id, "dry_run": True})["decision"].label == "notify"
+    swept = build_graph(conn, stub, known_sender_draft_threshold=0.9)
+    decision = swept.invoke({"message_id": msg.id, "dry_run": True})["decision"]
+    assert decision.label == "draft_reply"
+    assert decision.trajectory["policy"]["threshold"] == 0.9
+    strict = build_graph(
+        conn, StubModel(label="notify", confidence=0.1), known_sender_draft_threshold=0.0
+    )
+    assert strict.invoke({"message_id": msg.id, "dry_run": True})["decision"].label == "notify"

@@ -22,9 +22,10 @@ _AUTOMATED_LOCAL_PART = re.compile(
 )
 
 # Phrases that suggest a person may need to act on a message. When one appears in the
-# subject or the first GATE_BODY_CHARS of the body, the automated-sender and
-# List-Unsubscribe rules stand down and the model decides: a "no-reply" address still
-# sends "Online Interview Request" mail that the user has to answer. Matching is
+# subject or the first GATE_BODY_CHARS of the body, the automated-sender,
+# List-Unsubscribe and Updates-label rules stand down and the model decides: a
+# "no-reply" address still sends "Online Interview Request" mail that the user has to
+# answer. Matching is
 # case-insensitive with a leading word boundary (so "interviews" and "scheduled"
 # match, "unrequested" does not). Over-matching only costs a model call.
 ACTION_PHRASES: tuple[str, ...] = (
@@ -69,7 +70,7 @@ RULE_AUTOMATED_SENDER = "rule:automated_sender"
 RULE_LIST_UNSUBSCRIBE = "rule:list_unsubscribe"
 RULE_CALENDAR = "rule:calendar"
 RULE_UPDATES_UNKNOWN = "rule:updates_unknown_sender"
-RULES_VERSION = "triage-rules-v4"
+RULES_VERSION = "triage-rules-v5"
 
 # Recorded in the trajectory `gate` when a known sender's bulk-looking mail (promo
 # label or List-Unsubscribe header) is handed to the model instead of being ignored.
@@ -258,14 +259,15 @@ def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
             gate,
         )
 
-    # 4. Gmail "Updates" from someone we do not know.
-    if UPDATES_LABEL in labels and not ctx.sender_known:
+    # 4. Gmail "Updates" from someone we do not know, unless the action gate is open:
+    #    ATS mail ("Online Interview Request") lands in Updates and needs an answer.
+    #    The gate phrase is still recorded by the graph.
+    if UPDATES_LABEL in labels and not ctx.sender_known and gate is None:
         return RuleResult(
             "notify",
-            "Gmail labelled this CATEGORY_UPDATES and the sender is not a known person"
-            f"{gate_note}.",
+            "Gmail labelled this CATEGORY_UPDATES and the sender is not a known person "
+            "and the text has no action phrase.",
             RULE_UPDATES_UNKNOWN,
-            gate,
         )
 
     return None

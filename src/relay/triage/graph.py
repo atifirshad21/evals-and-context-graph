@@ -38,6 +38,12 @@ from relay.triage.rules import (
 
 log = logging.getLogger(__name__)
 
+# A model `notify` at or below this confidence for a known sender becomes `draft_reply`:
+# people the user has written to are the ones whose mail gets answered by hand.
+KNOWN_SENDER_DRAFT_THRESHOLD = 0.7
+POLICY_KNOWN_SENDER_LOW_CONFIDENCE_NOTIFY = "known_sender_low_confidence_notify"
+POLICY_REASON_PREFIX = "Policy: low-confidence notify from a known sender, drafting instead. "
+
 
 class TriageModel(Protocol):
     """Anything with `invoke(payload) -> TriageOutput` can classify."""
@@ -74,8 +80,20 @@ def _load_message(conn: psycopg.Connection, message_id: UUID) -> tuple[Message, 
     return Message(**row), (thread["subject"] if thread else None)
 
 
-def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
-    """Compile the triage graph. `model` defaults to Claude Haiku, built lazily."""
+def build_graph(
+    conn: psycopg.Connection,
+    model: TriageModel | None = None,
+    known_sender_draft_threshold: float | None = None,
+):
+    """Compile the triage graph. `model` defaults to Claude Haiku, built lazily.
+
+    `known_sender_draft_threshold` overrides `KNOWN_SENDER_DRAFT_THRESHOLD` (for sweeps).
+    """
+    threshold = (
+        KNOWN_SENDER_DRAFT_THRESHOLD
+        if known_sender_draft_threshold is None
+        else known_sender_draft_threshold
+    )
     classifier: TriageModel = model if model is not None else AnthropicTriageModel()
 
     def gather_context(state: TriageState) -> TriageState:
@@ -170,12 +188,22 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
         else:
             out = state["output"]
             assert out is not None
+            confidence = min(1.0, max(0.0, out.confidence))
+            label, reason = out.label, out.reason
+            if state["ctx"].sender_known and label == "notify" and confidence <= threshold:
+                trajectory["policy"] = {
+                    "rule": POLICY_KNOWN_SENDER_LOW_CONFIDENCE_NOTIFY,
+                    "model_label": label,
+                    "model_confidence": confidence,
+                    "threshold": threshold,
+                }
+                label, reason = "draft_reply", POLICY_REASON_PREFIX + out.reason
             event = TriageDecision(
                 message_id=msg.id,  # type: ignore[arg-type]
                 account_id=msg.account_id,
-                label=out.label,
-                reason=out.reason,
-                confidence=min(1.0, max(0.0, out.confidence)),
+                label=label,
+                reason=reason,
+                confidence=confidence,
                 model=model_name(classifier),
                 prompt_version=PROMPT_VERSION,
                 trajectory=trajectory,

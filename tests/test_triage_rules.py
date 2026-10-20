@@ -17,6 +17,7 @@ from relay.triage.rules import (
     RULE_UPDATES_UNKNOWN,
     RULES_VERSION,
     TriageContext,
+    action_gate,
     apply_rules,
     arrival_labels,
     has_action_phrase,
@@ -181,15 +182,9 @@ def test_gate_phrase_is_recorded_when_a_later_rule_still_fires():
     assert result.gate == "interview"
     assert 'action phrase "interview"' in result.reason
 
-    updates = msg(labels=["INBOX", "CATEGORY_UPDATES"], body_text="Your application was received")
-    result = apply_rules(updates, UNKNOWN)
-    assert result is not None and result.rule_id == RULE_UPDATES_UNKNOWN
-    assert result.gate == "your application"
-    assert 'action phrase "your application"' in result.reason
-
-    # No phrase, no gate noise.
+    # No phrase, no gate.
     quiet = apply_rules(msg(labels=["CATEGORY_UPDATES"]), UNKNOWN)
-    assert quiet is not None and quiet.gate is None and "action phrase" not in quiet.reason
+    assert quiet is not None and quiet.gate is None
 
 
 @pytest.mark.parametrize("phrase", ACTION_PHRASES)
@@ -214,7 +209,7 @@ def test_is_automated_sender():
 
 
 def test_rules_version_bumped():
-    assert RULES_VERSION == "triage-rules-v4"
+    assert RULES_VERSION == "triage-rules-v5"
 
 
 @pytest.mark.parametrize(
@@ -297,6 +292,34 @@ def test_rule4_updates_label_notifies_unknown_sender_only():
     assert result is not None
     assert (result.label, result.rule_id) == ("notify", RULE_UPDATES_UNKNOWN)
     assert apply_rules(updates, KNOWN) is None
+
+
+def test_rule4_bamboohr_interview_request_goes_to_the_model_and_gate_is_recorded():
+    m = msg(
+        from_email="notifications@app.bamboohr.test",
+        labels=["INBOX", "CATEGORY_UPDATES"],
+        body_text="Please pick a time.",
+    )
+    ctx = TriageContext(subject="Online Interview Request from Acme")
+    assert apply_rules(m, ctx) is None
+    # Also with a human-looking sender: the gate is what stands rule 4 down.
+    human = msg(labels=["INBOX", "CATEGORY_UPDATES"], from_email="hr@acme.test")
+    assert apply_rules(human, ctx) is None
+    assert action_gate(m, ctx) == "interview"
+
+
+def test_rule4_phrase_in_body_also_opens_the_gate():
+    updates = msg(labels=["INBOX", "CATEGORY_UPDATES"], body_text="Your application was received")
+    assert apply_rules(updates, UNKNOWN) is None
+    assert action_gate(updates, UNKNOWN) == "your application"
+
+
+def test_rule4_updates_without_action_phrase_is_still_a_notify():
+    m = msg(labels=["INBOX", "CATEGORY_UPDATES"], body_text="Your weekly digest is ready.")
+    result = apply_rules(m, TriageContext(subject="Weekly digest"))
+    assert result is not None
+    assert (result.label, result.rule_id) == ("notify", RULE_UPDATES_UNKNOWN)
+    assert result.gate is None
 
 
 def test_no_rule_matches_plain_mail():
