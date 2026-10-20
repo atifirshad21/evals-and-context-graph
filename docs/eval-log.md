@@ -161,3 +161,28 @@ Two findings:
    receipts from a few automated senders. Fix: rank model-decided and known-sender
    entries first, collapse receipts into one line per sender, and append the caught
    misses so the digest is also the error report.
+
+## 2026-10-20, stratified eval (500 messages, 103 needs_reply), rules v4 → v5 + known-sender policy
+
+| metric | v4 | v5 + policy |
+|---|---|---|
+| draft_reply precision | 1.00 (51 drafted) | 0.99 (70 drafted, 1 false alarm) |
+| draft_reply recall | 0.50 | 0.67 |
+| missed replies | 52 (49 notify, 3 ignore) | 34 (32 notify, 2 ignore) |
+| decided by rules / model | 82% / 18% | 75% / 25% |
+
+Breakdown of the 52 v4 misses that drove the change: 12 were `rule:updates_unknown_sender`
+on BambooHR "Online Interview Request" mail (the action-phrase gate had not been applied
+to that rule); 34 were model `notify`, 30 from known senders, 11 at confidence ≤ 0.7.
+
+Two changes: (1) rules v5 gates updates-from-unknown-sender on action phrases, so those
+go to the model; (2) policy: a model `notify` from a known sender at confidence ≤ 0.7
+becomes `draft_reply`. Rationale: precision was 1.00, so false alarms were free to spend;
+a wrong draft costs one click, a wrong notify costs a missed reply.
+
+Remaining 34 misses are mostly courtesy replies to closures (thank-yous, rejections,
+"added credits", thumbs-ups from the other side) where behavioural truth over-counts.
+Recall against that truth will plateau below 1.0 by design.
+
+Stratified sampling matters: the newest-N sample is 95% rules; the stratified sample
+is 75% rules because it is half real conversations. Quote the sample with the number.

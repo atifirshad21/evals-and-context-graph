@@ -33,7 +33,10 @@ model. The first version had a silent failure: automated senders mapped to "igno
 and seven real interview-scheduling emails vanished that way. A wrong "ignore" produces
 no draft and no digest line, so nobody notices. The fix was a rule: free rules may only
 make the safe call. Misses dropped from 30 to 25, and the number of *silent* misses went
-from 9 to 0.
+from 9 to 0. On a later 500-message sample built to contain enough real conversations,
+triage reached precision 0.99 and recall 0.67 after two more log-driven changes: an
+action-phrase gate on one rule, and a policy that drafts anyway when the model is unsure
+about someone I already correspond with, because precision had headroom to spend.
 
 **Drafting: the agent is rarely close, and it is not the model's fault.** Replaying 50
 past replies, the agent's draft matched what I actually sent with a mean similarity of
