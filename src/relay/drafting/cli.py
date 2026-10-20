@@ -26,6 +26,7 @@ from langgraph.types import Command
 from psycopg.rows import dict_row
 
 from relay import db
+from relay.drafting.backfill import backfill_drafts
 from relay.drafting.graph import build_graph
 from relay.triage.context import account_id_for
 
@@ -219,3 +220,37 @@ def pending(
         if c.reason:
             typer.echo(f"         {c.reason}")
     typer.echo(f"{len(found)} thread(s) waiting for a draft")
+
+
+@app.command("backfill")
+def backfill_cmd(
+    email: Annotated[str, typer.Option("--email", help="Account email address.")],
+    limit: Annotated[
+        int, typer.Option("--limit", min=1, help="Most reply pairs to draft this run.")
+    ] = 50,
+    since_days: Annotated[
+        int, typer.Option("--since-days", min=1, help="Only replies sent in the last D days.")
+    ] = 180,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run", help="Draft and compare as usual, but write no drafts or decisions."
+        ),
+    ] = False,
+) -> None:
+    """Label past sent mail: draft what the agent would have written for each inbound
+    message you replied to, and log your real reply as the human's edit.
+
+    Calls Sonnet once per pair (plus one cheap judge call when the draft differs from
+    your reply), so it costs API credits; --limit caps the spend and --dry-run does
+    not avoid it. Re-running skips pairs already backfilled. Nothing is sent to Gmail.
+    """
+    with db.connect() as conn:
+        try:
+            report = backfill_drafts(
+                conn, email, limit=limit, since_days=since_days, dry_run=dry_run
+            )
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(report.as_text())
