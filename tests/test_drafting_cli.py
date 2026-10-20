@@ -14,6 +14,7 @@ from relay.models import Draft, TriageDecision
 from test_drafting_support import (
     StubDraftModel,
     StubGmail,
+    StubIntent,
     StubJudge,
     add_feedback,
     add_message,
@@ -110,7 +111,7 @@ def test_run_respond_with_an_ignore_reason_stops_without_a_redraft(conn, wired):
     w, gmail, _ = wired
     result = invoke(w, input="r\nignore: family matter\n")
     assert result.exit_code == 0, result.output
-    assert "ignore: <why>" in result.output  # the card tells the user how
+    assert "tell the agent why to drop this" in result.output  # the card tells the user how
     assert "Reason logged; no further draft." in result.output
     assert "(draft 2)" not in result.output
     assert conn.execute(
@@ -140,6 +141,26 @@ def test_prefs_prints_what_the_user_has_told_the_agent(conn, wired):
     ]
     other = runner.invoke(cli.app, ["prefs", "--email", "nobody@example.test"])
     assert "Nothing yet" in other.output
+
+
+def test_prefs_labels_plain_language_notes_with_the_model(conn, wired, monkeypatch):
+    from relay import preferences
+
+    w, _, _ = wired
+    add_feedback(conn, w.thread, "respond", "already replied to her", day(1))
+    stub = StubIntent("ignore_reason")
+    monkeypatch.setattr(preferences, "default_intent_model", lambda: stub)
+
+    result = runner.invoke(cli.app, ["prefs", "--email", "me@example.test"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "- 2026-09-02 ignore_reason [alice@example.test]: already replied to her" in result.output
+    )
+    assert conn.execute("select intent from feedback_labels").fetchall() == [("ignore_reason",)]
+    assert "may call the model" in runner.invoke(cli.app, ["prefs", "--help"]).output.replace(
+        "\n", " "
+    )
 
 
 def test_run_rejects_unknown_letters_and_hides_respond_on_the_last_round(conn, wired):
@@ -205,6 +226,27 @@ def test_pending_excludes_a_thread_the_user_already_replied_to(conn):
     assert len(cli.pending_candidates(conn, "me@example.test")) == 1
     # the user's real reply removes it
     add_message(conn, w.me, w.thread, "m4", "outbound", day(3.5), "Thursday works.")
+    assert cli.pending_candidates(conn, "me@example.test") == []
+
+
+def test_pending_excludes_a_thread_answered_from_the_other_account(conn):
+    w = seed_world(conn)
+    _triage(conn, w, w.m3, "draft_reply", day(3.1))
+    other = add_thread(conn, w.me2, "t-other", "Quick note")
+    # sent BEFORE the triggering message, or to someone else: still pending
+    add_message(conn, w.me2, other, "x0", "outbound", day(2.9), "Earlier note.")
+    add_message(
+        conn, w.me2, other, "x1", "outbound", day(3.5), "Hi Bob.", to_emails=["bob@example.test"]
+    )
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 1
+    # a draft or reaction to Alice is not an answer
+    add_message(conn, w.me2, other, "x2", "outbound", day(3.6), "wip", labels=["DRAFT"])
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 1
+    # a real mail to Alice from the other account, `Name <addr>` format, answers it
+    add_message(
+        conn, w.me2, other, "x3", "outbound", day(3.7), "Thursday works.",
+        to_emails=["Alice Smith <Alice@example.test>"],
+    )  # fmt: skip
     assert cli.pending_candidates(conn, "me@example.test") == []
 
 

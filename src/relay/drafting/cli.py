@@ -27,6 +27,7 @@ from psycopg.rows import dict_row
 
 from relay import db
 from relay import preferences as prefs_mod
+from relay.drafting.answered import counterpart_emails, user_replied_after
 from relay.drafting.backfill import backfill_drafts
 from relay.drafting.gaps import classify_gaps, context_gap_report
 from relay.drafting.graph import build_graph, split_questions
@@ -60,7 +61,9 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
     the user has sent nothing in that thread after it (drafts and reactions are not sent
     mail), and no draft exists for it: none triggered by that message, and for a
     followup none on the thread created after the decision. Of a thread's qualifying
-    messages the one with the latest decision is returned.
+    messages the one with the latest decision is returned. A thread is also dropped when
+    the user mailed its counterpart after the triggering message from any account or
+    thread (see `user_replied_after`).
     """
     account_id_for(conn, account_email)  # unknown account -> ValueError
     with conn.cursor(row_factory=dict_row) as cur:
@@ -104,6 +107,7 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
         rows = sorted(
             cur.fetchall(), key=lambda r: (r["created_at"], r["message_id"]), reverse=True
         )
+        rows = [r for r in rows if not _answered_elsewhere(conn, r["thread_id"], r["sent_at"])]
         return [
             Candidate(
                 message_id=r["message_id"],
@@ -117,6 +121,18 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
             )
             for r in rows
         ]
+
+
+def _answered_elsewhere(
+    conn: psycopg.Connection, thread_id: UUID, sent_at: datetime | None
+) -> bool:
+    """True when the user mailed this thread's counterpart after `sent_at` in any account."""
+    if sent_at is None:
+        return False
+    addrs = counterpart_emails(conn, thread_id)
+    if not addrs:
+        return False
+    return user_replied_after(conn, counterpart_emails=addrs, after=sent_at) is not None
 
 
 def _make_graph(conn: psycopg.Connection):
@@ -255,11 +271,16 @@ def prefs_cmd(
 ) -> None:
     """Show what you have told the agent: ignore reasons, standing rules and answers.
 
-    This is the block the drafting and triage prompts include. Reads the database only.
+    This is the block the drafting and triage prompts include. Each line starts with what the
+    note was taken to mean (answer, ignore_reason, instruction). Notes without a stored label
+    yet are classified and labelled now: this may call the model (Haiku) once per note, and
+    needs ANTHROPIC_API_KEY for notes the prefix rules do not recognise.
     """
     with db.connect() as conn:
         found = prefs_mod.collect(conn, email, counterpart)
-    typer.echo(prefs_mod.render(found) or "Nothing yet. Respond with 'ignore: <why>' on a card.")
+    typer.echo(
+        prefs_mod.render(found) or "Nothing yet. Reasons and rules you type on a card show up here."
+    )
 
 
 @app.command()

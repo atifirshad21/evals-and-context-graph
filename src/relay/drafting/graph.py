@@ -57,8 +57,8 @@ ACTION_NAME = "send_email_draft"
 HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
 QUESTIONS_HEADER = "The agent needs from you:"
 IGNORE_HINT = (
-    "To ignore with a reason, respond with: ignore: <why>. "
-    "To set a standing rule: from now on <rule>."
+    "Respond with answers to re-draft, or tell the agent why to drop this "
+    "(e.g. already handled) and it will close the card."
 )
 
 
@@ -211,9 +211,11 @@ def build_graph(
     judge_model: JudgeModel | None = None,
     create_gmail_draft: GmailDraftFn | None = None,
     checkpointer: Any | None = None,
+    intent_model: prefs_mod.IntentModel | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
-    is needed until a node calls one); `create_gmail_draft` defaults to the Gmail helper."""
+    is needed until a node calls one); `create_gmail_draft` defaults to the Gmail helper.
+    `intent_model` classifies respond notes the prefix rules do not recognise."""
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
 
@@ -283,6 +285,7 @@ def build_graph(
         kind = state["kind"]
         final = {"to": bundle.reply_to(kind), "subject": bundle.reply_subject(), "body": out.body}
         feedback: str | None = None
+        intent: prefs_mod.IntentResult | None = None
 
         if resp["type"] == "accept":
             event = Decision(draft_id=state["draft_id"], label="accept", final_body=out.body)
@@ -307,17 +310,22 @@ def build_graph(
                 diff=diff,
                 judge=judged,
             )
-        elif resp["type"] == "response" and prefs_mod.is_no_redraft(resp["text"]):
-            # A reason or a standing rule, not an answer: Agent Inbox's Ignore has no text
-            # field, so this is how the user says why. Logged as an ignore, never re-drafted.
-            event = Decision(draft_id=state["draft_id"], label="ignore", feedback=resp["text"])
         elif resp["type"] == "response":
-            feedback = resp["text"]
-            event = Decision(draft_id=state["draft_id"], label="respond", feedback=feedback)
+            intent = prefs_mod.label_text(resp["text"], model=intent_model)
+            if intent.intent == "answer":
+                feedback = resp["text"]
+                event = Decision(draft_id=state["draft_id"], label="respond", feedback=feedback)
+            else:
+                # A reason to drop the thread or a standing rule, not an answer: Agent
+                # Inbox's Ignore has no text field, so this is how the user says why.
+                # Logged as an ignore, never re-drafted.
+                event = Decision(draft_id=state["draft_id"], label="ignore", feedback=resp["text"])
         else:
             event = Decision(draft_id=state["draft_id"], label="ignore")
 
         row = repo.insert_decision(conn, event)
+        if intent is not None:
+            prefs_mod.record_label(conn, row.id, intent)
         return {
             "decision": row.model_dump(mode="json"),
             "final": final,

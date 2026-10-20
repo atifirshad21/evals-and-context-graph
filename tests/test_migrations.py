@@ -17,6 +17,7 @@ EXPECTED_TABLES = {
     "outcomes",
     "triage_misses",
     "gap_labels",
+    "feedback_labels",
     "schema_migrations",
 }
 
@@ -112,3 +113,30 @@ def test_gap_labels_is_append_only_and_unique_per_decision_item(conn, seed):
         with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
             conn.execute(statement)
     assert conn.execute("select count(*) from gap_labels").fetchone() == (1,)
+
+
+def test_feedback_labels_is_append_only_and_unique_per_decision(conn, seed):
+    from relay.models import Decision, Draft
+
+    assert "0005_feedback_labels" in applied_versions(conn)
+    _, thread, _ = seed
+    draft = repo.insert_draft(conn, Draft(thread_id=thread.id, kind="reply", body="Hi"))
+    decision = repo.insert_decision(conn, Decision(draft_id=draft.id, label="respond"))
+    insert = "insert into feedback_labels (decision_id, intent) values (%s, %s)"
+    conn.execute(insert, (decision.id, "ignore_reason"))
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        conn.execute(insert, (decision.id, "answer"))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            insert,
+            (repo.insert_decision(conn, Decision(draft_id=draft.id, label="respond")).id, "maybe"),
+        )
+    for statement in (
+        "update feedback_labels set intent = 'answer'",
+        "delete from feedback_labels",
+        "truncate feedback_labels",
+    ):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
+            conn.execute(statement)
+    assert conn.execute("select count(*) from feedback_labels").fetchone() == (1,)

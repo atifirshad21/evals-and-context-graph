@@ -242,9 +242,7 @@ def test_thread_whose_last_inbound_was_ignored_is_excluded(conn, account):
     other = add(conn, account, "t2", "in2b", "inbound", ago(11))
     repo.insert_triage_decision(
         conn,
-        TriageDecision(
-            message_id=other.id, account_id=account.id, label="draft_reply", reason="r"
-        ),
+        TriageDecision(message_id=other.id, account_id=account.id, label="draft_reply", reason="r"),
     )
     found = find_followup_candidates(conn, account.email, dry_run=True)
     assert [c.subject for c in found] == ["S t2"]

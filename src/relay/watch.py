@@ -28,6 +28,7 @@ from google.auth.exceptions import RefreshError
 from psycopg.rows import dict_row
 
 from relay import db, repo
+from relay.drafting.answered import counterpart_emails, user_replied_after
 from relay.drafting.backfill import ACCEPT_THRESHOLD, MIN_REPLY_CHARS, similarity
 from relay.drafting.cli import pending_candidates
 from relay.drafting.context import gather
@@ -421,6 +422,7 @@ def _submit_candidates(
 # --- cards answered in Gmail ---------------------------------------------------
 
 ANSWERED_FEEDBACK = "answered in Gmail"
+ANSWERED_ELSEWHERE_FEEDBACK = "answered in Gmail (other account/thread)"
 
 
 @dataclass
@@ -468,6 +470,27 @@ def _find_reply(conn, thread_id: str, after: datetime) -> dict | None:
             (thread_id, after),
         )
         return cur.fetchone()
+
+
+def _find_reply_elsewhere(conn, thread_id: str, after: datetime) -> dict | None:
+    """The user's first real mail to this thread's counterpart, from any account or thread.
+
+    Same shape as `_find_reply`, plus `feedback` naming the other thread and account.
+    """
+    addrs = counterpart_emails(conn, thread_id)
+    msg = user_replied_after(conn, counterpart_emails=addrs, after=after) if addrs else None
+    if msg is None:
+        return None
+    row = conn.execute("select email from accounts where id = %s", (msg.account_id,)).fetchone()
+    return {
+        "id": msg.id,
+        "sent_at": msg.sent_at,
+        "body": msg.body_text or "",
+        "feedback": (
+            f"{ANSWERED_ELSEWHERE_FEEDBACK} [thread {msg.thread_id}, account "
+            f"{row[0] if row else msg.account_id}]"
+        ),
+    }
 
 
 def _close_card(http: Http, server: str, entry: dict[str, Any]) -> str | None:
@@ -519,12 +542,15 @@ def resolve_answered(
                     continue
                 reply = _find_reply(conn, key, draft["created_at"])
                 if reply is None:
+                    reply = _find_reply_elsewhere(conn, key, draft["created_at"])
+                if reply is None:
                     continue
+                answered = reply.get("feedback", ANSWERED_FEEDBACK)
                 final_body = strip_quoted(reply["body"])
                 label, category, diff, judged = "ignore", None, None, None
-                feedback = f"{ANSWERED_FEEDBACK} (short)"
+                feedback = answered if "feedback" in reply else f"{answered} (short)"
                 if len(final_body) >= MIN_REPLY_CHARS:
-                    feedback = ANSWERED_FEEDBACK
+                    feedback = answered
                     score = similarity(draft["body"], final_body)
                     label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
                     if label == "edit":

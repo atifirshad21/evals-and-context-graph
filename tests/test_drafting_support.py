@@ -190,3 +190,23 @@ def add_feedback(conn, thread, label, feedback, created_at, draft_id=None):
         conn,
         Decision(draft_id=draft_id, label=label, feedback=feedback, created_at=created_at),
     )
+
+
+class StubIntent:
+    """Intent model stub: `intent` for every note (or a dict text -> intent), or raises."""
+
+    model_name = "stub-intent"
+
+    def __init__(self, intent="answer", error: Exception | None = None):
+        self.intent, self.error = intent, error
+        self.calls: list = []
+
+    def invoke(self, payload):
+        from relay.preferences import IntentVerdict
+
+        self.calls.append(payload)
+        if self.error:
+            raise self.error
+        note = payload.user.split("<note>\n", 1)[1].rsplit("\n</note>", 1)[0]
+        intent = self.intent[note] if isinstance(self.intent, dict) else self.intent
+        return IntentVerdict(intent=intent, reason="stub")

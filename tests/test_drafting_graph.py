@@ -12,14 +12,17 @@ from langgraph.types import Command
 from relay.drafting.graph import MAX_ROUNDS, build_graph, parse_response
 from relay.drafting.judge import JUDGE_PROMPT_VERSION
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput
-from test_drafting_support import StubDraftModel, StubGmail, StubJudge, seed_world
+from test_drafting_support import StubDraftModel, StubGmail, StubIntent, StubJudge, seed_world
 
 
-def make(conn, *, draft=None, judge=None, gmail=None):
+def make(conn, *, draft=None, judge=None, gmail=None, intent=None):
     draft = draft or StubDraftModel()
     judge = judge or StubJudge()
     gmail = gmail or StubGmail()
-    graph = build_graph(conn, draft, judge, gmail, checkpointer=InMemorySaver())
+    graph = build_graph(
+        conn, draft, judge, gmail, checkpointer=InMemorySaver(),
+        intent_model=intent or StubIntent("answer"),
+    )  # fmt: skip
     return graph, draft, judge, gmail
 
 
@@ -367,8 +370,8 @@ def test_interrupt_description_ends_with_the_ignore_hint(conn):
     _, result = start(graph, w.thread.id)
     desc = interrupt_payload(result)["description"]
     assert desc.splitlines()[-1] == (
-        "To ignore with a reason, respond with: ignore: <why>. "
-        "To set a standing rule: from now on <rule>."
+        "Respond with answers to re-draft, or tell the agent why to drop this "
+        "(e.g. already handled) and it will close the card."
     )
 
 
@@ -406,11 +409,88 @@ def test_respond_ignore_with_a_reason_is_an_ignore_decision_without_a_redraft(co
 )
 def test_respond_with_a_rule_or_reason_prefix_never_redrafts(conn, text):
     w = seed_world(conn)
-    graph, draft, *_ = make(conn)
+    intent = StubIntent("answer")
+    graph, draft, *_ = make(conn, intent=intent)
     config, _ = start(graph, w.thread.id)
     result = graph.invoke(Command(resume=[{"type": "response", "args": text}]), config)
     assert "__interrupt__" not in result and len(draft.calls) == 1
     assert _user_decisions(conn, w) == [("ignore", text, None)]
+    assert intent.calls == []  # the prefix fast path needs no model
+    ((stored, model, version),) = _labels(conn, w)
+    assert stored in ("ignore_reason", "instruction") and (model, version) == (None, "prefix")
+
+
+def _labels(conn, w):
+    return rows(
+        conn,
+        "select fl.intent, fl.model, fl.prompt_version from feedback_labels fl "
+        "join decisions d on d.id = fl.decision_id "
+        f"where d.draft_id <> '{w.past_draft.id}' order by fl.created_at, fl.id",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "already replied to her",
+        "I already booked with him, it's just I used my other email to book the call",
+        "Asif is my brother he has forwarded this, and I have asked him to respond",
+    ],
+)
+def test_a_plain_language_reason_closes_the_card_without_a_redraft(conn, text):
+    w = seed_world(conn)
+    intent = StubIntent("ignore_reason")
+    graph, draft, judge, gmail = make(conn, intent=intent)
+    config, _ = start(graph, w.thread.id)
+
+    result = graph.invoke(Command(resume=[{"type": "response", "args": text}]), config)
+
+    assert "__interrupt__" not in result
+    assert result["decision"]["label"] == "ignore"
+    assert len(draft.calls) == 1 and len(intent.calls) == 1
+    assert _user_decisions(conn, w) == [("ignore", text, None)]
+    assert _labels(conn, w) == [("ignore_reason", "stub-intent", "intent-v1")]
+    assert gmail.calls == [] and judge.calls == []
+    assert rows(conn, f"select count(*) from drafts where thread_id = '{w.thread.id}'") == [(1,)]
+
+
+def test_a_model_judged_instruction_also_closes_the_card(conn):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn, intent=StubIntent("instruction"))
+    config, _ = start(graph, w.thread.id)
+    note = "I never want to hear back from recruiters on this address"
+    result = graph.invoke(Command(resume=[{"type": "response", "args": note}]), config)
+    assert "__interrupt__" not in result and len(draft.calls) == 1
+    assert _user_decisions(conn, w) == [("ignore", note, None)]
+    assert [r[0] for r in _labels(conn, w)] == ["instruction"]
+
+
+def test_an_answer_is_labelled_and_a_model_error_redrafts_without_a_label(conn):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn, intent=StubIntent("answer"))
+    config, _ = start(graph, w.thread.id, name="ok")
+    graph.invoke(Command(resume=[{"type": "response", "args": "Friday at 2pm"}]), config)
+    assert _labels(conn, w) == [("answer", "stub-intent", "intent-v1")]
+    assert len(draft.calls) == 2
+
+    broken = StubIntent(error=RuntimeError("API down"))
+    graph2, draft2, *_ = make(conn, intent=broken)
+    config2, _ = start(graph2, w.thread.id, name="down")
+    result = graph2.invoke(
+        Command(resume=[{"type": "response", "args": "already replied to her"}]), config2
+    )
+    assert len(broken.calls) == 1
+    assert len(draft2.calls) == 2 and "__interrupt__" in result  # safe fallback: re-draft
+    assert len(_labels(conn, w)) == 1  # the failed classification stored nothing
+    assert _user_decisions(conn, w)[-1] == ("respond", "already replied to her", None)
+
+
+def test_a_plain_ignore_has_no_text_and_no_label(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn)
+    config, _ = start(graph, w.thread.id)
+    graph.invoke(Command(resume=[{"type": "ignore", "args": None}]), config)
+    assert _labels(conn, w) == []
 
 
 def test_an_ordinary_answer_still_redrafts_as_respond(conn):

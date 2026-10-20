@@ -80,3 +80,17 @@ def seed(conn):
     )
     return account, thread, message
 
+
+@pytest.fixture(autouse=True)
+def no_real_intent_model(monkeypatch):
+    """Notes the prefix rules do not recognise would otherwise reach the real Haiku
+    classifier (a paid call) whenever a key is in .env. Tests that care inject their own."""
+    from relay import preferences
+
+    class _AlwaysAnswer:
+        model_name = "test-intent-default"
+
+        def invoke(self, payload):
+            return preferences.IntentVerdict(intent="answer", reason="test default")
+
+    monkeypatch.setattr(preferences, "default_intent_model", lambda: _AlwaysAnswer())

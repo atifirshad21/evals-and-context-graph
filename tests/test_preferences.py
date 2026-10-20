@@ -4,10 +4,73 @@ from __future__ import annotations
 
 import datetime as dt
 
+import psycopg
+import pytest
+
 from relay import repo
 from relay.models import Decision, Draft
-from relay.preferences import Preference, classify, collect, is_no_redraft, render
-from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
+from relay.preferences import (
+    PROMPT_VERSION,
+    Preference,
+    classify,
+    classify_intent,
+    collect,
+    is_no_redraft,
+    render,
+)
+from test_drafting_support import (
+    StubIntent,
+    add_feedback,
+    add_message,
+    add_thread,
+    day,
+    seed_world,
+)
+
+REAL_NOTES = [
+    "already replied to her",
+    "I already booked with him, it's just I used my other email to book the call",
+    "Asif is my brother he has forwarded this, and I have asked him to respond",
+]
+
+
+def stored(conn):
+    return conn.execute(
+        "select d.feedback, fl.intent, fl.model, fl.prompt_version from feedback_labels fl "
+        "join decisions d on d.id = fl.decision_id order by d.feedback"
+    ).fetchall()
+
+
+@pytest.mark.parametrize("note", REAL_NOTES)
+def test_plain_language_reasons_are_ignore_reasons_via_the_model(note):
+    model = StubIntent("ignore_reason")
+    assert classify_intent(note, model=model) == "ignore_reason"
+    assert len(model.calls) == 1
+    payload = model.calls[0]
+    assert payload.prompt_version == PROMPT_VERSION == "intent-v1"
+    assert f"<note>\n{note}\n</note>" == payload.user
+    assert "ignore_reason" in payload.system and "instruction" in payload.system
+
+
+def test_prefix_fast_path_needs_no_model():
+    boom = StubIntent(error=AssertionError("must not be called"))
+    assert classify_intent("ignore: family matter", model=boom) == "ignore_reason"
+    assert classify_intent("From now on never draft for school", model=boom) == "instruction"
+    assert classify_intent("  ", model=boom) == "answer"
+    assert boom.calls == []
+
+
+def test_a_model_error_falls_back_to_answer():
+    broken = StubIntent(error=RuntimeError("API down"))
+    assert classify_intent("already replied to her", model=broken) == "answer"
+    assert len(broken.calls) == 1
+
+
+def test_the_default_model_is_used_when_none_is_given(monkeypatch):
+    from relay import preferences
+
+    monkeypatch.setattr(preferences, "default_intent_model", lambda: StubIntent("instruction"))
+    assert classify_intent("keep it brief with the Acme team") == "instruction"
 
 
 def test_classify_by_prefix():
@@ -38,7 +101,7 @@ def test_collect_classifies_the_three_kinds_and_puts_instructions_first(conn):
     reason = add_feedback(conn, w.thread, "ignore", "ignore: family matter", day(4))
     rule = add_feedback(conn, w.thread, "ignore", "from now on never draft for school", day(1))
 
-    prefs = collect(conn, "me@example.test")
+    prefs = collect(conn, "me@example.test", model=StubIntent("answer"))
 
     assert [(p.kind, p.decision_id) for p in prefs] == [
         ("instruction", rule.id),  # oldest, but instructions come first
@@ -128,3 +191,89 @@ def test_render():
         "- 2026-09-03 instruction: from now on never draft for school",
         "- 2026-09-03 answer [alice@example.test]: Friday",
     ]
+
+
+def test_collect_uses_stored_labels_over_the_prefix_rules(conn):
+    w = seed_world(conn)
+    # Looks like an ignore by prefix, but the stored label says it was an answer.
+    d = add_feedback(conn, w.thread, "respond", "Stop by Thursday at 3", day(2))
+    conn.execute("insert into feedback_labels (decision_id, intent) values (%s, 'answer')", (d.id,))
+    spy = StubIntent("ignore_reason", error=AssertionError("no model call expected"))
+
+    (p,) = collect(conn, "me@example.test", model=spy)
+
+    assert p.kind == "answer" and spy.calls == []
+    assert conn.execute("select count(*) from feedback_labels").fetchone() == (1,)
+
+
+def test_collect_labels_old_rows_once_and_stores_them(conn):
+    w = seed_world(conn)
+    for i, note in enumerate(REAL_NOTES):
+        add_feedback(conn, w.thread, "respond", note, day(i))
+    add_feedback(conn, w.thread, "ignore", "ignore: family matter", day(5))
+    add_feedback(conn, w.thread, "respond", "Friday 2pm works", day(6))
+    model = StubIntent({**dict.fromkeys(REAL_NOTES, "ignore_reason"), "Friday 2pm works": "answer"})
+
+    prefs = collect(conn, "me@example.test", model=model)
+
+    kinds = {p.text: p.kind for p in prefs}
+    assert kinds["Friday 2pm works"] == "answer"
+    assert all(kinds[n] == "ignore_reason" for n in REAL_NOTES)
+    assert kinds["ignore: family matter"] == "ignore_reason"
+    assert len(model.calls) == 4  # the prefix row needed none
+    rows = stored(conn)
+    assert len(rows) == 5
+    assert ("ignore: family matter", "ignore_reason", None, "prefix") in rows
+    assert ("Friday 2pm works", "answer", "stub-intent", "intent-v1") in rows
+
+    # second call: everything is labelled, nothing is classified again
+    again = collect(conn, "me@example.test", model=model)
+    assert {p.text: p.kind for p in again} == kinds
+    assert len(model.calls) == 4 and len(stored(conn)) == 5
+
+
+def test_a_lost_label_race_is_not_an_error(conn, monkeypatch):
+    w = seed_world(conn)
+    d = add_feedback(conn, w.thread, "respond", "already replied to her", day(1))
+
+    class Racing(StubIntent):
+        def invoke(self, payload):  # another run labels the decision while we are in the model
+            conn.execute(
+                "insert into feedback_labels (decision_id, intent) values (%s, 'ignore_reason')",
+                (d.id,),
+            )
+            return super().invoke(payload)
+
+    (p,) = collect(conn, model=Racing("ignore_reason"))
+    assert p.kind == "ignore_reason"
+    assert conn.execute("select count(*) from feedback_labels").fetchone() == (1,)
+
+
+def test_collect_with_a_failing_model_shows_answers_and_stores_nothing(conn):
+    w = seed_world(conn)
+    add_feedback(conn, w.thread, "respond", "already replied to her", day(1))
+    add_feedback(conn, w.thread, "respond", "handled by my assistant", day(2))
+    add_feedback(conn, w.thread, "ignore", "family matter", day(3))
+    broken = StubIntent(error=RuntimeError("API down"))
+
+    prefs = collect(conn, model=broken)
+
+    assert {p.text: p.kind for p in prefs} == {
+        "already replied to her": "answer",
+        "handled by my assistant": "answer",
+        "family matter": "ignore_reason",  # an ignore decision is never an answer
+    }
+    assert len(broken.calls) == 1  # one failure stops further calls in this run
+    assert stored(conn) == []
+    # and a later call with a working model labels them
+    ok = StubIntent("ignore_reason")
+    assert {p.kind for p in collect(conn, model=ok)} == {"ignore_reason"}
+    assert len(stored(conn)) == 3
+
+
+def test_labels_are_append_only(conn):
+    w = seed_world(conn)
+    add_feedback(conn, w.thread, "ignore", "ignore: x", day(1))
+    collect(conn)
+    with pytest.raises(psycopg.errors.RestrictViolation):
+        conn.execute("update feedback_labels set intent = 'answer'")

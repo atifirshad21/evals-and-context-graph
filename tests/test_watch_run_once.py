@@ -65,8 +65,12 @@ def triage(conn, w, message, label, created_at):
 def world_with_two_candidates(conn):
     w = seed_world(conn)
     t = add_thread(conn, w.me, "t-quiet", "Quiet proposal")
-    add_message(conn, w.me, t, "q1", "inbound", day(0), "Hello?")
-    q2 = add_message(conn, w.me, t, "q2", "outbound", day(1), "Here is the proposal.")
+    # a different counterpart than the main thread, so mail to Alice does not answer it
+    carol = "carol@example.test"
+    add_message(conn, w.me, t, "q1", "inbound", day(0), "Hello?", from_email=carol)
+    q2 = add_message(
+        conn, w.me, t, "q2", "outbound", day(1), "Here is the proposal.", to_emails=[carol]
+    )
     triage(conn, w, w.m3, "draft_reply", day(3.1))
     triage(conn, w, q2, "draft_followup", day(9))
     return w, t
