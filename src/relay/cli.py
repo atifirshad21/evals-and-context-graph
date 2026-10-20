@@ -7,11 +7,13 @@ from psycopg import sql
 
 from relay import db
 from relay.gmail.cli import app as gmail_app
+from relay.granola.cli import app as granola_app
 from relay.triage.cli import app as triage_app
 
 app = typer.Typer(help="Relay: email triage and drafting with an append-only context graph.")
 app.add_typer(gmail_app, name="gmail", help="Gmail accounts and sync.")
 app.add_typer(triage_app, name="triage", help="Triage inbound mail, detect silences, evaluate.")
+app.add_typer(granola_app, name="granola", help="Import Granola meeting notes.")
 
 
 @app.command()
