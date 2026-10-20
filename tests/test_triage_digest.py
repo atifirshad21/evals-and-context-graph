@@ -39,7 +39,9 @@ def add(conn, account, thread_key, mid, direction, sent_at, subject="Subject", *
     )
 
 
-def decide(conn, account, message, label, reason="because", created_at=None):
+def decide(
+    conn, account, message, label, reason="because", created_at=None, model=None, known=False
+):
     return repo.insert_triage_decision(
         conn,
         TriageDecision(
@@ -48,6 +50,8 @@ def decide(conn, account, message, label, reason="because", created_at=None):
             label=label,
             reason=reason,
             created_at=created_at,
+            model=model,
+            trajectory={"ctx": {"sender_known": known}},
         ),
     )
 
@@ -73,9 +77,9 @@ def test_digest_lists_recent_skips_with_sender_subject_reason(conn, account):
     decide(conn, account, needs_reply, "draft_reply")
     decide(conn, account, old, "ignore", created_at=ago(5))
 
-    text = skipped_digest(conn, account.email, days=1)
+    text = skipped_digest(conn, account.email, days=1, show_ignored=True)
 
-    assert "2 message(s)" in text
+    assert "2 message(s)" in text and "1 notify, 1 ignore" in text
     assert "a@shop.test" in text and "Big sale" in text and "Bulk promo mail." in text
     assert "Invitation: Sync" in text and "Calendar invitation." in text
     assert "[ignore]" in text and "[notify]" in text
@@ -88,7 +92,7 @@ def test_digest_uses_the_latest_decision_per_message(conn, account):
     msg = add(conn, account, "t1", "m1", "inbound", ago(0.5), subject="Flip-flop")
     decide(conn, account, msg, "ignore", created_at=ago(0.4))
     decide(conn, account, msg, "draft_reply", created_at=ago(0.2))
-    assert "Flip-flop" not in skipped_digest(conn, account.email)
+    assert "Flip-flop" not in skipped_digest(conn, account.email, show_ignored=True)
 
 
 def test_digest_when_nothing_skipped(conn, account):
@@ -241,3 +245,164 @@ def test_concurrent_run_logging_the_same_miss_is_treated_as_already_exists(
         assert detect_misses(conn, account.email) == 0
         assert conn.execute("select count(*) from triage_misses").fetchone()[0] == 1
     assert miss_rows(conn) == [(msg.id, "digest_flag")]
+
+
+def lines_of(text):
+    return text.splitlines()
+
+
+def test_default_digest_hides_ignored_but_header_counts_them(conn, account):
+    bulk = add(conn, account, "t1", "m1", "inbound", ago(0.5), subject="Big sale")
+    seen = add(conn, account, "t2", "m2", "inbound", ago(0.4), subject="Invitation: Sync")
+    decide(conn, account, bulk, "ignore", "Bulk promo mail.")
+    decide(conn, account, seen, "notify", "Calendar invitation.")
+
+    text = skipped_digest(conn, account.email)
+    assert "2 message(s) (1 notify, 1 ignore)" in text
+    assert "Invitation: Sync" in text
+    assert "Big sale" not in text and "[ignore]" not in text
+
+    shown = skipped_digest(conn, account.email, show_ignored=True)
+    assert "Big sale" in shown and "[ignore]" in shown
+
+
+def test_digest_with_only_ignored_mail_says_they_are_hidden(conn, account):
+    bulk = add(conn, account, "t1", "m1", "inbound", ago(0.5), subject="Big sale")
+    decide(conn, account, bulk, "ignore")
+    text = skipped_digest(conn, account.email)
+    assert "1 ignored message(s) hidden" in text and "--show-ignored" in text
+    assert "Big sale" not in text
+
+
+def test_digest_ranks_model_before_rule_then_known_then_newest(conn, account):
+    # Distinct senders/subjects so the order is readable. All notify.
+    spec = [
+        # (subject, age in days, model, known)
+        ("rule-unknown-new", 0.1, "rule:calendar", False),
+        ("rule-known-old", 0.9, "rule:calendar", True),
+        ("rule-known-new", 0.2, "rule:calendar", True),
+        ("model-unknown-old", 0.8, "claude-haiku", False),
+        ("model-known-old", 0.7, "claude-haiku", True),
+        ("model-unknown-new", 0.3, "claude-haiku", False),
+        ("model-known-new", 0.6, "claude-haiku", True),
+    ]
+    for i, (subject, age, model, known) in enumerate(spec):
+        m = add(
+            conn, account, f"t{i}", f"m{i}", "inbound", ago(age),
+            subject=subject, from_email=f"p{i}@corp.test",
+        )  # fmt: skip
+        decide(conn, account, m, "notify", model=model, known=known)
+
+    text = skipped_digest(conn, account.email)
+    order = [s for s, *_ in spec]
+    positions = {s: text.index(s) for s in order}
+    ranked = sorted(order, key=positions.get)
+    assert ranked == [
+        "model-known-new",
+        "model-known-old",
+        "model-unknown-new",
+        "model-unknown-old",
+        "rule-known-new",
+        "rule-known-old",
+        "rule-unknown-new",
+    ]
+
+
+def test_application_receipts_collapse_into_one_grouped_line(conn, account):
+    senders = (
+        [("jobs-noreply@linkedin.com", "Your application was sent to Acme")] * 3
+        + [("no-reply@us.greenhouse-mail.io", "Thank you for applying to Beta")] * 2
+        + [("hello@random-startup.test", "We received your application")]  # subject only
+        + [("recruiter@hibob.com", "Welcome to the team")]  # domain only
+    )
+    for i, (sender, subject) in enumerate(senders):
+        m = add(
+            conn, account, f"t{i}", f"m{i}", "inbound", ago(0.5), subject=subject, from_email=sender
+        )
+        decide(conn, account, m, "notify", model="rule:automated_sender")
+    keep = add(
+        conn,
+        account,
+        "tk",
+        "mk",
+        "inbound",
+        ago(0.5),
+        subject="Lunch?",
+        from_email="bob@friends.test",
+    )
+    decide(conn, account, keep, "notify", model="claude-haiku")
+
+    text = skipped_digest(conn, account.email)
+
+    group = next(line for line in lines_of(text) if "application receipts" in line)
+    assert group.startswith("7 application receipts (")
+    assert "linkedin.com \u00d73" in group
+    assert "greenhouse-mail.io \u00d72" in group
+    assert "random-startup.test \u00d71" in group and "hibob.com \u00d71" in group
+    assert group.index("linkedin.com") < group.index("greenhouse-mail.io")
+    # Collapsed entries are not listed individually; everything else is.
+    assert "Your application was sent to Acme" not in text
+    assert "jobs-noreply@linkedin.com" not in text
+    assert "Lunch?" in text and "bob@friends.test" in text
+
+
+def test_group_line_truncates_long_breakdowns(conn, account):
+    domains = [f"d{i}.test" for i in range(8)]
+    for i, d in enumerate(domains):
+        m = add(
+            conn, account, f"t{i}", f"m{i}", "inbound", ago(0.5),
+            subject="Thank you for applying", from_email=f"x@{d}",
+        )  # fmt: skip
+        decide(conn, account, m, "notify")
+    group = next(
+        line for line in lines_of(skipped_digest(conn, account.email)) if "receipts" in line
+    )
+    assert group.startswith("8 application receipts (") and group.endswith("\u2026)")
+
+
+def test_subdomains_and_workday_style_domains_match_the_automated_set():
+    from relay.triage.digest import automated_group_key
+
+    assert automated_group_key("a@mail.linkedin.com", "Hi") == "linkedin.com"
+    assert automated_group_key("a@acme.wd5.myworkday.com", "Hi") == "myworkday"
+    assert automated_group_key("a@acme.workday.com", "Hi") == "workday"
+    assert automated_group_key("a@calendar.google.com", "Hi") == "calendar.google.com"
+    assert automated_group_key("a@notlinkedin.com", "Hi") is None
+    assert automated_group_key("a@x.test", "Application was viewed by Acme") == "x.test"
+    assert automated_group_key("a@x.test", "Lunch") is None
+    assert automated_group_key(None, None) is None
+
+
+def test_digest_appends_caught_misses_with_label_and_rule(conn, account):
+    wrong = add(
+        conn, account, "t1", "m1", "inbound", ago(3),
+        subject="Role at Acme", from_email="rec@seq.test",
+    )  # fmt: skip
+    add(conn, account, "t1", "m2", "outbound", ago(2), subject="Role at Acme")
+    decide(
+        conn, account, wrong, "ignore", "Gmail labelled this CATEGORY_PROMOTIONS.",
+        created_at=ago(3), model="rule:promo_label",
+    )  # fmt: skip
+    assert detect_misses(conn, account.email) == 1
+
+    text = skipped_digest(conn, account.email, days=1)
+
+    section = text[text.index("Caught misses") :]
+    assert section.startswith("Caught misses: 1")
+    assert "Role at Acme" in section and "rec@seq.test" in section
+    assert "manual_reply" in section
+    assert "wrongly labelled ignore by rule:promo_label" in section
+    # The skip itself is outside the 1-day window, so only the misses section has it.
+    assert "Role at Acme" not in text[: text.index("Caught misses")]
+
+
+def test_digest_misses_section_is_present_and_empty_when_no_misses(conn, account):
+    text = skipped_digest(conn, account.email)
+    assert text.rstrip().endswith("Caught misses: 0\n(none)")
+    other = repo.upsert_account(conn, Account(email="other@example.test"))
+    m = add(conn, other, "to", "mo", "inbound", ago(3))
+    add(conn, other, "to", "mo2", "outbound", ago(2))
+    decide(conn, other, m, "ignore")
+    detect_misses(conn, other.email)
+    # Another account's miss never leaks into this account's digest.
+    assert "Caught misses: 0" in skipped_digest(conn, account.email)

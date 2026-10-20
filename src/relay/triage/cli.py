@@ -102,10 +102,13 @@ def eval_cmd(
 def digest_cmd(
     email: str = EmailOption,
     days: int = typer.Option(1, "--days"),
+    show_ignored: bool = typer.Option(
+        False, "--show-ignored", help="Also list ignored (bulk) mail, not just notify."
+    ),
 ) -> None:
-    """List what triage skipped recently, so wrong skips can be spotted."""
+    """Ranked digest of recent notify skips and caught misses, so wrong skips can be spotted."""
     with db.connect() as conn:
-        typer.echo(digest.skipped_digest(conn, email, days=days))
+        typer.echo(digest.skipped_digest(conn, email, days=days, show_ignored=show_ignored))
 
 
 @app.command()

@@ -9,6 +9,7 @@ import pytest
 from relay.models import Message
 from relay.triage.rules import (
     ACTION_PHRASES,
+    KNOWN_SENDER_OVERRIDE,
     RULE_AUTOMATED_SENDER,
     RULE_CALENDAR,
     RULE_LIST_UNSUBSCRIBE,
@@ -20,6 +21,7 @@ from relay.triage.rules import (
     arrival_labels,
     has_action_phrase,
     is_automated_sender,
+    known_sender_override,
     subject_of,
 )
 
@@ -47,9 +49,35 @@ def test_rule1_promo_social_forum_labels_are_ignored(label):
     assert label in result.reason
 
 
-def test_rule1_has_no_known_person_exception():
-    result = apply_rules(msg(labels=["CATEGORY_PROMOTIONS"]), KNOWN)
-    assert result is not None and result.label == "ignore"
+@pytest.mark.parametrize("label", ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"])
+def test_rule1_known_sender_with_bulk_label_falls_through_to_the_model(label):
+    # A recruiter the user already wrote to, sent via a sequencing tool Gmail calls promo.
+    promo = msg(labels=["INBOX", label])
+    assert apply_rules(promo, KNOWN) is None
+    assert known_sender_override(promo, KNOWN) == KNOWN_SENDER_OVERRIDE
+    assert KNOWN_SENDER_OVERRIDE == "known sender overrides bulk label"
+
+
+def test_rule1_unknown_sender_with_promo_label_is_still_ignored():
+    promo = msg(labels=["INBOX", "CATEGORY_PROMOTIONS"])
+    result = apply_rules(promo, UNKNOWN)
+    assert result is not None
+    assert (result.label, result.rule_id) == ("ignore", RULE_PROMO_LABEL)
+    assert known_sender_override(promo, UNKNOWN) is None
+
+
+def test_known_sender_override_covers_list_unsubscribe_and_ignores_plain_mail():
+    raw = {"headers": {"List-Unsubscribe": "<mailto:u@x.test>"}}
+    assert known_sender_override(msg(raw=raw), KNOWN) == KNOWN_SENDER_OVERRIDE
+    assert known_sender_override(msg(), KNOWN) is None
+    assert known_sender_override(msg(labels=["INBOX", "CATEGORY_UPDATES"]), KNOWN) is None
+
+
+def test_known_sender_with_promo_label_can_still_hit_later_rules():
+    # Falling through means the later rules run: a known sender's invite is a notify.
+    invite = msg(labels=["CATEGORY_PROMOTIONS"])
+    result = apply_rules(invite, TriageContext(sender_known=True, subject="Invitation: Sync"))
+    assert result is not None and result.rule_id == RULE_CALENDAR
 
 
 @pytest.mark.parametrize(
@@ -186,7 +214,7 @@ def test_is_automated_sender():
 
 
 def test_rules_version_bumped():
-    assert RULES_VERSION == "triage-rules-v3"
+    assert RULES_VERSION == "triage-rules-v4"
 
 
 @pytest.mark.parametrize(

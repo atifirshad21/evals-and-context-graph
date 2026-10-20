@@ -69,7 +69,11 @@ RULE_AUTOMATED_SENDER = "rule:automated_sender"
 RULE_LIST_UNSUBSCRIBE = "rule:list_unsubscribe"
 RULE_CALENDAR = "rule:calendar"
 RULE_UPDATES_UNKNOWN = "rule:updates_unknown_sender"
-RULES_VERSION = "triage-rules-v3"
+RULES_VERSION = "triage-rules-v4"
+
+# Recorded in the trajectory `gate` when a known sender's bulk-looking mail (promo
+# label or List-Unsubscribe header) is handed to the model instead of being ignored.
+KNOWN_SENDER_OVERRIDE = "known sender overrides bulk label"
 
 
 def arrival_labels(labels: list[str] | None) -> list[str]:
@@ -185,14 +189,34 @@ def _has_calendar_part(raw: dict[str, Any] | None) -> bool:
     )
 
 
+def _bulk_signal(msg: Message) -> bool:
+    """True when the message carries a bulk-mail signal that would silently `ignore` it:
+    a promo / social / forums label, or a List-Unsubscribe header."""
+    return bool(
+        set(arrival_labels(msg.labels)) & PROMO_LABELS or "list-unsubscribe" in raw_headers(msg.raw)
+    )
+
+
+def known_sender_override(msg: Message, ctx: TriageContext) -> str | None:
+    """`KNOWN_SENDER_OVERRIDE` when a known sender's bulk-looking mail skipped the
+    ignore rules and falls through to the model, else None.
+
+    Sequencing tools (recruiters, sales outreach) send real personal mail that Gmail
+    files under Promotions. A person the user has already written to must never be
+    silently ignored on that evidence alone.
+    """
+    return KNOWN_SENDER_OVERRIDE if ctx.sender_known and _bulk_signal(msg) else None
+
+
 def apply_rules(msg: Message, ctx: TriageContext) -> RuleResult | None:
     labels = set(arrival_labels(msg.labels))
     gate = action_gate(msg, ctx)
     gate_note = f' (action phrase "{gate}" seen)' if gate else ""
 
-    # 1. Gmail already filed it as promotions / social / forums.
+    # 1. Gmail already filed it as promotions / social / forums. Not for a known
+    #    sender: the user has written to them before, so the model decides.
     hit = sorted(labels & PROMO_LABELS)
-    if hit:
+    if hit and not ctx.sender_known:
         return RuleResult(
             "ignore", f"Gmail labelled this {hit[0]}, so it is bulk mail.", RULE_PROMO_LABEL
         )

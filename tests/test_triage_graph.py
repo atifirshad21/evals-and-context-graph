@@ -95,6 +95,34 @@ def test_promo_message_never_reaches_model(conn, account):
     assert "CATEGORY_PROMOTIONS" in decision.reason
 
 
+def test_known_sender_with_promo_label_goes_to_model_and_the_override_is_traced(conn, account):
+    make_known(conn, "alice@example.test")
+    msg = add_message(
+        conn,
+        account,
+        "t1",
+        "m1",
+        "inbound",
+        ago(1),
+        labels=["INBOX", "CATEGORY_PROMOTIONS"],
+        subject="Role at Acme",
+    )
+    stub = StubModel()
+    decision = triage_message(conn, msg.id, model=stub)
+    assert len(stub.calls) == 1
+    assert (decision.label, decision.model) == ("draft_reply", "stub-model")
+    assert decision.prompt_version != RULES_VERSION
+    assert decision.trajectory["rule"] is None
+    assert decision.trajectory["gate"] == "known sender overrides bulk label"
+
+
+def test_unknown_sender_with_promo_label_is_still_ignored_without_override_trace(conn, account):
+    msg = add_message(conn, account, "t1", "m1", "inbound", ago(1), labels=["CATEGORY_PROMOTIONS"])
+    decision = triage_message(conn, msg.id, model=StubModel())
+    assert decision.model == "rule:promo_label"
+    assert decision.trajectory["gate"] is None
+
+
 def test_automated_sender_without_action_phrase_is_a_free_notify(conn, account):
     msg = add_message(
         conn,
