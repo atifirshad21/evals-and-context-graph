@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "relay_draft": "./src/relay/drafting/graph.py:graph"
+  },
+  "env": ".env"
+}

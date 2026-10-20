@@ -1,0 +1,330 @@
+"""LangGraph drafting workflow with a human in the loop.
+
+    gather -> draft -> record_draft -> review (interrupt) -> apply_decision
+                ^                                               |  respond (max 3 rounds)
+                +-----------------------------------------------+
+                                       accept / edit -> gmail_draft -> END
+
+Every draft and every human decision is appended to the event log. The only
+Gmail action is creating a DRAFT in the user's mailbox; nothing here sends mail.
+
+Human-in-the-loop follows the Agent Inbox schema (HumanInterrupt out, a list with
+one HumanResponse back), so the same graph runs in Agent Inbox via `langgraph dev`
+and in the terminal via `relay draft run`.
+
+LangGraph re-runs an interrupted node from its first line on resume, so `review`
+does nothing but ask; every side effect lives in the nodes after it.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from collections.abc import Callable
+from email.utils import getaddresses
+from typing import Any, Protocol, TypedDict
+from uuid import UUID
+
+import psycopg
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
+from relay import repo
+from relay.drafting import context as ctx
+from relay.drafting.judge import EditVerdict, JudgeModel, classify_edit, compute_diff
+from relay.drafting.model import AnthropicDraftModel, AnthropicJudgeModel
+from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput, DraftPayload, build_payload
+from relay.models import Decision, Draft, DraftKind
+
+log = logging.getLogger(__name__)
+
+MAX_ROUNDS = 3
+ACTION_NAME = "send_email_draft"
+HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
+
+
+class DraftModel(Protocol):
+    """Anything with `invoke(payload) -> DraftOutput` can draft."""
+
+    def invoke(self, payload: DraftPayload) -> DraftOutput: ...
+
+
+GmailDraftFn = Callable[..., str]
+
+
+class DraftState(TypedDict, total=False):
+    thread_id: UUID
+    kind: DraftKind
+    skip_gmail: bool  # run without touching Gmail (accept/edit then only log)
+    # bundle and draft are stored as plain dicts (ContextBundle.to_state / DraftOutput
+    # model_dump) so the checkpointer never has to deserialize our own classes.
+    bundle: dict[str, Any]
+    draft: dict[str, Any]
+    draft_id: UUID
+    feedback: str | None  # the user's last "respond" note, fed into the next draft
+    round: int  # drafts produced so far in this run
+    response: dict[str, Any]  # the normalized HumanResponse
+    final: dict[str, Any]  # {"to": [...], "subject": ..., "body": ...} for Gmail
+    decision: dict[str, Any]  # the stored decisions row (JSON mode)
+    gmail_draft_id: str | None
+
+
+def model_name(model: Any) -> str:
+    """Name logged in `drafts.model` for a model object."""
+    return str(getattr(model, "model_name", None) or type(model).__name__)
+
+
+# --- Agent Inbox payloads -------------------------------------------------------
+
+
+def build_interrupt(state: DraftState) -> dict[str, Any]:
+    """The HumanInterrupt: action_request, config, description."""
+    bundle = ctx.ContextBundle.from_state(state["bundle"])
+    draft = DraftOutput.model_validate(state["draft"])
+    kind, round_ = state["kind"], state.get("round", 1)
+    c = bundle.counterpart
+
+    who = c.name or c.email or "unknown"
+    if c.name and c.email:
+        who = f"{c.name} <{c.email}>"
+    context_line = (
+        f"Read {len(bundle.messages)} message(s), {len(bundle.related_threads)} other "
+        f"thread(s), {len(bundle.meetings)} meeting(s) and {len(bundle.decisions)} past "
+        f"decision(s) involving {who}."
+    )
+    lines = [
+        f"**{kind.capitalize()} draft, round {round_} of {MAX_ROUNDS}**",
+        "",
+        draft.rationale.strip(),
+        "",
+        f"Prediction: **{draft.predicted_decision}** "
+        f"(confidence {draft.prediction_confidence:.2f}).",
+        context_line,
+    ]
+    if state.get("feedback"):
+        lines += ["", f"Your last note: {state['feedback']}"]
+    lines += ["", "Accepting saves a Gmail draft. Nothing is sent."]
+
+    return {
+        "action_request": {
+            "action": ACTION_NAME,
+            "args": {
+                "to": ", ".join(bundle.reply_to(kind)),
+                "subject": bundle.reply_subject(),
+                "body": draft.body,
+            },
+        },
+        "config": {
+            "allow_ignore": True,
+            # A respond on the last round would have no draft left to produce.
+            "allow_respond": round_ < MAX_ROUNDS,
+            "allow_edit": True,
+            "allow_accept": True,
+        },
+        "description": "\n".join(lines),
+    }
+
+
+def _addresses(value: Any) -> list[str]:
+    raw = [value] if isinstance(value, str) else [str(v) for v in (value or [])]
+    return [addr.strip().lower() for _name, addr in getaddresses(raw) if addr.strip()]
+
+
+def parse_response(raw: Any) -> dict[str, Any]:
+    """Normalize what Agent Inbox (or the CLI) resumed with.
+
+    Accepts the list-with-one-HumanResponse Agent Inbox sends, or the bare object.
+    Returns {"type": "accept"|"ignore"}, {"type": "response", "text"} or
+    {"type": "edit", "body", "to", "subject"} (to/subject None when not given).
+    """
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if not isinstance(raw, dict) or raw.get("type") not in HUMAN_RESPONSE_TYPES:
+        raise ValueError(f"expected a HumanResponse of type {HUMAN_RESPONSE_TYPES}, got: {raw!r}")
+    kind, args = raw["type"], raw.get("args")
+    if kind in ("accept", "ignore"):
+        return {"type": kind}
+    if kind == "response":
+        if not isinstance(args, str) or not args.strip():
+            raise ValueError("a response needs a non-empty text in args")
+        return {"type": "response", "text": args.strip()}
+    # edit: args is an ActionRequest {"action", "args": {...}} (or just the fields, or the body)
+    fields = args.get("args", args) if isinstance(args, dict) else {"body": args}
+    body = fields.get("body") if isinstance(fields, dict) else None
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("an edit needs a non-empty body")
+    subject = fields.get("subject")
+    return {
+        "type": "edit",
+        "body": body,
+        "to": _addresses(fields.get("to")) or None,
+        "subject": subject.strip() if isinstance(subject, str) and subject.strip() else None,
+    }
+
+
+# --- the graph --------------------------------------------------------------------
+
+
+def build_graph(
+    conn: psycopg.Connection,
+    draft_model: DraftModel | None = None,
+    judge_model: JudgeModel | None = None,
+    create_gmail_draft: GmailDraftFn | None = None,
+    checkpointer: Any | None = None,
+):
+    """Compile the drafting graph. Models default to Claude (built lazily, so no API key
+    is needed until a node calls one); `create_gmail_draft` defaults to the Gmail helper."""
+    drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
+    judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
+
+    def gather(state: DraftState) -> DraftState:
+        bundle = ctx.gather(conn, state["thread_id"])
+        if not bundle.messages:
+            raise ValueError(f"thread {state['thread_id']} has no readable messages")
+        return {"bundle": bundle.to_state(), "round": 0, "feedback": None}
+
+    def draft(state: DraftState) -> DraftState:
+        feedback = state.get("feedback")
+        previous = state["draft"]["body"] if feedback and state.get("draft") else None
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
+        payload = build_payload(bundle, state["kind"], feedback, previous)
+        out = drafter.invoke(payload)
+        out = out.model_copy(
+            update={"prediction_confidence": min(1.0, max(0.0, out.prediction_confidence))}
+        )
+        return {"draft": out.model_dump(), "round": state.get("round", 0) + 1}
+
+    def record_draft(state: DraftState) -> DraftState:
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
+        out, kind = DraftOutput.model_validate(state["draft"]), state["kind"]
+        trigger = bundle.trigger_message(kind)
+        row = repo.insert_draft(
+            conn,
+            Draft(
+                thread_id=bundle.thread_id,
+                trigger_message_id=trigger.id if trigger else None,
+                kind=kind,
+                body=out.body,
+                rationale=out.rationale,
+                model=model_name(drafter),
+                prompt_version=DRAFT_PROMPT_VERSION,
+                trajectory={
+                    **bundle.trajectory(),
+                    "context_used": out.context_used,
+                    "round": state["round"],
+                    "feedback": state.get("feedback"),
+                },
+                predicted_decision=out.predicted_decision,
+                prediction_confidence=out.prediction_confidence,
+            ),
+        )
+        return {"draft_id": row.id}  # type: ignore[typeddict-item]
+
+    def review(state: DraftState) -> DraftState:
+        # Nothing but the question here: on resume this node runs again from the top.
+        raw = interrupt(build_interrupt(state))
+        return {"response": parse_response(raw)}
+
+    def apply_decision(state: DraftState) -> DraftState:
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
+        out, resp = DraftOutput.model_validate(state["draft"]), state["response"]
+        kind = state["kind"]
+        final = {"to": bundle.reply_to(kind), "subject": bundle.reply_subject(), "body": out.body}
+        feedback: str | None = None
+
+        if resp["type"] == "accept":
+            event = Decision(draft_id=state["draft_id"], label="accept", final_body=out.body)
+        elif resp["type"] == "edit":
+            body = resp["body"]
+            final = {
+                "to": resp["to"] or final["to"],
+                "subject": resp["subject"] or final["subject"],
+                "body": body,
+            }
+            diff = compute_diff(out.body, body)
+            category = None
+            if diff:  # unchanged body: the human only touched recipients or subject
+                verdict: EditVerdict = classify_edit(out.body, body, bundle, judge)
+                category = verdict.category
+            event = Decision(
+                draft_id=state["draft_id"],
+                label="edit",
+                final_body=body,
+                edit_category=category,
+                diff=diff,
+            )
+        elif resp["type"] == "response":
+            feedback = resp["text"]
+            event = Decision(draft_id=state["draft_id"], label="respond", feedback=feedback)
+        else:
+            event = Decision(draft_id=state["draft_id"], label="ignore")
+
+        row = repo.insert_decision(conn, event)
+        return {
+            "decision": row.model_dump(mode="json"),
+            "final": final,
+            "feedback": feedback,
+        }
+
+    def route(state: DraftState) -> str:
+        label = state["decision"]["label"]
+        if label in ("accept", "edit"):
+            return "gmail_draft"
+        if label == "respond" and state["round"] < MAX_ROUNDS:
+            return "draft"
+        return END
+
+    def gmail_draft(state: DraftState) -> DraftState:
+        if state.get("skip_gmail"):
+            return {"gmail_draft_id": None}
+        create = create_gmail_draft
+        if create is None:
+            from relay.gmail.drafts import create_reply_draft as create
+
+        bundle, final = ctx.ContextBundle.from_state(state["bundle"]), state["final"]
+        trigger = bundle.trigger_message(state["kind"])
+        draft_id = create(
+            email=bundle.account_email,
+            provider_thread_id=bundle.provider_thread_id,
+            to=final["to"],
+            subject=final["subject"],
+            body=final["body"],
+            in_reply_to_provider_message_id=trigger.provider_message_id if trigger else None,
+        )
+        return {"gmail_draft_id": draft_id}
+
+    g = StateGraph(DraftState)
+    g.add_node("gather", gather)
+    g.add_node("draft", draft)
+    g.add_node("record_draft", record_draft)
+    g.add_node("review", review)
+    g.add_node("apply_decision", apply_decision)
+    g.add_node("gmail_draft", gmail_draft)
+    g.add_edge(START, "gather")
+    g.add_edge("gather", "draft")
+    g.add_edge("draft", "record_draft")
+    g.add_edge("record_draft", "review")
+    g.add_edge("review", "apply_decision")
+    g.add_conditional_edges(
+        "apply_decision", route, {"gmail_draft": "gmail_draft", "draft": "draft", END: END}
+    )
+    g.add_edge("gmail_draft", END)
+    return g.compile(checkpointer=checkpointer)
+
+
+@functools.cache
+def _default_graph():
+    from relay import db
+
+    return build_graph(db.connect())
+
+
+def graph():
+    """Graph factory for `langgraph dev` (see /langgraph.json).
+
+    The server loads this module by file path and reads the `graph` attribute from its
+    namespace, so it cannot be a lazy module attribute; a factory function is the form
+    it supports for graphs that need a database connection. The connection comes from
+    settings on first use and the checkpointer is left to the server.
+    """
+    return _default_graph()

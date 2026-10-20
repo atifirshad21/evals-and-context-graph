@@ -1,0 +1,179 @@
+"""Shared fixtures-as-functions for the drafting tests (stub models, seeded world)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+from relay import repo
+from relay.drafting.judge import EditVerdict
+from relay.drafting.prompts import DraftOutput
+from relay.models import Account, Decision, Draft, Meeting, Message, Thread
+
+T0 = datetime(2026, 9, 1, 9, 0, tzinfo=UTC)
+
+
+def day(n: float) -> datetime:
+    return T0 + timedelta(days=n)
+
+
+class StubDraftModel:
+    model_name = "stub-draft-model"
+
+    def __init__(self, outputs: list[DraftOutput] | None = None):
+        self.outputs = outputs or []
+        self.calls: list = []
+
+    def invoke(self, payload):
+        self.calls.append(payload)
+        if self.outputs:
+            return self.outputs[min(len(self.calls), len(self.outputs)) - 1]
+        n = len(self.calls)
+        return DraftOutput(
+            body=f"Hi Alice,\n\nThursday works for me. (draft {n})\n\nMe",
+            rationale="Used msg-3 (Alice proposes Thursday) and style-1 for the sign-off.",
+            context_used=["msg-3", "style-1"],
+            predicted_decision="edit",
+            prediction_confidence=0.7,
+        )
+
+
+class StubJudge:
+    model_name = "stub-judge"
+
+    def __init__(self, category="missing_context", items=None):
+        self.verdict = EditVerdict(
+            category=category,
+            explanation="The user added the meeting room.",
+            missing_items=items if items is not None else ["meeting room"],
+        )
+        self.calls: list = []
+
+    def invoke(self, payload):
+        self.calls.append(payload)
+        return self.verdict
+
+
+class StubGmail:
+    def __init__(self, fail_times: int = 0):
+        self.calls: list[dict] = []
+        self.fail_times = fail_times
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        if len(self.calls) <= self.fail_times:
+            raise RuntimeError("gmail is down")
+        return "gmail-draft-1"
+
+
+def add_message(conn, account, thread, mid, direction, sent_at, body, **kw) -> Message:
+    other = "alice@example.test"
+    defaults = {
+        "from_email": other if direction == "inbound" else account.email,
+        "to_emails": [account.email] if direction == "inbound" else [other],
+        "labels": ["INBOX"] if direction == "inbound" else ["SENT"],
+        "snippet": body[:80],
+    }
+    return repo.upsert_message(
+        conn,
+        Message(
+            thread_id=thread.id,
+            account_id=account.id,
+            provider_message_id=mid,
+            direction=direction,
+            sent_at=sent_at,
+            body_text=body,
+            **{**defaults, **kw},
+        ),
+    )
+
+
+def add_thread(conn, account, key, subject) -> Thread:
+    return repo.upsert_thread(
+        conn, Thread(account_id=account.id, provider_thread_id=key, subject=subject)
+    )
+
+
+def seed_world(conn) -> SimpleNamespace:
+    """Two accounts and a thread with Alice, plus everything the bundle can draw on.
+
+    Main thread (account `me`): m1 Alice (day 0), m2 user (day 1), a DRAFT (day 1.5),
+    a reaction (day 1.6), m3 Alice (day 3). Related thread with Alice in the OTHER
+    account, one meeting with Alice, one prior decision, and user's sent mail for style.
+    """
+    me = repo.upsert_account(conn, Account(email="me@example.test", display_name="Pat Doe"))
+    me2 = repo.upsert_account(conn, Account(email="me2@example.test"))
+    person = conn.execute(
+        "insert into people (name, company) values ('Alice Smith', 'Acme') returning id"
+    ).fetchone()[0]
+    conn.execute(
+        "insert into person_emails (email, person_id) values ('alice@example.test', %s)",
+        (person,),
+    )
+
+    thread = add_thread(conn, me, "t-main", "Planning sync")
+    m1 = add_message(conn, me, thread, "m1", "inbound", day(0), "Can we sync on the plan?")
+    m2 = add_message(conn, me, thread, "m2", "outbound", day(1), "Sure, when are you free?")
+    draft_msg = add_message(
+        conn, me, thread, "m-draft", "outbound", day(1.5), "half-written draft",
+        labels=["DRAFT"],
+    )  # fmt: skip
+    reaction = add_message(conn, me, thread, "m-react", "outbound", day(1.6), "\U0001f44d")
+    m3 = add_message(
+        conn, me, thread, "m3", "inbound", day(3), "How about Thursday at 3pm for the sync?"
+    )
+
+    related = add_thread(conn, me2, "t-related", "Contract renewal")
+    r1 = add_message(
+        conn, me2, related, "r1", "inbound", day(-10), "Renewal terms attached.",
+        to_emails=[me2.email],
+    )  # fmt: skip
+
+    meeting = repo.upsert_meeting(
+        conn,
+        Meeting(
+            source_id="g-1",
+            title="Q3 planning",
+            meeting_at=day(-5),
+            participant_emails=["alice@example.test", "me@example.test"],
+            summary_md="Agreed to meet in the Orion room. " + "x" * 2_000,
+        ),
+    )
+
+    past_draft = repo.insert_draft(
+        conn,
+        Draft(
+            thread_id=related.id,
+            kind="reply",
+            body="old draft",
+            predicted_decision="accept",
+            prediction_confidence=0.9,
+            created_at=day(-9),
+        ),
+    )
+    past_decision = repo.insert_decision(
+        conn,
+        Decision(
+            draft_id=past_draft.id,
+            label="edit",
+            final_body="old draft, with the price",
+            edit_category="missing_context",
+            created_at=day(-9),
+        ),
+    )
+
+    style = []
+    for i in range(7):
+        style.append(
+            add_message(
+                conn, me2, add_thread(conn, me2, f"t-style-{i}", f"Style {i}"), f"s{i}",
+                "outbound", day(-20 + i), f"Style sample {i}. " + "y" * 600,
+                to_emails=["bob@example.test"],
+            )
+        )  # fmt: skip
+
+    return SimpleNamespace(
+        me=me, me2=me2, person=person, thread=thread, related=related, meeting=meeting,
+        m1=m1, m2=m2, m3=m3, draft_msg=draft_msg, reaction=reaction, r1=r1,
+        past_draft=past_draft, past_decision=past_decision, style=style,
+    )  # fmt: skip

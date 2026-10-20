@@ -1,0 +1,417 @@
+"""The drafting graph against a real (throwaway) Postgres with stub models.
+
+No test calls a real model or Gmail: models and `create_reply_draft` are stubs.
+"""
+
+from __future__ import annotations
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from relay.drafting.graph import MAX_ROUNDS, build_graph, parse_response
+from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput
+from test_drafting_support import StubDraftModel, StubGmail, StubJudge, seed_world
+
+
+def make(conn, *, draft=None, judge=None, gmail=None):
+    draft = draft or StubDraftModel()
+    judge = judge or StubJudge()
+    gmail = gmail or StubGmail()
+    graph = build_graph(conn, draft, judge, gmail, checkpointer=InMemorySaver())
+    return graph, draft, judge, gmail
+
+
+def start(graph, thread_id, kind="reply", name="run-1", **extra):
+    config = {"configurable": {"thread_id": name}}
+    result = graph.invoke({"thread_id": thread_id, "kind": kind, **extra}, config)
+    return config, result
+
+
+def interrupt_payload(result):
+    assert len(result["__interrupt__"]) == 1
+    return result["__interrupt__"][0].value
+
+
+def rows(conn, sql):
+    return conn.execute(sql).fetchall()
+
+
+def accept_response(payload):
+    return [{"type": "accept", "args": payload["action_request"]}]
+
+
+# --- the Agent Inbox payload ---------------------------------------------------------
+
+
+def test_interrupt_payload_follows_the_agent_inbox_schema(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn)
+    _, result = start(graph, w.thread.id)
+    p = interrupt_payload(result)
+
+    assert set(p) == {"action_request", "config", "description"}
+    assert p["action_request"]["action"] == "send_email_draft"
+    assert p["action_request"]["args"] == {
+        "to": "alice@example.test",
+        "subject": "Re: Planning sync",
+        "body": "Hi Alice,\n\nThursday works for me. (draft 1)\n\nMe",
+    }
+    assert p["config"] == {
+        "allow_ignore": True,
+        "allow_respond": True,
+        "allow_edit": True,
+        "allow_accept": True,
+    }
+    desc = p["description"]
+    assert isinstance(desc, str)
+    assert "Used msg-3" in desc  # the rationale
+    assert "edit" in desc and "0.70" in desc  # the prediction
+    assert "3 message(s)" in desc and "1 meeting(s)" in desc and "Alice Smith" in desc
+    assert "Nothing is sent" in desc
+
+
+# --- accept ---------------------------------------------------------------------------
+
+
+def test_accept_path(conn):
+    w = seed_world(conn)
+    graph, draft, judge, gmail = make(conn)
+    config, result = start(graph, w.thread.id)
+    payload = interrupt_payload(result)
+
+    # the draft row is already logged, with its prediction and trajectory
+    (d,) = conn.execute(
+        "select kind, body, rationale, model, prompt_version, predicted_decision, "
+        "prediction_confidence, trigger_message_id, trajectory, thread_id from drafts "
+        "where thread_id = %s",
+        (w.thread.id,),
+    ).fetchall()
+    assert d[:4] == (
+        "reply",
+        payload["action_request"]["args"]["body"],
+        "Used msg-3 (Alice proposes Thursday) and style-1 for the sign-off.",
+        "stub-draft-model",
+    )
+    assert d[4] == DRAFT_PROMPT_VERSION
+    assert (d[5], float(d[6])) == ("edit", 0.7)
+    assert d[7] == w.m3.id
+    assert d[8]["messages_read"] == [str(w.m1.id), str(w.m2.id), str(w.m3.id)]
+    assert d[8]["meetings"] == [str(w.meeting.id)]
+    assert d[8]["decisions"] == [str(w.past_decision.id)]
+    assert d[8]["context_used"] == ["msg-3", "style-1"] and d[8]["round"] == 1
+    # nothing decided, nothing sent yet
+    assert rows(conn, f"select count(*) from decisions where draft_id <> '{w.past_draft.id}'") == [
+        (0,)
+    ]
+    assert gmail.calls == []
+
+    result = graph.invoke(Command(resume=accept_response(payload)), config)
+
+    assert "__interrupt__" not in result
+    ((label, final_body, category, diff, source, draft_id),) = rows(
+        conn,
+        "select label, final_body, edit_category, diff, source, draft_id from decisions "
+        f"where draft_id <> '{w.past_draft.id}'",
+    )
+    assert (label, final_body, category, diff, source) == (
+        "accept",
+        payload["action_request"]["args"]["body"],
+        None,
+        None,
+        "inbox",
+    )
+    assert draft_id == result["draft_id"]
+    assert result["decision"]["label"] == "accept"
+    assert result["gmail_draft_id"] == "gmail-draft-1"
+    assert gmail.calls == [
+        {
+            "email": "me@example.test",
+            "provider_thread_id": "t-main",
+            "to": ["alice@example.test"],
+            "subject": "Re: Planning sync",
+            "body": payload["action_request"]["args"]["body"],
+            "in_reply_to_provider_message_id": "m3",
+        }
+    ]
+    assert judge.calls == []
+
+
+def test_accept_with_the_bare_object_and_skip_gmail(conn):
+    w = seed_world(conn)
+    graph, _, _, gmail = make(conn)
+    config, result = start(graph, w.thread.id, skip_gmail=True)
+    result = graph.invoke(Command(resume={"type": "accept", "args": None}), config)
+    assert result["decision"]["label"] == "accept"
+    assert result["gmail_draft_id"] is None
+    assert gmail.calls == []
+
+
+def test_gmail_failure_can_be_retried_without_a_second_decision(conn):
+    w = seed_world(conn)
+    graph, _, _, gmail = make(conn, gmail=StubGmail(fail_times=1))
+    config, result = start(graph, w.thread.id)
+    with pytest.raises(RuntimeError, match="gmail is down"):
+        graph.invoke(Command(resume=accept_response(interrupt_payload(result))), config)
+    assert len(gmail.calls) == 1
+
+    result = graph.invoke(None, config)  # retry from the checkpoint
+    assert result["gmail_draft_id"] == "gmail-draft-1" and len(gmail.calls) == 2
+    assert rows(conn, f"select count(*) from decisions where draft_id <> '{w.past_draft.id}'") == [
+        (1,)
+    ]
+
+
+# --- edit -----------------------------------------------------------------------------
+
+
+def test_edit_path_classifies_and_drafts_the_edited_body(conn):
+    w = seed_world(conn)
+    graph, draft, judge, gmail = make(conn)
+    config, result = start(graph, w.thread.id)
+    payload = interrupt_payload(result)
+    original = payload["action_request"]["args"]["body"]
+    edited = "Hi Alice,\n\nThursday at 3 works. Meet in the Orion room.\n\nPat"
+
+    edit = {
+        "type": "edit",
+        "args": {
+            "action": "send_email_draft",
+            "args": {**payload["action_request"]["args"], "body": edited},
+        },
+    }
+    result = graph.invoke(Command(resume=[edit]), config)
+
+    ((label, final_body, category, diff),) = rows(
+        conn,
+        "select label, final_body, edit_category, diff from decisions "
+        f"where draft_id <> '{w.past_draft.id}'",
+    )
+    assert (label, final_body, category) == ("edit", edited, "missing_context")
+    assert isinstance(diff, list) and diff  # stored as a JSON array of diff lines
+    assert "-Thursday works for me. (draft 1)" in diff
+    assert "+Thursday at 3 works. Meet in the Orion room." in diff
+    assert result["decision"]["edit_category"] == "missing_context"
+
+    # the judge saw both texts and the context the draft had
+    (jp,) = judge.calls
+    assert original in jp.user and edited in jp.user and "msg-3" in jp.user
+    # Gmail got the edited body
+    (call,) = gmail.calls
+    assert call["body"] == edited and call["to"] == ["alice@example.test"]
+    assert result["gmail_draft_id"] == "gmail-draft-1"
+
+
+def test_edit_can_change_recipients_and_subject(conn):
+    w = seed_world(conn)
+    graph, _, _, gmail = make(conn, judge=StubJudge("style_tone", items=[]))
+    config, result = start(graph, w.thread.id)
+    args = interrupt_payload(result)["action_request"]["args"]
+    edit = {
+        "type": "edit",
+        "args": {
+            "action": "send_email_draft",
+            "args": {
+                "to": "Alice <ALICE@example.test>, bob@example.test",
+                "subject": "Re: Sync on Thursday",
+                "body": "Thursday works.",
+            },
+        },
+    }
+    result = graph.invoke(Command(resume=[edit]), config)
+    assert result["decision"]["edit_category"] == "style_tone"
+    (call,) = gmail.calls
+    assert call["to"] == ["alice@example.test", "bob@example.test"]
+    assert call["subject"] == "Re: Sync on Thursday"
+    assert args["subject"] == "Re: Planning sync"
+
+
+def test_edit_that_changes_nothing_in_the_body_skips_the_judge(conn):
+    w = seed_world(conn)
+    graph, _, judge, gmail = make(conn)
+    config, result = start(graph, w.thread.id)
+    payload = interrupt_payload(result)
+    edit = {
+        "type": "edit",
+        "args": {"action": "send_email_draft", "args": {**payload["action_request"]["args"],
+                                                         "subject": "New subject"}},
+    }  # fmt: skip
+    graph.invoke(Command(resume=[edit]), config)
+    ((label, category, diff),) = rows(
+        conn,
+        f"select label, edit_category, diff from decisions where draft_id <> '{w.past_draft.id}'",
+    )
+    assert (label, category, diff) == ("edit", None, [])
+    assert judge.calls == [] and gmail.calls[0]["subject"] == "New subject"
+
+
+# --- respond --------------------------------------------------------------------------
+
+
+def test_respond_redrafts_with_the_feedback_and_caps_at_three_rounds(conn):
+    w = seed_world(conn)
+    graph, draft, judge, gmail = make(conn)
+    config, result = start(graph, w.thread.id)
+    p1 = interrupt_payload(result)
+    assert p1["config"]["allow_respond"] is True and "round 1 of 3" in p1["description"]
+
+    result = graph.invoke(
+        Command(resume=[{"type": "response", "args": "Offer Friday instead, and be shorter"}]),
+        config,
+    )
+    p2 = interrupt_payload(result)
+
+    # a second draft row exists; the model got the feedback and the first draft
+    bodies = [r[0] for r in rows(
+        conn, f"select body from drafts where thread_id = '{w.thread.id}' order by created_at, id"
+    )]  # fmt: skip
+    assert bodies == [
+        "Hi Alice,\n\nThursday works for me. (draft 1)\n\nMe",
+        "Hi Alice,\n\nThursday works for me. (draft 2)\n\nMe",
+    ]
+    assert len(draft.calls) == 2
+    assert "Offer Friday instead, and be shorter" not in draft.calls[0].user
+    assert "Offer Friday instead, and be shorter" in draft.calls[1].user
+    assert "(draft 1)" in draft.calls[1].user  # previous draft is shown to the model
+    assert "Offer Friday instead" in p2["description"] and "round 2 of 3" in p2["description"]
+
+    # the respond decision is logged against draft 1, with the feedback as the reason
+    ((label, feedback, final_body),) = rows(
+        conn,
+        "select label, feedback, final_body from decisions d join drafts r on r.id = d.draft_id "
+        f"where r.thread_id = '{w.thread.id}' and r.body like '%(draft 1)%'",
+    )
+    assert (label, feedback, final_body) == (
+        "respond",
+        "Offer Friday instead, and be shorter",
+        None,
+    )
+    traj = rows(conn, f"select trajectory from drafts where thread_id = '{w.thread.id}' "
+                      "order by created_at, id")  # fmt: skip
+    assert [t[0]["round"] for t in traj] == [1, 2]
+    assert traj[1][0]["feedback"] == "Offer Friday instead, and be shorter"
+
+    # round 2 -> round 3
+    result = graph.invoke(Command(resume=[{"type": "response", "args": "Warmer"}]), config)
+    p3 = interrupt_payload(result)
+    assert "round 3 of 3" in p3["description"]
+    assert p3["config"]["allow_respond"] is False  # no round left to answer with
+
+    # a respond on the last round is logged, but there is no fourth draft
+    result = graph.invoke(Command(resume=[{"type": "response", "args": "Again"}]), config)
+    assert "__interrupt__" not in result
+    assert len(draft.calls) == MAX_ROUNDS == 3
+    assert rows(conn, f"select count(*) from drafts where thread_id = '{w.thread.id}'") == [(3,)]
+    assert rows(
+        conn,
+        "select count(*) from decisions where label = 'respond'",
+    ) == [(3,)]
+    assert gmail.calls == []
+
+
+def test_respond_then_accept_drafts_gmail_with_the_new_body(conn):
+    w = seed_world(conn)
+    graph, _, _, gmail = make(conn)
+    config, _ = start(graph, w.thread.id)
+    result = graph.invoke(Command(resume=[{"type": "response", "args": "Shorter"}]), config)
+    p2 = interrupt_payload(result)
+    result = graph.invoke(Command(resume=accept_response(p2)), config)
+    assert result["gmail_draft_id"] == "gmail-draft-1"
+    assert "(draft 2)" in gmail.calls[0]["body"]
+    labels = [r[0] for r in rows(conn, "select label from decisions order by created_at, id")]
+    assert labels[-2:] == ["respond", "accept"]
+
+
+# --- ignore ---------------------------------------------------------------------------
+
+
+def test_ignore_logs_a_decision_and_never_calls_gmail(conn):
+    w = seed_world(conn)
+    graph, _, judge, gmail = make(conn)
+    config, _ = start(graph, w.thread.id)
+    result = graph.invoke(Command(resume=[{"type": "ignore", "args": None}]), config)
+    assert "__interrupt__" not in result
+    ((label, final_body, category, feedback),) = rows(
+        conn,
+        "select label, final_body, edit_category, feedback from decisions "
+        f"where draft_id <> '{w.past_draft.id}'",
+    )
+    assert (label, final_body, category, feedback) == ("ignore", None, None, None)
+    assert gmail.calls == [] and judge.calls == []
+    assert result.get("gmail_draft_id") is None
+
+
+# --- follow-ups -----------------------------------------------------------------------
+
+
+def test_followup_drafts_against_the_users_last_message(conn):
+    w = seed_world(conn)
+    graph, draft, _, gmail = make(conn)
+    config, result = start(graph, w.thread.id, kind="followup")
+    payload = interrupt_payload(result)
+    assert "Followup draft" in payload["description"]
+    assert "kind: followup" in draft.calls[0].user
+    ((kind, trigger),) = rows(
+        conn, f"select kind, trigger_message_id from drafts where thread_id = '{w.thread.id}'"
+    )
+    assert (kind, trigger) == ("followup", w.m2.id)
+    graph.invoke(Command(resume=accept_response(payload)), config)
+    assert gmail.calls[0]["in_reply_to_provider_message_id"] == "m2"
+
+
+# --- robustness -----------------------------------------------------------------------
+
+
+def test_confidence_is_clamped_and_logged(conn):
+    w = seed_world(conn)
+    out = DraftOutput(
+        body="ok", rationale="r", context_used=[], predicted_decision="accept",
+        prediction_confidence=1.7,
+    )  # fmt: skip
+    graph, *_ = make(conn, draft=StubDraftModel([out]))
+    start(graph, w.thread.id)
+    assert rows(conn, f"select prediction_confidence from drafts where thread_id = '{w.thread.id}'"
+                ) == [(1,)]  # fmt: skip
+
+
+def test_thread_without_readable_messages_is_an_error(conn):
+    from test_drafting_support import add_thread
+
+    w = seed_world(conn)
+    empty = add_thread(conn, w.me, "t-empty", "Nothing here")
+    graph, draft, *_ = make(conn)
+    with pytest.raises(ValueError, match="no readable messages"):
+        start(graph, empty.id)
+    assert draft.calls == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        [],
+        [{"type": "maybe"}],
+        {"type": "response", "args": "  "},
+        {"type": "edit", "args": {"action": "x", "args": {"body": " "}}},
+    ],
+)
+def test_parse_response_rejects_malformed_input(raw):
+    with pytest.raises(ValueError):
+        parse_response(raw)
+
+
+def test_parse_response_shapes():
+    assert parse_response([{"type": "accept", "args": {"action": "a", "args": {}}}]) == {
+        "type": "accept"
+    }
+    assert parse_response({"type": "ignore", "args": None}) == {"type": "ignore"}
+    assert parse_response([{"type": "response", "args": " more detail "}]) == {
+        "type": "response",
+        "text": "more detail",
+    }
+    assert parse_response({"type": "edit", "args": "just the body"}) == {
+        "type": "edit",
+        "body": "just the body",
+        "to": None,
+        "subject": None,
+    }

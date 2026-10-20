@@ -1,0 +1,221 @@
+"""`relay draft ...` sub-app. The orchestrator mounts `app` in the main CLI.
+
+`run` drives the drafting graph in the terminal: it shows the draft and rationale,
+asks accept / edit / respond / ignore, and feeds the answer back as the same
+HumanResponse list Agent Inbox would send. State lives in an in-memory checkpointer,
+so a run cannot be resumed after the process exits.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import UUID
+
+import psycopg
+import typer
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from psycopg.rows import dict_row
+
+from relay import db
+from relay.drafting.graph import build_graph
+from relay.triage.context import account_id_for
+
+app = typer.Typer(help="Drafting: write a reply or follow-up and log the human decision.")
+
+
+class Kind(StrEnum):
+    reply = "reply"
+    followup = "followup"
+
+
+@dataclass
+class Candidate:
+    message_id: UUID
+    thread_id: UUID
+    kind: str  # reply | followup
+    subject: str | None
+    from_email: str | None
+    sent_at: datetime | None
+    reason: str | None
+    decided_at: datetime
+
+
+def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Candidate]:
+    """Threads whose latest triage decision is draft_reply / draft_followup and that have
+    no draft yet (no draft was triggered by that message). Newest decision first."""
+    account_id_for(conn, account_email)  # unknown account -> ValueError
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            with latest as (
+                select distinct on (td.message_id)
+                       td.message_id, td.label, td.reason, td.created_at
+                from triage_decisions td
+                join accounts a on a.id = td.account_id
+                where a.email = %s
+                order by td.message_id, td.created_at desc, td.id
+            )
+            select l.message_id, m.thread_id, t.subject, m.from_email, m.sent_at,
+                   l.label, l.reason, l.created_at
+            from latest l
+            join messages m on m.id = l.message_id
+            join threads t on t.id = m.thread_id
+            where l.label in ('draft_reply', 'draft_followup')
+              and not exists (select 1 from drafts d where d.trigger_message_id = l.message_id)
+            order by l.created_at desc, l.message_id
+            """,
+            (account_email,),
+        )
+        return [
+            Candidate(
+                message_id=r["message_id"],
+                thread_id=r["thread_id"],
+                kind="reply" if r["label"] == "draft_reply" else "followup",
+                subject=r["subject"],
+                from_email=r["from_email"],
+                sent_at=r["sent_at"],
+                reason=r["reason"],
+                decided_at=r["created_at"],
+            )
+            for r in cur.fetchall()
+        ]
+
+
+def _make_graph(conn: psycopg.Connection):
+    """Build the graph with the default models. Tests replace this."""
+    return build_graph(conn, checkpointer=InMemorySaver())
+
+
+def _edit_body(text: str) -> str:
+    """Edit in $VISUAL / $EDITOR on a temp file; with no editor, read stdin to EOF
+    (or a line holding only a dot)."""
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if editor:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "draft.txt"
+            path.write_text(text)
+            subprocess.run([*shlex.split(editor), str(path)], check=True)
+            return path.read_text().rstrip("\n")
+    typer.echo("No $EDITOR set. Type the new body; finish with a line holding only '.' or Ctrl-D.")
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if line == ".":
+            break
+        lines.append(line)
+    return "\n".join(lines).rstrip("\n")
+
+
+def _ask(request: dict[str, Any]) -> dict[str, Any]:
+    """Show a HumanInterrupt and return the HumanResponse the user picks."""
+    action = request["action_request"]
+    args, config = action["args"], request["config"]
+    typer.echo("")
+    typer.echo(f"To:      {args['to']}")
+    typer.echo(f"Subject: {args['subject']}")
+    typer.echo("-" * 60)
+    typer.echo(args["body"])
+    typer.echo("-" * 60)
+    typer.echo(request.get("description", ""))
+    typer.echo("")
+
+    options = {
+        "a": ("accept", config["allow_accept"]),
+        "e": ("edit", config["allow_edit"]),
+        "r": ("respond", config["allow_respond"]),
+        "i": ("ignore", config["allow_ignore"]),
+    }
+    menu = " / ".join(f"[{key}]{name[1:]}" for key, (name, ok) in options.items() if ok)
+    while True:
+        choice = typer.prompt(menu, default="", show_default=False).strip().lower()[:1]
+        if choice not in options or not options[choice][1]:
+            typer.echo("Pick one of the letters shown.")
+            continue
+        if choice == "a":
+            return {"type": "accept", "args": action}
+        if choice == "e":
+            body = _edit_body(args["body"])
+            if not body.strip():
+                typer.echo("Empty body, edit discarded.")
+                continue
+            return {"type": "edit", "args": {**action, "args": {**args, "body": body}}}
+        if choice == "r":
+            note = typer.prompt("What should change").strip()
+            if not note:
+                continue
+            return {"type": "response", "args": note}
+        return {"type": "ignore", "args": None}
+
+
+def _invoke(graph, inp: Any, config: dict[str, Any]) -> dict[str, Any]:
+    """Invoke, and on failure offer to retry from the last checkpoint (nothing is lost:
+    decisions are written before the Gmail step, and a failed model call writes nothing)."""
+    while True:
+        try:
+            return graph.invoke(inp, config)
+        except Exception as exc:  # noqa: BLE001 - shown to the user, who decides
+            typer.echo(f"Error: {type(exc).__name__}: {exc}", err=True)
+            if not typer.confirm("Retry from the last checkpoint?", default=False):
+                raise typer.Exit(1) from exc
+            inp = None
+
+
+@app.command()
+def run(
+    thread_id: Annotated[UUID, typer.Option("--thread-id", help="Thread to draft for.")],
+    kind: Annotated[Kind, typer.Option("--kind", help="reply or followup.")] = Kind.reply,
+    no_gmail: Annotated[
+        bool, typer.Option("--no-gmail", help="Log decisions but never create a Gmail draft.")
+    ] = False,
+) -> None:
+    """Draft, review in the terminal, log the decision, and (on accept/edit) save a Gmail draft."""
+    with db.connect() as conn:
+        graph = _make_graph(conn)
+        config = {"configurable": {"thread_id": f"draft-{thread_id}"}}
+        state = {"thread_id": thread_id, "kind": kind.value, "skip_gmail": no_gmail}
+        result = _invoke(graph, state, config)
+        while result.get("__interrupt__"):
+            response = _ask(result["__interrupt__"][0].value)
+            result = _invoke(graph, Command(resume=[response]), config)
+
+    decision = result.get("decision")
+    if decision is None:
+        typer.echo("No decision was recorded.")
+        raise typer.Exit(1)
+    typer.echo(f"decision {decision['id']}  {decision['label']}")
+    if decision.get("edit_category"):
+        typer.echo(f"edit category: {decision['edit_category']}")
+    if decision["label"] in ("accept", "edit"):
+        if no_gmail:
+            typer.echo("gmail draft: skipped (--no-gmail)")
+        else:
+            typer.echo(f"gmail draft: {result.get('gmail_draft_id')}")
+    elif decision["label"] == "respond":
+        typer.echo("Round limit reached; feedback logged, no further draft.")
+
+
+@app.command()
+def pending(
+    email: Annotated[str, typer.Option("--email", help="Account email address.")],
+) -> None:
+    """List triaged threads that want a draft and do not have one yet."""
+    with db.connect() as conn:
+        found = pending_candidates(conn, email)
+    for c in found:
+        day = c.sent_at.strftime("%Y-%m-%d") if c.sent_at else "?"
+        typer.echo(f"{c.kind:<8} {c.thread_id}  {day}  {c.subject or '(no subject)'}")
+        if c.reason:
+            typer.echo(f"         {c.reason}")
+    typer.echo(f"{len(found)} thread(s) waiting for a draft")
