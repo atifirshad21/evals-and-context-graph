@@ -16,7 +16,12 @@ import psycopg.errors
 
 from relay import repo
 from relay.models import TriageDecision
-from relay.triage.context import account_id_for, is_known_sender, not_draft_sql
+from relay.triage.context import (
+    account_id_for,
+    is_known_sender,
+    not_draft_sql,
+    not_reaction_sql,
+)
 
 SILENCE_RULE_ID = "rule:silence"
 SILENCE_VERSION = "triage-silence-v1"
@@ -51,8 +56,8 @@ def find_followup_candidates(
     cutoff = now - timedelta(days=silence_days)
 
     # Last message of each thread, kept only if it is the user's own and old enough.
-    # Drafts are not sent mail, so they can neither be "the user spoke last" nor
-    # hide the user's real last message.
+    # Drafts are not sent mail, and a reaction (emoji, "reacted via Gmail") is not the
+    # user's last word, so neither can be "the user spoke last" nor hide the real last message.
     rows = conn.execute(
         f"""
         select last.id, last.thread_id, t.subject, last.sent_at,
@@ -65,6 +70,7 @@ def find_followup_candidates(
             from messages m
             where m.account_id = %s
               and {not_draft_sql("m")}
+              and {not_reaction_sql("m")}
             order by m.thread_id, m.sent_at desc nulls last, m.id desc
         ) last
         join threads t on t.id = last.thread_id

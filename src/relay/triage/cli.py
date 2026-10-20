@@ -49,11 +49,52 @@ def followups_cmd(
 def eval_cmd(
     email: str = EmailOption,
     limit: int | None = typer.Option(None, "--limit", help="Evaluate at most N messages."),
+    rules_only: bool = typer.Option(
+        False,
+        "--rules-only",
+        help="Never call the model: messages the rules do not decide are reported as "
+        "undecided. Free to run.",
+    ),
+    model_only: bool = typer.Option(
+        False,
+        "--model-only",
+        help="Evaluate only the messages the rules do not decide (rule-decided ones are "
+        "counted and skipped), to see the model on the hard cases.",
+    ),
+    repeats: int = typer.Option(
+        1,
+        "--repeats",
+        min=1,
+        help="Call the model N times per model-decided message and report how often the "
+        "label flips. Cost scales with N: N times the API calls.",
+    ),
+    sample: str = typer.Option(
+        "recent",
+        "--sample",
+        help="recent = the newest N messages. stratified = up to N/2 messages the user "
+        "replied to plus the rest not replied to, so recall has positives to measure.",
+    ),
 ) -> None:
     """Score triage against history (nothing is logged). Messages the rules do not
-    decide are sent to the model, which costs API credits."""
+    decide are sent to the model, which costs API credits (use --rules-only to avoid it)."""
+    if sample not in backfill.SAMPLES:
+        raise typer.BadParameter(f"--sample must be one of: {', '.join(backfill.SAMPLES)}")
+    if rules_only and model_only:
+        raise typer.BadParameter("--rules-only and --model-only cannot be combined")
+    if rules_only and repeats > 1:
+        raise typer.BadParameter(
+            "--repeats needs the model, so it cannot be used with --rules-only"
+        )
     with db.connect() as conn:
-        report = backfill.evaluate(conn, email, limit=limit)
+        report = backfill.evaluate(
+            conn,
+            email,
+            limit=limit,
+            rules_only=rules_only,
+            model_only=model_only,
+            repeats=repeats,
+            sample=sample,
+        )
     typer.echo(report.as_text())
 
 

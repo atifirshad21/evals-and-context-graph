@@ -106,6 +106,20 @@ def test_ignored_message_followed_by_user_reply_is_one_miss_and_idempotent(conn,
     assert len(miss_rows(conn)) == 1
 
 
+@pytest.mark.parametrize(
+    "body",
+    ["\U0001f44d\n\nAtif reacted via Gmail <https://www.google.com/gmail/about/>", "\U0001f44d"],
+)
+def test_an_emoji_reaction_is_not_a_manual_reply(conn, account, body):
+    msg = add(conn, account, "t1", "m1", "inbound", ago(3))
+    add(conn, account, "t1", "m2", "outbound", ago(2), body_text=body)
+    decide(conn, account, msg, "ignore")
+    assert detect_misses(conn, account.email) == 0
+    # A real reply after the reaction is still the miss.
+    add(conn, account, "t1", "m3", "outbound", ago(1), body_text="Thanks, I will take a look.")
+    assert detect_misses(conn, account.email) == 1
+
+
 def test_notified_message_followed_by_reply_is_a_miss(conn, account):
     msg = add(conn, account, "t1", "m1", "inbound", ago(3))
     add(conn, account, "t1", "m2", "outbound", ago(2))

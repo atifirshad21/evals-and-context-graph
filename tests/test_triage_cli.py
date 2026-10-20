@@ -67,3 +67,28 @@ def test_run_dry_run_then_real_then_digest_and_eval(cli_db):
 
     out = runner.invoke(app, ["followups", *base, "--silence-days", "7", "--dry-run"])
     assert out.exit_code == 0 and "0 follow-up candidate(s)" in out.output
+
+
+def test_eval_flags_rules_only_sample_and_validation(cli_db):
+    base = ["eval", "--email", "me@example.test", "--limit", "5"]
+
+    out = runner.invoke(app, [*base, "--rules-only", "--sample", "stratified"])
+    assert out.exit_code == 0, out.output
+    assert "Sampling: stratified" in out.output
+    assert "Rules-only" in out.output and "decided by rules: 1 (100%)" in out.output
+
+    out = runner.invoke(app, [*base, "--model-only"])
+    assert out.exit_code == 0, out.output  # the only message is rule-decided, so skipped
+    assert "Model-only: 1 rule-decided message(s) skipped" in out.output
+
+    out = runner.invoke(app, [*base, "--sample", "random"])
+    assert out.exit_code != 0 and "--sample must be one of" in out.output
+
+    out = runner.invoke(app, [*base, "--rules-only", "--model-only"])
+    assert out.exit_code != 0 and "cannot be combined" in out.output
+
+    out = runner.invoke(app, [*base, "--rules-only", "--repeats", "2"])
+    assert out.exit_code != 0
+
+    out = runner.invoke(app, ["eval", "--help"], env={"COLUMNS": "400"})
+    assert "--repeats" in out.output and "Cost scales with N" in out.output

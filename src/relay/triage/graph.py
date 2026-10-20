@@ -18,7 +18,7 @@ from psycopg.rows import dict_row
 
 from relay import repo
 from relay.models import Message, TriageDecision
-from relay.triage.context import account_id_for, is_known_sender
+from relay.triage.context import account_id_for, is_known_sender, is_reaction_body
 from relay.triage.model import AnthropicTriageModel, TriageModelError
 from relay.triage.prompts import PROMPT_VERSION, PromptPayload, TriageOutput, build_payload
 from relay.triage.rules import RULES_VERSION, RuleResult, TriageContext, apply_rules
@@ -91,7 +91,11 @@ def build_graph(conn: psycopg.Connection, model: TriageModel | None = None):
         sender_known = known_sender(msg)
         ctx = TriageContext(
             sender_known=sender_known,
-            prior_outbound_in_thread=sum(1 for m in earlier if m.direction == "outbound"),
+            prior_outbound_in_thread=sum(
+                1
+                for m in earlier
+                if m.direction == "outbound" and not is_reaction_body(m.body_text)
+            ),
             thread_has_known_inbound=sender_known
             or any(m.direction == "inbound" and known_sender(m) for m in earlier),
             subject=subject,

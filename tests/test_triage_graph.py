@@ -143,6 +143,24 @@ def test_outbound_after_the_message_does_not_make_sender_known(conn, account):
     assert decision.trajectory["ctx"]["prior_outbound_in_thread"] == 0
 
 
+def test_reactions_do_not_count_as_prior_user_messages_or_make_a_sender_known(conn, account):
+    # The user reacted with a thumbs-up to an earlier mail from alice; that is not a reply.
+    add_message(
+        conn,
+        account,
+        "t1",
+        "m0",
+        "outbound",
+        ago(10),
+        body_text="\U0001f44d\n\nAtif reacted via Gmail <https://www.google.com/gmail/about/>",
+    )
+    add_message(conn, account, "t1", "m1", "outbound", ago(9), body_text="\U0001f44d")
+    msg = add_message(conn, account, "t1", "m2", "inbound", ago(1))
+    decision = triage_message(conn, msg.id, model=StubModel(), dry_run=True)
+    assert decision.trajectory["ctx"]["prior_outbound_in_thread"] == 0
+    assert decision.trajectory["ctx"]["sender_known"] is False
+
+
 def test_later_messages_in_thread_are_not_read(conn, account):
     msg = add_message(conn, account, "t1", "m1", "inbound", ago(10))
     later = add_message(conn, account, "t1", "m2", "outbound", ago(9), body_text="LATER-SECRET")

@@ -18,7 +18,7 @@ def ago(days: float) -> datetime:
     return NOW - timedelta(days=days)
 
 
-def add(conn, account, thread_key, mid, direction, sent_at, peer="alice@example.test"):
+def add(conn, account, thread_key, mid, direction, sent_at, peer="alice@example.test", body=None):
     thread = repo.upsert_thread(
         conn,
         Thread(account_id=account.id, provider_thread_id=thread_key, subject=f"S {thread_key}"),
@@ -33,7 +33,7 @@ def add(conn, account, thread_key, mid, direction, sent_at, peer="alice@example.
             from_email=peer if direction == "inbound" else account.email,
             to_emails=[account.email] if direction == "inbound" else [peer],
             sent_at=sent_at,
-            body_text=mid,
+            body_text=mid if body is None else body,
         ),
     )
 
@@ -182,3 +182,31 @@ def test_concurrent_run_logging_the_same_followup_is_treated_as_already_recorded
     assert len(found) == 1
     assert found[0].already_recorded and found[0].decision is None
     assert count_followups(conn) == 1
+
+
+REACTION = "\U0001f44d\n\nAtif Irshad reacted via Gmail <https://www.google.com/gmail/about/>"
+
+
+def test_a_reaction_is_not_the_users_last_word(conn, account):
+    make_known(conn, "alice@example.test")
+    # alice wrote, the user only reacted: the user did not "speak last".
+    add(conn, account, "t1", "in1", "inbound", ago(12))
+    add(conn, account, "t1", "react", "outbound", ago(10), body=REACTION)
+    assert find_followup_candidates(conn, account.email, silence_days=7, dry_run=True) == []
+
+    # A bare emoji is the same.
+    add(conn, account, "t2", "in2", "inbound", ago(12))
+    add(conn, account, "t2", "emoji", "outbound", ago(10), body="\U0001f44d")
+    assert find_followup_candidates(conn, account.email, silence_days=7, dry_run=True) == []
+
+
+def test_a_reaction_after_the_users_real_last_message_does_not_hide_it(conn, account):
+    make_known(conn, "alice@example.test")
+    add(conn, account, "t1", "in1", "inbound", ago(15))
+    real = add(conn, account, "t1", "out1", "outbound", ago(12), body="Can you send the deck?")
+    add(conn, account, "t1", "react", "outbound", ago(2), body=REACTION)
+
+    found = find_followup_candidates(conn, account.email, silence_days=7, dry_run=True)
+
+    assert [c.message_id for c in found] == [real.id]
+    assert found[0].days_silent == 12

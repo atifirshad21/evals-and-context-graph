@@ -14,7 +14,7 @@ import psycopg.errors
 
 from relay import repo
 from relay.models import TriageMiss
-from relay.triage.context import account_id_for, not_draft_sql
+from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
 
 MISS_WINDOW_DAYS = 14
 
@@ -69,7 +69,8 @@ def detect_misses(conn: psycopg.Connection, account_email: str) -> int:
     the latest inbound message before some outbound message O in the same thread
     and O was sent within 14 days after M. So a later question that O answers
     takes the blame, not the earlier messages it buried. Drafts are not sent mail
-    and never count as O. Idempotent: a message that already has a miss row is
+    and reactions (an emoji, "reacted via Gmail") are not replies, so neither
+    ever counts as O. Idempotent: a message that already has a miss row is
     left alone. Returns the number of new misses.
     """
     account_id = account_id_for(conn, account_email)
@@ -85,6 +86,7 @@ def detect_misses(conn: psycopg.Connection, account_email: str) -> int:
               where o.thread_id = m.thread_id
                 and o.direction = 'outbound'
                 and {not_draft_sql("o")}
+                and {not_reaction_sql("o")}
                 and o.sent_at > m.sent_at
                 and o.sent_at <= m.sent_at + make_interval(days => %(window)s)
                 and not exists (

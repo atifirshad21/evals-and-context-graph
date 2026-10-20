@@ -1,0 +1,46 @@
+# Triage eval log
+
+Real-history evals of the triage workflow. Ground truth is behavioural: a message
+`needs_reply` if the user sent a non-draft, non-reaction reply in the thread within 14
+days, and it is the latest inbound before that reply. Everything else is `no_reply`.
+Only this binary label is trustworthy; ignore-vs-notify has no ground truth.
+
+## 2026-10-19, account atifirshad0710, newest 300 messages
+
+- 98% decided by free rules, 2% by the model (5 messages).
+- Only 2 positives in the sample; both missed. Both were label noise: one reply was a
+  Gmail emoji reaction, the other an acknowledgement of a group FYI.
+- Re-running the model on the same borderline message flipped notify → draft_reply at
+  the same confidence. Led to the `--repeats` stability measurement.
+- Sample was useless for recall: the newest 300 messages are almost all newsletters.
+  Led to `--sample stratified`.
+
+## 2026-10-19, same account, newest 2000 messages
+
+| metric | value |
+|---|---|
+| decided by rules / model | 1895 (95%) / 105 (5%) |
+| needs_reply in sample | 59 |
+| draft_reply precision | 0.72 (40 drafted) |
+| draft_reply recall | 0.49 |
+| missed replies | 30 (9 predicted ignore, 21 notify) |
+
+Breakdown of the misses after the reaction filter landed (23 remained):
+
+| decider | predicted | n | what they were |
+|---|---|---|---|
+| model | notify | 13 | thank-yous, thumbs-up from the other side, "updated my calendar", support-ticket closures. The user replied out of courtesy. Mostly label noise, a few real (a revised offer letter). |
+| rule:automated_sender | ignore | 8 | 7 × BambooHR "Online Interview Request" from a notifications@ address, 1 × booking confirmation. **Real bug**: the rule silently ignores action-bearing automated mail. |
+| rule:calendar | notify | 2 | invites the user accepted by replying. Acceptable. |
+
+Takeaways:
+
+1. The dangerous errors are the silent ones. `ignore` produces no draft and no digest
+   line, so a wrong ignore is invisible. `automated_sender` must not map to `ignore`.
+2. Rules are the cost story: 95% of mail never reaches a model. They must stay free but
+   must only make the *safe* call (notify), never the silent one, unless a category
+   label says promo/social/forums.
+3. Recall against behavioural truth will always look low, because people reply to things
+   that did not strictly need a reply. The number that matters for the product is
+   missed replies that were real asks. Those were the 8 rule misses plus roughly 3 of
+   the model's.
