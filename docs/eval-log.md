@@ -137,3 +137,27 @@ No measurable difference. With the context the agent currently gets, model choic
 not move draft quality; the ceiling is context. The cost implication is direct: run the
 drafter on the cheaper model until the context layer improves, and re-run this replay
 after each context change to see when the stronger model starts to matter.
+
+## 2026-10-20, first live triage run, both accounts, last 7 days
+
+| | atifirshad0710 | atifirshad21 |
+|---|---|---|
+| messages triaged | 430 | 398 |
+| ignore (rules / model) | 315 / 2 | 281 / 1 |
+| notify (rules / model) | 102 / 3 | 99 / 9 |
+| draft_reply (model) | 8 | 8 |
+| draft_followup (silence ≥ 7d) | 22 | 2 |
+| misses caught | 2 | 0 |
+
+Model calls: 31 of 828 messages (3.7%). The 16 draft_reply calls were all real asks
+(interview scheduling, a warm intro, a referral, a recruiter JD, a form to confirm).
+
+Two findings:
+1. **The last silent-ignore path.** A recruiter the user had already emailed sent through
+   a sequencing tool; Gmail labelled it CATEGORY_PROMOTIONS and `rule:promo_label`
+   ignored it. The user replied by hand and `detect_misses` logged it. Fix: bulk-label
+   rules do not fire for known senders (rules v4).
+2. **The notify digest is unreadable at ~200 entries/week**, almost all application
+   receipts from a few automated senders. Fix: rank model-decided and known-sender
+   entries first, collapse receipts into one line per sender, and append the caught
+   misses so the digest is also the error report.
