@@ -44,3 +44,21 @@ Takeaways:
    that did not strictly need a reply. The number that matters for the product is
    missed replies that were real asks. Those were the 8 rule misses plus roughly 3 of
    the model's.
+
+## 2026-10-19, same account, 2000 messages, rules v3 + reaction filter
+
+| metric | v2 | v3 |
+|---|---|---|
+| needs_reply in sample | 59 | 52 (reactions no longer count as replies) |
+| draft_reply precision | 0.72 | 0.73 |
+| draft_reply recall | 0.49 | 0.52 |
+| missed replies | 30 | 25 |
+| of which silently ignored | 9 | **0** |
+| predicted notify | 177 | 643 |
+| decided by rules | 95% | 95% |
+
+The change was not about recall. It was about where the misses land. Every remaining
+miss is a `notify`, which appears in the skipped digest, so a wrong call is visible and
+becomes a `triage_misses` row when the user replies by hand. The price is a notify
+bucket 3.6× larger (automated senders now notify instead of ignore); the digest needs
+ranking before it is pleasant to read. Rules still decide 95% of mail for free.
