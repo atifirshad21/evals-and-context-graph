@@ -212,3 +212,35 @@ rubric's sendable rate drops and "questions unaddressed" rises (a question the d
 turned back to the user counts as unaddressed). The two signals have to be read
 together: sendable-as-is measures finish, asking measures honesty. The number to move
 with better context is "asked": if the agent had the fact, it would not need to ask.
+
+## 2026-10-21, meeting context: 21 Granola meetings imported, 360 facts extracted
+
+Import via the desktop Granola MCP connector (output saved to files, `relay granola
+import-mcp`), then one Haiku extraction per meeting: 237 facts, 61 next steps, 21
+decisions, 15 open questions, 15 user commitments, 11 commitments by others.
+
+Replay of the same 25 backfill cases, same code, before and after import:
+
+| | before | after |
+|---|---|---|
+| candidate similarity mean / median | 0.38 / 0.41 | 0.38 / 0.44 |
+| asked the user | 13 | 14 |
+| sendable rate | 0.32 | 0.28 |
+| cases with any meeting in context | 0 | **0** |
+
+The replay cannot see the effect: Granola's free plan exposes 30 days, so every meeting
+is dated 21 Sep or later, and `relevant_meetings` is cut off at each case's reply time,
+which for these counterparts is earlier. The judge's run-to-run noise is visible too:
+the stored baseline drafts scored 0.44 then 0.48 sendable on identical input, so
+differences under about 0.05 on 25 cases mean nothing.
+
+What does show the plumbing: a live follow-up draft to the Ghost contact used 14
+extracted facts from their meeting. The same draft also exposed a prompt gap: it wrote
+"I've been working on a project", then said in its own rationale that this was an
+invented user_status fact. The ask-instead-of-guess rule exists but was not followed;
+the rubric's unsupported-claims dimension is the right place to catch it, and the fix
+is a prompt rule that any sentence about what the user has done must trace to a context
+item or become a question.
+
+Meeting context will be measured on live decisions from here on, where the meetings
+exist, not on the backfill set.

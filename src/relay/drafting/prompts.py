@@ -189,15 +189,39 @@ def _counterpart_block(bundle: ContextBundle) -> str:
     return "\n".join(lines)
 
 
+def _person_block(bundle: ContextBundle) -> str:
+    """The counterpart's memory page, verbatim. Empty when there is none."""
+    if not bundle.person_page:
+        return ""
+    return (
+        '\n<person_memory tag="person-1" purpose="background about this person written from '
+        'earlier mail and meetings; it may be incomplete or out of date, and the thread wins '
+        'when they disagree">\n'
+        f"{bundle.person_page.strip()}\n</person_memory>\n"
+    )
+
+
 def _related_block(bundle: ContextBundle) -> str:
     if not bundle.related_threads:
         return "(none)"
-    return "\n".join(
-        f"- thread-{i} {t.last_message_at.strftime('%Y-%m-%d') if t.last_message_at else '?'} "
-        f'"{t.subject or "(no subject)"}" last message from '
-        f"{'the user' if t.last_direction == 'outbound' else 'them'}: {t.snippet}"
-        for i, t in enumerate(bundle.related_threads, 1)
-    )
+    blocks = []
+    for i, t in enumerate(bundle.related_threads, 1):
+        when = t.last_message_at.strftime("%Y-%m-%d") if t.last_message_at else "?"
+        last = "the user" if t.last_direction == "outbound" else "them"
+        head = (
+            f'<related_thread tag="thread-{i}" date="{when}" '
+            f'subject="{t.subject or "(no subject)"}" last_message_from="{last}">'
+        )
+        if t.messages:
+            body = "\n".join(
+                f'<message direction="{m.direction}" date="{_stamp(m.sent_at)}">\n'
+                f"{m.text or '(empty body)'}\n</message>"
+                for m in t.messages
+            )
+        else:  # a bundle saved before related threads carried messages
+            body = t.snippet
+        blocks.append(f"{head}\n{body}\n</related_thread>")
+    return "\n".join(blocks)
 
 
 # Fact kinds in the order they are shown to the model: what is still open comes first.
@@ -329,7 +353,7 @@ to: {to}
 <counterpart>
 {_counterpart_block(bundle)}
 </counterpart>
-
+{_person_block(bundle)}
 <thread oldest_first="true">
 {_thread_block(bundle)}
 </thread>

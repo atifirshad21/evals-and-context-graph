@@ -37,6 +37,14 @@ class Account(_Row):
     created_at: datetime | None = None
 
 
+class Person(_Row):
+    name: str | None = None
+    company: str | None = None
+    primary_email: str | None = None
+    raw: dict[str, Any] | None = None  # message / meeting counts from `relay people resolve`
+    created_at: datetime | None = None
+
+
 class Thread(_Row):
     account_id: UUID
     provider_thread_id: str
@@ -139,4 +147,14 @@ class MeetingFact(_Row):
 class TriageMiss(_Row):
     message_id: UUID
     detected_via: MissDetection
+    created_at: datetime | None = None
+
+
+class PersonMemory(_Row):
+    person_id: UUID
+    version: int | None = None  # assigned by the repo: the next version for the person
+    page_md: str
+    sources: dict[str, Any] = {}
+    model: str | None = None
+    prompt_version: str | None = None
     created_at: datetime | None = None

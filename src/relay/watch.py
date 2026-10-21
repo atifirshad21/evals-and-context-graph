@@ -42,6 +42,7 @@ from relay.evals.outcomes import link_outcomes
 from relay.gmail.auth import AuthError
 from relay.gmail.sync import sync_account
 from relay.models import Decision
+from relay.people import memory as people_memory
 from relay.triage.context import not_draft_sql, not_reaction_sql
 from relay.triage.digest import detect_misses
 from relay.triage.followups import find_followup_candidates
@@ -128,6 +129,7 @@ class WatchReport:
     resolved_subjects: list[str] = field(default_factory=list)
     cards_gone: int = 0  # entries whose server thread 404s: closed without a decision
     outcomes_inserted: int = 0
+    people_refreshed: int = 0  # person memory pages written this cycle
     errors: list[str] = field(default_factory=list)
 
     def as_text(self) -> str:
@@ -158,6 +160,8 @@ class WatchReport:
             lines[-1] += f" ({self.already_submitted} already in the inbox)"
         if self.server_reachable is False:
             lines.append("  server: unreachable, submission skipped this cycle")
+        if self.people_refreshed:
+            lines.append(f"  people pages refreshed: {self.people_refreshed}")
         lines.append(f"  outcomes: {self.outcomes_inserted} new")
         for error in self.errors:
             lines.append(f"  ! {error}")
@@ -272,6 +276,7 @@ def run_once(
     state_file: Path | None = None,
     judge_model: JudgeModel | None = None,
     delete_gmail_draft: Callable[..., Any] | None = None,
+    person_model: people_memory.PersonModel | None = None,
 ) -> WatchReport:
     """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
     connection with one reconnect retry; pass a connection (tests) to use it throughout."""
@@ -331,7 +336,10 @@ def run_once(
     _resolve_step(conn, http, server, now, report, state_file or state_path(), judge_model,
                   close_cards=submit, delete_gmail_draft=delete_gmail_draft)  # fmt: skip
 
-    # 3b. submit threads that want a draft
+    # 3b. submit threads that want a draft; first refresh the memory pages of their
+    # counterparts (a Haiku call per stale person, at most PEOPLE_PER_CYCLE)
+    if submit and person_model is not None:
+        _refresh_people(conn, emails, now, report, state_file or state_path(), person_model)
     if submit:
         _submit_candidates(conn, emails, server, http, now, report, state_file or state_path())
 
@@ -387,6 +395,52 @@ def _resolve_step(
         save_state(path, state)
     except OSError as exc:
         report.errors.append(_err("saving watch state", exc))
+
+
+PEOPLE_PER_CYCLE = 5
+
+
+def _refresh_people(
+    conn,
+    emails: list[str],
+    now: datetime,
+    report: WatchReport,
+    path: Path,
+    model: people_memory.PersonModel,
+) -> None:
+    """Refresh stale person pages for the counterparts of the threads about to be submitted.
+
+    Threads already submitted (this process, or inside the 24h window) are left out, so a
+    cycle that submits nothing makes no model call.
+    """
+    try:
+        thread_ids: list[UUID] = []
+        state = load_state(path, now)
+        for email in emails:
+            for c in _step(conn, lambda cn, email=email: list(pending_candidates(cn, email))):
+                key = str(c.thread_id)
+                if key in _SUBMITTED or _recently_submitted(state, key, now):
+                    continue
+                if c.thread_id not in thread_ids:
+                    thread_ids.append(c.thread_id)
+        person_ids = _step(
+            conn,
+            lambda cn: people_memory.stale_counterparts(cn, thread_ids, cap=PEOPLE_PER_CYCLE),
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.errors.append(_err("people", exc))
+        return
+    for person_id in person_ids:
+        try:
+            _step(
+                conn,
+                lambda cn, person_id=person_id: people_memory.refresh_person(
+                    cn, person_id, model=model, now=None
+                ),
+            )
+            report.people_refreshed += 1
+        except Exception as exc:  # noqa: BLE001
+            report.errors.append(_err(f"people refresh {person_id}", exc))
 
 
 def _submit_candidates(

@@ -29,6 +29,8 @@ from relay.models import (
     MeetingFact,
     Message,
     Outcome,
+    Person,
+    PersonMemory,
     Thread,
     TriageDecision,
     TriageMiss,
@@ -352,3 +354,75 @@ def insert_meeting_facts(conn: psycopg.Connection, facts: list[MeetingFact]) -> 
             )
         )
     return out
+
+
+# --- people and person memory -------------------------------------------------
+
+
+def insert_person(conn: psycopg.Connection, person: Person) -> Person:
+    params = person.model_dump(include={"name", "company", "primary_email"})
+    params["raw"] = _jsonb(person.raw)
+    return _one(
+        conn,
+        """
+        insert into people (name, company, primary_email, raw)
+        values (%(name)s, %(company)s, %(primary_email)s, %(raw)s)
+        returning *
+        """,
+        params,
+        Person,
+    )
+
+
+def link_person_email(conn: psycopg.Connection, person_id: UUID, email: str) -> bool:
+    """Map `email` (stored lowercased) to the person. False when it was already mapped."""
+    cur = conn.execute(
+        "insert into person_emails (email, person_id) values (%s, %s) on conflict do nothing",
+        (email.strip().lower(), person_id),
+    )
+    return cur.rowcount == 1
+
+
+def insert_person_memory(conn: psycopg.Connection, page: PersonMemory) -> PersonMemory:
+    """Append the next version of a person's page (1 for the first). A caller may set
+    `created_at` (tests, replays); otherwise the database default applies."""
+    params = page.model_dump(
+        include={"person_id", "page_md", "model", "prompt_version", "created_at"}
+    )
+    params["sources"] = Jsonb(page.sources)
+    return _one(
+        conn,
+        """
+        insert into person_memory (
+            person_id, version, page_md, sources, model, prompt_version, created_at
+        ) values (
+            %(person_id)s,
+            (select coalesce(max(version), 0) + 1 from person_memory
+             where person_id = %(person_id)s),
+            %(page_md)s, %(sources)s, %(model)s, %(prompt_version)s,
+            coalesce(%(created_at)s, clock_timestamp())
+        )
+        returning *
+        """,
+        params,
+        PersonMemory,
+    )
+
+
+def latest_person_memory(
+    conn: psycopg.Connection, person_id: UUID, as_of: datetime | None = None
+) -> PersonMemory | None:
+    """The newest page version of a person, ignoring versions created after `as_of`."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            select * from person_memory
+            where person_id = %(person)s
+              and (%(as_of)s::timestamptz is null or created_at <= %(as_of)s::timestamptz)
+            order by version desc
+            limit 1
+            """,
+            {"person": person_id, "as_of": as_of},
+        )
+        row = cur.fetchone()
+    return PersonMemory(**row) if row else None

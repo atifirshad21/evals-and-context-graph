@@ -21,6 +21,7 @@ EXPECTED_TABLES = {
     "eval_runs",
     "gmail_drafts",
     "meeting_facts",
+    "person_memory",
     "schema_migrations",
 }
 

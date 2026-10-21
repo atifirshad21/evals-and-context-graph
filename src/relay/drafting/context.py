@@ -15,6 +15,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import psycopg
@@ -23,7 +24,9 @@ from pydantic import TypeAdapter
 
 from relay import preferences as prefs_mod
 from relay import repo
+from relay.drafting.quoting import strip_quoted
 from relay.models import DraftKind, Message
+from relay.people.resolve import person_addresses, resolve_person
 from relay.triage.context import is_reaction_body, normalize_email, not_draft_sql, not_reaction_sql
 
 RELATED_THREADS = 5
@@ -39,6 +42,8 @@ PRIOR_DECISIONS = 5
 STYLE_SAMPLES = 5
 SUMMARY_CHARS = 1_500
 STYLE_CHARS = 400
+RELATED_MESSAGES = 3  # messages shown per related thread
+RELATED_MESSAGE_CHARS = 600
 SNIPPET_CHARS = 160
 
 
@@ -60,12 +65,20 @@ class Counterpart:
 
 
 @dataclass
+class RelatedMessage:
+    direction: str | None
+    sent_at: datetime | None
+    text: str  # the author's own words (quoted history stripped), RELATED_MESSAGE_CHARS at most
+
+
+@dataclass
 class RelatedThread:
     thread_id: UUID
     subject: str | None
     last_message_at: datetime | None
     last_direction: str | None
     snippet: str
+    messages: list[RelatedMessage] = field(default_factory=list)  # oldest first, last 3
 
 
 @dataclass
@@ -121,6 +134,8 @@ class ContextBundle:
     style_samples: list[StyleSample] = field(default_factory=list)
     preferences: list[prefs_mod.Preference] = field(default_factory=list)
     as_of: datetime | None = None
+    person_page: str | None = None  # the counterpart's memory page as of `as_of`
+    person_memory_version: int | None = None
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -133,8 +148,9 @@ class ContextBundle:
 
     # --- ids for the trajectory -------------------------------------------
 
-    def trajectory(self) -> dict[str, list[str]]:
-        """Ids read; `meeting_facts` lists "meeting id:fact count" for each meeting."""
+    def trajectory(self) -> dict[str, Any]:
+        """Ids read; `meeting_facts` lists "meeting id:fact count" for each meeting;
+        `person_memory_version` is the counterpart's page version used (None: no page)."""
         return {
             "messages_read": [str(m.id) for m in self.messages],
             "related_threads": [str(t.thread_id) for t in self.related_threads],
@@ -143,6 +159,7 @@ class ContextBundle:
             "decisions": [str(d.decision_id) for d in self.decisions],
             "style_samples": [str(s.message_id) for s in self.style_samples],
             "preferences": [str(p.decision_id) for p in self.preferences],
+            "person_memory_version": self.person_memory_version,
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -180,6 +197,10 @@ class ContextBundle:
     def items(self) -> list[tuple[str, str]]:
         """(tag, one-line description) for every context item, in prompt order."""
         out: list[tuple[str, str]] = []
+        if self.person_page:
+            out.append(
+                ("person-1", f"memory page about {self.counterpart.name or 'the counterpart'}")
+            )
         for i, m in enumerate(self.messages, 1):
             who = "user" if m.direction == "outbound" else (m.from_email or "unknown")
             text = one_line(m.snippet or m.body_text, 80)
@@ -216,6 +237,16 @@ def _involves_sql(alias: str) -> str:
         f"select 1 from unnest(coalesce({alias}.to_emails, '{{}}') "
         f"|| coalesce({alias}.cc_emails, '{{}}')) as t(raw_addr) "
         f"where {_addr_expr('t.raw_addr')} = %(addr)s))"
+    )
+
+
+def _involves_any_sql(alias: str) -> str:
+    """Predicate: the message is from, to or cc any address in the list bound as %(addrs)s."""
+    return (
+        f"({_addr_expr(alias + '.from_email')} = any(%(addrs)s) or exists ("
+        f"select 1 from unnest(coalesce({alias}.to_emails, '{{}}') "
+        f"|| coalesce({alias}.cc_emails, '{{}}')) as t(raw_addr) "
+        f"where {_addr_expr('t.raw_addr')} = any(%(addrs)s)))"
     )
 
 
@@ -264,24 +295,18 @@ def _pick_counterpart(messages: list[Message], user_emails: set[str]) -> str | N
 def _resolve_counterpart(conn: psycopg.Connection, email: str | None) -> Counterpart:
     if not email:
         return Counterpart(email=None)
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            select p.id, p.name, p.company
-            from person_emails pe join people p on p.id = pe.person_id
-            where pe.email = %s
-            """,
-            (email,),
-        )
-        row = cur.fetchone()
-    if row is None:
+    person = resolve_person(conn, email)
+    if person is None:
         return Counterpart(email=email)
-    return Counterpart(email=email, person_id=row["id"], name=row["name"], company=row["company"])
+    return Counterpart(email=email, person_id=person.id, name=person.name, company=person.company)
 
 
 def _related_threads(
-    conn: psycopg.Connection, thread_id: UUID, addr: str, as_of: datetime | None
+    conn: psycopg.Connection, thread_id: UUID, addr: str | list[str], as_of: datetime | None
 ) -> list[RelatedThread]:
+    """Up to RELATED_THREADS other threads involving the counterpart (any of their addresses),
+    newest first, each with its last RELATED_MESSAGES real messages."""
+    addrs = [addr] if isinstance(addr, str) else list(addr)
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""
@@ -297,23 +322,46 @@ def _related_threads(
             where t.id <> %(thread)s
               and exists (
                   select 1 from messages m2
-                  where m2.thread_id = t.id and {_real_mail_sql("m2")} and {_involves_sql("m2")}
+                  where m2.thread_id = t.id and {_real_mail_sql("m2")}
+                    and {_involves_any_sql("m2")}
               )
             order by lm.sent_at desc nulls last, t.id
             limit {RELATED_THREADS}
             """,
-            {"thread": thread_id, "addr": addr, "as_of": as_of},
+            {"thread": thread_id, "addrs": addrs, "as_of": as_of},
         )
-        return [
-            RelatedThread(
-                thread_id=r["id"],
-                subject=r["subject"],
-                last_message_at=r["sent_at"],
-                last_direction=r["direction"],
-                snippet=one_line(r["snippet"] or r["body_text"]),
+        found = cur.fetchall()
+        out: list[RelatedThread] = []
+        for r in found:
+            cur.execute(
+                f"""
+                select m.direction, m.sent_at, m.body_text, m.snippet
+                from messages m
+                where m.thread_id = %(thread)s and {_real_mail_sql("m")}
+                order by m.sent_at desc nulls last, m.id desc
+                limit {RELATED_MESSAGES}
+                """,
+                {"thread": r["id"], "as_of": as_of},
             )
-            for r in cur.fetchall()
-        ]
+            recent = [
+                RelatedMessage(
+                    direction=m["direction"],
+                    sent_at=m["sent_at"],
+                    text=strip_quoted(m["body_text"] or m["snippet"] or "")[:RELATED_MESSAGE_CHARS],
+                )
+                for m in reversed(cur.fetchall())
+            ]
+            out.append(
+                RelatedThread(
+                    thread_id=r["id"],
+                    subject=r["subject"],
+                    last_message_at=r["sent_at"],
+                    last_direction=r["direction"],
+                    snippet=one_line(r["snippet"] or r["body_text"]),
+                    messages=recent,
+                )
+            )
+        return out
 
 
 _STOPWORDS = frozenset(
@@ -447,15 +495,7 @@ def _meeting_facts(
 
 def _counterpart_addresses(conn: psycopg.Connection, counterpart: Counterpart) -> list[str]:
     """The counterpart's address plus any other addresses of the same person."""
-    if not counterpart.email:
-        return []
-    addrs = {counterpart.email}
-    if counterpart.person_id is not None:
-        rows = conn.execute(
-            "select email from person_emails where person_id = %s", (counterpart.person_id,)
-        ).fetchall()
-        addrs.update(r[0] for r in rows)
-    return sorted(addrs)
+    return person_addresses(conn, counterpart.email)
 
 
 def _prior_decisions(
@@ -544,6 +584,12 @@ def gather(
     messages = _thread_messages(conn, thread_id, as_of)
     counterpart = _resolve_counterpart(conn, _pick_counterpart(messages, set(user_emails)))
     addr = counterpart.email
+    addresses = _counterpart_addresses(conn, counterpart)
+    page = (
+        repo.latest_person_memory(conn, counterpart.person_id, as_of)
+        if counterpart.person_id is not None
+        else None
+    )
     return ContextBundle(
         thread_id=thread_id,
         provider_thread_id=thread["provider_thread_id"],
@@ -554,10 +600,10 @@ def gather(
         user_emails=user_emails,
         messages=messages,
         counterpart=counterpart,
-        related_threads=_related_threads(conn, thread_id, addr, as_of) if addr else [],
+        related_threads=_related_threads(conn, thread_id, addresses, as_of) if addr else [],
         meetings=relevant_meetings(
             conn,
-            counterpart_emails=_counterpart_addresses(conn, counterpart),
+            counterpart_emails=addresses,
             subject=thread["subject"],
             latest_inbound_text=_latest_inbound_text(messages),
             as_of=as_of,
@@ -568,4 +614,6 @@ def gather(
         style_samples=_style_samples(conn, as_of),
         preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),
         as_of=as_of,
+        person_page=page.page_md if page else None,
+        person_memory_version=page.version if page else None,
     )
