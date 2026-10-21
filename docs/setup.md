@@ -70,7 +70,19 @@ This starts an embedded Postgres with its data in `~/.relay-pgdata` (outside the
 
 ## Keeping it running (live mode)
 
-Two processes, each in its own terminal tab, both from the project folder:
+Preferred: install the two launchd agents once. They start at login and restart if they
+exit, so a sleeping Mac only pauses them.
+
+```bash
+scripts/install-launchd.sh
+```
+
+Logs land in `~/Library/Logs/relay/` (`watch.log`, `server.log`, plus `.err.log` files).
+`scripts/install-launchd.sh --uninstall` removes them. Rerun the installer after moving
+the project folder. While the agents are installed, do not also run the two commands
+below by hand, or two loops will compete.
+
+Manual alternative: two processes, each in its own terminal tab, both from the project folder:
 
 ```bash
 uv run langgraph dev --no-browser --port 2024
