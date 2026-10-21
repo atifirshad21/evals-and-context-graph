@@ -244,3 +244,26 @@ item or become a question.
 
 Meeting context will be measured on live decisions from here on, where the meetings
 exist, not on the backfill set.
+
+## 2026-10-21, people resolution and per-person memory
+
+`relay people resolve` over both mailboxes and the Granola participant lists:
+
+| | count |
+|---|---|
+| addresses considered | 1,401 |
+| automated senders skipped | 206 |
+| cold (never written to, never met) skipped | 1,059 |
+| people created | 133 (3 cross-mailbox merges) |
+
+The restriction to "written to or met" is deliberate: `is_known_sender` treats any
+person record as known, and several triage rules stand down for known senders, so a
+person record for every cold sender would have widened those rules silently.
+
+`relay people refresh` wrote a first memory page for the 60 most active counterparts,
+one Haiku call each. Spot check of the page for the Ghost contact: correct timeline of
+the screening, the interview, the "chose another candidate, stay in touch" message and
+the later advice; two open items with dates and sources; the user's greeting, sign-off,
+median length (65 words) and register. Nothing invented. The page is now injected into
+the drafter payload with `as_of` respected, and refreshed by the loop when new mail or a
+meeting involving that person arrives.
