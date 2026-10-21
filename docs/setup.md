@@ -101,3 +101,23 @@ Things that stop it:
 
 To check what it did, read the loop's output, or run `relay triage digest --days 1`
 and `relay evals summary`.
+
+## Eval dashboard
+
+One page of aggregates read from Supabase: totals, triage volume and eval history
+(precision/recall per rules version), drafting decisions and accept rate, prediction
+accuracy, the context-gap split, replay results and outcomes. No message content,
+names or addresses appear on it, so it is safe to screenshot.
+
+```bash
+uv run relay dashboard build --out reports/dashboard.html
+```
+
+```bash
+uv run relay dashboard serve --port 8765
+```
+
+The first writes a static file (git-ignored under `reports/`). The second serves it at
+http://localhost:8765 and rebuilds on every refresh. Every `relay triage eval` and
+`relay evals replay` run records a row in `eval_runs`, which is where the history
+sections come from; pass `--no-record` to skip.

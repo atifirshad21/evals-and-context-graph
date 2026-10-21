@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 
 from relay import db
+from relay.dashboard import store
 from relay.evals import outcomes, scoring
 from relay.evals import replay as replay_mod
 
@@ -64,12 +65,18 @@ def replay_cmd(
     out: Annotated[
         Path | None, typer.Option("--out", help="Also write the report as JSON here.")
     ] = None,
+    no_record: bool = typer.Option(
+        False,
+        "--no-record",
+        help="Do not save the aggregate result as an eval_runs row (the dashboard reads those).",
+    ),
 ) -> None:
     """Redraft past decisions with a candidate prompt/model and compare to the human's text.
 
     Calls the draft model once per case, plus the judge for each draft that is not
     near-identical to the human's text. Both cost credits; start with a small --limit.
-    Nothing is written to the decision log.
+    Nothing is written to the decision log; the aggregate result is saved to eval_runs
+    unless --no-record.
     """
     if effort is not None and effort not in EFFORTS:
         raise typer.BadParameter(f"must be one of {', '.join(EFFORTS)}", param_hint="--effort")
@@ -88,6 +95,25 @@ def replay_cmd(
         report = replay_mod.replay(
             conn, candidate=candidate, account_email=email, limit=limit, source=source
         )
+        if not no_record:
+            store.insert_eval_run(
+                conn,
+                "replay",
+                prompt_version,
+                email,
+                {"model": report.draft_model, "effort": effort, "source": source, "limit": limit},
+                {
+                    "n": report.n,
+                    "baseline_mean": report.baseline_mean,
+                    "candidate_mean": report.candidate_mean,
+                    "baseline_median": report.baseline_median,
+                    "candidate_median": report.candidate_median,
+                    "improved": report.improved,
+                    "regressed": report.regressed,
+                    "unchanged": report.unchanged,
+                    "asked": report.asked,
+                },
+            )
     typer.echo(report.as_text())
     if out is not None:
         typer.echo(f"report written to {report.write_json(out)}")

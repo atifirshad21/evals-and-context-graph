@@ -5,7 +5,11 @@ from __future__ import annotations
 import typer
 
 from relay import db
+from relay.dashboard import store
 from relay.triage import backfill, digest, followups, graph
+from relay.triage.model import TRIAGE_MODEL
+from relay.triage.prompts import PROMPT_VERSION
+from relay.triage.rules import RULES_VERSION
 
 app = typer.Typer(help="Triage: decide ignore / notify / draft reply / draft follow-up.")
 
@@ -83,8 +87,14 @@ def eval_cmd(
         help="recent = the newest N messages. stratified = up to N/2 messages the user "
         "replied to plus the rest not replied to, so recall has positives to measure.",
     ),
+    no_record: bool = typer.Option(
+        False,
+        "--no-record",
+        help="Do not save the result as an eval_runs row (the dashboard reads those).",
+    ),
 ) -> None:
-    """Score triage against history (nothing is logged). Messages the rules do not
+    """Score triage against history (no triage decisions are logged; the result is saved
+    to eval_runs unless --no-record). Messages the rules do not
     decide are sent to the model, which costs API credits (use --rules-only to avoid it)."""
     if sample not in backfill.SAMPLES:
         raise typer.BadParameter(f"--sample must be one of: {', '.join(backfill.SAMPLES)}")
@@ -104,7 +114,43 @@ def eval_cmd(
             repeats=repeats,
             sample=sample,
         )
+        if not no_record:
+            store.insert_eval_run(
+                conn,
+                "triage_eval",
+                f"{RULES_VERSION}+{PROMPT_VERSION}",
+                email,
+                {
+                    "limit": limit,
+                    "sample": sample,
+                    "rules_version": RULES_VERSION,
+                    "prompt_version": PROMPT_VERSION,
+                    "model": None if rules_only else TRIAGE_MODEL,
+                    "rules_only": rules_only,
+                    "model_only": model_only,
+                    "repeats": repeats,
+                },
+                _eval_metrics(report),
+            )
     typer.echo(report.as_text())
+
+
+def _eval_metrics(report: backfill.EvalReport) -> dict:
+    """Aggregates of an eval report for eval_runs.metrics: counts and rates, no message text."""
+    needs = sum(report.matrix.get(backfill.NEEDS_REPLY, {}).values())
+    no_reply = sum(report.matrix.get(backfill.NO_REPLY, {}).values())
+    return {
+        "precision": report.precision,
+        "recall": report.recall,
+        "drafted": report.true_positives + report.false_positives,
+        "needs_reply": needs,
+        "no_reply": no_reply,
+        "missed": report.missed_replies,
+        "missed_by_label": report.missed_replies_by_label(),
+        "rules_share": report.rule_share,
+        "model_share": report.model_share,
+        "labels": report.predicted_counts(),
+    }
 
 
 @app.command("digest")

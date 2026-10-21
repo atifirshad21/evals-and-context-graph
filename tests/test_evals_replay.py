@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from relay import repo
+from relay.db import run_migrations_on
 from relay.drafting import context as ctx
 from relay.drafting.backfill import similarity
 from relay.drafting.model import DraftModelError
@@ -473,7 +474,8 @@ def test_write_json_round_trips(conn, me, tmp_path):
 @pytest.fixture
 def cli_env(fresh_db, monkeypatch):
     """The CLI against the test database with `replay` replaced; returns the call log."""
-    _, url = fresh_db
+    conn, url = fresh_db
+    run_migrations_on(conn)  # the command records its result in eval_runs
     calls: list[dict] = []
     case = CaseResult(
         decision_id=_uuid(1), draft_id=_uuid(2), thread_id=_uuid(3), subject="Budget review",

@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "triage_misses",
     "gap_labels",
     "feedback_labels",
+    "eval_runs",
     "schema_migrations",
 }
 

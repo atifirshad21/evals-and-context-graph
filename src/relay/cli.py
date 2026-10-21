@@ -6,6 +6,7 @@ import typer
 from psycopg import sql
 
 from relay import db
+from relay.dashboard.cli import app as dashboard_app
 from relay.drafting.cli import app as draft_app
 from relay.evals.cli import app as evals_app
 from relay.gmail.cli import app as gmail_app
@@ -19,6 +20,7 @@ app.add_typer(triage_app, name="triage", help="Triage inbound mail, detect silen
 app.add_typer(granola_app, name="granola", help="Import Granola meeting notes.")
 app.add_typer(draft_app, name="draft", help="Draft replies and follow-ups with human review.")
 app.add_typer(evals_app, name="evals", help="Link decisions to outcomes and score them.")
+app.add_typer(dashboard_app, name="dashboard", help="Build or serve the eval dashboard.")
 app.add_typer(
     watch_app,
     name="watch",
