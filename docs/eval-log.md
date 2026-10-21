@@ -186,3 +186,29 @@ Recall against that truth will plateau below 1.0 by design.
 
 Stratified sampling matters: the newest-N sample is 95% rules; the stratified sample
 is 75% rules because it is half real conversations. Quote the sample with the number.
+
+## 2026-10-21, rubric judge introduced; replay baseline before meeting context
+
+A rubric judge (Haiku, `rubric-v1`) now scores every draft on its own terms: every
+question in the trigger addressed; no claim the context does not support; no commitment
+the context does not back; length within the band the user uses with that counterpart;
+and a sendable-as-is verdict. Difflib similarity stays as a tiebreaker.
+
+Replay, 25 backfill cases, stored v1 drafts vs the current v3 drafter, same code, no
+meeting context yet (1 meeting in the database):
+
+| | stored v1 drafts | v3 drafter |
+|---|---|---|
+| similarity mean / median | 0.36 / 0.39 | 0.38 / 0.41 |
+| drafts that asked the user | 0 | 13 |
+| sendable rate | 0.44 | 0.32 |
+| mean rubric score | 0.73 | 0.72 |
+| unsupported commitments | 8 | 5 |
+| questions unaddressed | 13 | 16 |
+
+Reading: v3 asks instead of guessing, which is what the gap analysis called for, and
+unsupported commitments fell. But a draft with a placeholder is not sendable, so the
+rubric's sendable rate drops and "questions unaddressed" rises (a question the drafter
+turned back to the user counts as unaddressed). The two signals have to be read
+together: sendable-as-is measures finish, asking measures honesty. The number to move
+with better context is "asked": if the agent had the fact, it would not need to ask.
