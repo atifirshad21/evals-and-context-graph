@@ -64,6 +64,38 @@ zero times; it predicted "rewrite" seven times and was right every time.
 3. The retrievable third is the roadmap, in order: earlier threads, then attachments and
    links, then meeting notes once there are enough of them to matter.
 
+## What the context layer looks like now
+
+The gap report said two-thirds of missing context was knowledge only I have, and a
+third was retrievable. Both halves got a build:
+
+- **Meeting facts.** Granola notes are imported and each meeting is distilled into
+  typed facts: decisions, commitments by me, commitments by them, open questions, next
+  steps. The drafter gets the meetings ranked by counterpart and topic, as facts, not a
+  truncated summary. 21 meetings, 360 facts on day one.
+- **A memory page per person.** Counterparts are resolved across both mailboxes and
+  meeting attendee lists, restricted to people I have written to or met so cold senders
+  never become "known". Each active person gets a model-written page: who they are, the
+  relationship timeline, open items with dates and sources, and how I write to them.
+  Pages are versioned, append-only, refreshed when new mail or a meeting arrives, and
+  injected into the draft with the as-of date respected so replays stay honest.
+- **Exemplars instead of generic style samples.** The drafter sees my past mail to this
+  person, my replies to similar inbound mail, and before/after pairs from the backfill.
+  The voice rules moved out of the prompt into a versioned style profile document.
+- **Learned style rules.** A job reads my style edits, derives concrete rules with
+  evidence (which decisions), proposes a new profile version, and keeps it only if a
+  replay shows similarity and the rubric did not get worse.
+- **A rubric judge** scores every draft on its own terms: questions addressed, claims
+  and commitments traceable to context, length in my usual band with that person, and a
+  sendable-as-is verdict. Difflib similarity to what I actually sent is the tiebreaker.
+
+Each step was replayed on the same 25 past decisions. The movement per step is inside
+the judge's noise, but the direction held: unsupported commitments fell from 8 to 5,
+unsupported claims from 6 to 4, and the drafts that had what they needed read closer to
+what I sent. The sendable rate is held down by one thing on purpose: the drafter asks
+when it lacks a fact only I have. The next gain is supplying those facts from meetings
+and person pages on live threads, which the backfill set cannot show.
+
 ## Why this is relevant to Ghost
 
 Your eval question per workflow is "did the agent complete the job: yes, no, or needs
