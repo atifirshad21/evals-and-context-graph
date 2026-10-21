@@ -35,15 +35,34 @@ $(printf "$args")  </array>
 PLIST
 }
 
-for label in ai.relay.server ai.relay.watch; do
+load() {  # bootout can take a moment to finish; retry the bootstrap
+  for i in 1 2 3 4 5 6 7 8; do
+    launchctl bootstrap "gui/$UID_" "$AGENTS/$1.plist" 2>/dev/null && { echo "loaded $1"; return; }
+    sleep 2
+  done
+  echo "could not load $1" >&2; exit 1
+}
+for label in ai.relay.server ai.relay.watch ai.relay.awake; do
   launchctl bootout "gui/$UID_/$label" 2>/dev/null || true
 done
 if [[ "$1" == "--uninstall" ]]; then
-  rm -f "$AGENTS/ai.relay.server.plist" "$AGENTS/ai.relay.watch.plist"; echo "uninstalled"; exit 0
+  rm -f "$AGENTS/ai.relay.server.plist" "$AGENTS/ai.relay.watch.plist" "$AGENTS/ai.relay.awake.plist"; echo "uninstalled"; exit 0
 fi
 plist ai.relay.server server run langgraph dev --no-browser --port 2024 > "$AGENTS/ai.relay.server.plist"
 plist ai.relay.watch  watch  run relay watch loop --interval 1    > "$AGENTS/ai.relay.watch.plist"
-launchctl bootstrap "gui/$UID_" "$AGENTS/ai.relay.server.plist"
-launchctl bootstrap "gui/$UID_" "$AGENTS/ai.relay.watch.plist"
+load ai.relay.server
+load ai.relay.watch
+# Keep the Mac from idle-sleeping while on mains power (a closed lid still sleeps).
+cat > "$AGENTS/ai.relay.awake.plist" <<AWAKE
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>ai.relay.awake</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-i</string><string>-s</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+AWAKE
+load ai.relay.awake
 echo "installed; logs in $LOGS"
 launchctl list | grep ai.relay
