@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from relay import repo
 from relay.drafting.judge import EditVerdict
 from relay.drafting.prompts import DraftOutput
+from relay.drafting.rubric import RubricError, RubricVerdict
 from relay.models import Account, Decision, Draft, Meeting, Message, Thread
 
 T0 = datetime(2026, 9, 1, 9, 0, tzinfo=UTC)
@@ -52,6 +53,43 @@ class StubJudge:
     def invoke(self, payload):
         self.calls.append(payload)
         return self.verdict
+
+
+def rubric_verdict(**kw) -> RubricVerdict:
+    """A passing verdict; override fields to fail dimensions."""
+    base = {
+        "questions_addressed": True,
+        "unanswered_questions": [],
+        "unsupported_claims": [],
+        "unsupported_commitments": [],
+        "length_ok": True,
+        "sendable": True,
+        "reason": "Fine to send.",
+    }
+    return RubricVerdict(**{**base, **kw})
+
+
+class StubRubric:
+    """Rubric stub. `verdict_for(payload)` picks the verdict (default: passing); it may
+    return an Exception to raise. Payloads are kept for inspection."""
+
+    model_name = "stub-rubric"
+
+    def __init__(self, verdict_for=None):
+        self.verdict_for = verdict_for or (lambda _p: rubric_verdict())
+        self.calls: list = []
+
+    def invoke(self, payload):
+        self.calls.append(payload)
+        out = self.verdict_for(payload)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+class FailingRubric(StubRubric):
+    def __init__(self):
+        super().__init__(lambda _p: RubricError("rubric down"))
 
 
 class StubGmail:

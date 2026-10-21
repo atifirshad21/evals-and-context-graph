@@ -9,8 +9,13 @@ are measured identically.
 
 Replays are experiments, not decisions: nothing is written to the event tables.
 
+Each case also gets a rubric verdict (`drafting.rubric`) on BOTH the stored baseline draft
+and the candidate, from the same context and length band, so they are compared on whether
+they could be sent, not only on how close the wording is to the human's text.
+
 Cost: one draft-model call per case, plus one judge call for each candidate draft that is
-not already near-identical to the human's text. Nothing here talks to Gmail.
+not already near-identical to the human's text, plus two rubric calls (Haiku) per case. Nothing here
+talks to Gmail.
 """
 
 from __future__ import annotations
@@ -39,6 +44,16 @@ from relay.drafting.model import (
     DraftModelError,
 )
 from relay.drafting.prompts import build_payload
+from relay.drafting.rubric import (
+    DIMENSIONS,
+    RubricError,
+    RubricModel,
+    RubricVerdict,
+    band_for,
+    judge_draft,
+    rubric_record,
+    trigger_text,
+)
 from relay.triage.context import account_id_for
 
 log = logging.getLogger(__name__)
@@ -82,6 +97,8 @@ class CaseResult:
     as_of: datetime
     candidate_questions: list[str] = field(default_factory=list)  # asked by the candidate draft
     baseline_questions: list[str] = field(default_factory=list)  # trajectory.questions, if any
+    baseline_rubric: dict[str, Any] | None = None  # rubric record; None when off or errored
+    candidate_rubric: dict[str, Any] | None = None
 
     @property
     def delta(self) -> float:
@@ -96,6 +113,8 @@ class ReplayReport:
     cases: list[CaseResult] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)  # {decision_id, reason}
     errors: list[dict[str, str]] = field(default_factory=list)  # {decision_id, error}
+    # {decision_id, side, error}: the case stays in the stats, only that rubric is missing
+    rubric_errors: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def n(self) -> int:
@@ -162,6 +181,69 @@ class ReplayReport:
     def baseline_mean_not_asked(self) -> float | None:
         return self._mean([c.baseline_similarity for c in self.cases if not c.baseline_questions])
 
+    # --- rubric -------------------------------------------------------------------------
+
+    def _rubrics(self, side: str) -> list[dict[str, Any]]:
+        found = (getattr(c, f"{side}_rubric") for c in self.cases)
+        return [r for r in found if r is not None]
+
+    def _sendable_rate(self, side: str) -> float | None:
+        rubrics = self._rubrics(side)
+        return sum(1 for r in rubrics if r["sendable"]) / len(rubrics) if rubrics else None
+
+    def _rubric_mean(self, side: str) -> float | None:
+        return self._mean([r["score"] for r in self._rubrics(side)])
+
+    @property
+    def baseline_sendable_rate(self) -> float | None:
+        return self._sendable_rate("baseline")
+
+    @property
+    def candidate_sendable_rate(self) -> float | None:
+        return self._sendable_rate("candidate")
+
+    @property
+    def baseline_rubric_mean(self) -> float | None:
+        return self._rubric_mean("baseline")
+
+    @property
+    def candidate_rubric_mean(self) -> float | None:
+        return self._rubric_mean("candidate")
+
+    @property
+    def rubric_shifts(self) -> dict[str, dict[str, int]]:
+        """Per rubric dimension, over cases judged on both sides: drafts failing it at the
+        baseline and candidate, how many the candidate fixed and how many it broke.
+        Empty when no case has both verdicts."""
+        both = [
+            (c.baseline_rubric, c.candidate_rubric)
+            for c in self.cases
+            if c.baseline_rubric is not None and c.candidate_rubric is not None
+        ]
+        if not both:
+            return {}
+        table: dict[str, dict[str, int]] = {}
+        for dim in (*DIMENSIONS, "unsendable"):
+
+            def failed(r: dict[str, Any], dim: str = dim) -> bool:
+                return not r["sendable"] if dim == "unsendable" else dim in r["failed"]
+
+            table[dim] = {
+                "baseline_failed": sum(failed(b) for b, _ in both),
+                "candidate_failed": sum(failed(c) for _, c in both),
+                "fixed": sum(failed(b) and not failed(c) for b, c in both),
+                "broke": sum(failed(c) and not failed(b) for b, c in both),
+            }
+        return table
+
+    def rubric_metrics(self) -> dict[str, float | None]:
+        return {
+            "baseline_sendable_rate": self.baseline_sendable_rate,
+            "candidate_sendable_rate": self.candidate_sendable_rate,
+            "baseline_rubric_mean": self.baseline_rubric_mean,
+            "candidate_rubric_mean": self.candidate_rubric_mean,
+        }
+
     @property
     def trajectory_mismatches(self) -> int:
         return sum(1 for c in self.cases if c.trajectory_mismatch)
@@ -204,11 +286,15 @@ class ReplayReport:
                 "baseline_mean_not_asked": self.baseline_mean_not_asked,
                 "skipped": len(self.skipped),
                 "errors": len(self.errors),
+                "rubric_errors": len(self.rubric_errors),
+                **self.rubric_metrics(),
+                "rubric_shifts": self.rubric_shifts,
                 "category_shifts": self.category_shifts,
             },
             "cases": [{**asdict(c), "delta": c.delta} for c in self.cases],
             "skipped": self.skipped,
             "errors": self.errors,
+            "rubric_errors": self.rubric_errors,
         }
 
     def write_json(self, path: Path | str) -> Path:
@@ -242,6 +328,7 @@ class ReplayReport:
             f"{num(self.candidate_mean_asked):>9}",
             f"  mean, not asked                {num(self.baseline_mean_not_asked):>8}  "
             f"{num(self.candidate_mean_not_asked):>9}",
+            *self._rubric_lines(num),
             "",
             f"improved (delta > +{DELTA_THRESHOLD}): {self.improved}",
             f"regressed (delta < -{DELTA_THRESHOLD}): {self.regressed}",
@@ -269,7 +356,34 @@ class ReplayReport:
             )
         for item in self.errors:
             lines.append(f"error on decision {item['decision_id'][:8]}: {item['error']}")
+        for item in self.rubric_errors:
+            lines.append(
+                f"rubric error ({item['side']}) on decision {item['decision_id'][:8]}: "
+                f"{item['error']}"
+            )
         return "\n".join(lines)
+
+    def _rubric_lines(self, num: Any) -> list[str]:
+        if not self._rubrics("baseline") and not self._rubrics("candidate"):
+            return []
+        lines = [
+            "",
+            "rubric (judged on its own terms)  baseline  candidate",
+            f"  sendable rate                  {num(self.baseline_sendable_rate):>8}  "
+            f"{num(self.candidate_sendable_rate):>9}",
+            f"  mean score                     {num(self.baseline_rubric_mean):>8}  "
+            f"{num(self.candidate_rubric_mean):>9}",
+        ]
+        shifts = self.rubric_shifts
+        if shifts:
+            lines.append("  failures by dimension (cases judged on both sides)")
+            lines.append(f"    {'':<12} {'baseline':>8} {'candidate':>9} {'fixed':>6} {'broke':>6}")
+            for dim, row in shifts.items():
+                lines.append(
+                    f"    {dim:<12} {row['baseline_failed']:>8} {row['candidate_failed']:>9} "
+                    f"{row['fixed']:>6} {row['broke']:>6}"
+                )
+        return lines
 
 
 # --- case selection -----------------------------------------------------------------------
@@ -366,6 +480,28 @@ def _baseline_category(row: dict[str, Any]) -> str | None:
     return row["edit_category"]
 
 
+def _rubric(
+    report: ReplayReport,
+    decision_id: str,
+    side: str,
+    body: str,
+    trigger: str,
+    bundle: ctx.ContextBundle,
+    band: tuple[float, float] | None,
+    model: RubricModel,
+) -> dict[str, Any] | None:
+    """The rubric record for one draft, or None after logging a `rubric_errors` entry."""
+    try:
+        verdict: RubricVerdict = judge_draft(
+            trigger_text=trigger, draft_body=body, bundle=bundle, band=band, model=model
+        )
+    except RubricError as exc:
+        log.warning("replay: rubric error (%s) on decision %s: %s", side, decision_id, exc)
+        report.rubric_errors.append({"decision_id": decision_id, "side": side, "error": str(exc)})
+        return None
+    return rubric_record(verdict, model_name(model), band)
+
+
 # --- the replay ---------------------------------------------------------------------------
 
 
@@ -380,6 +516,7 @@ def replay(
     source: str | None = None,
     draft_model: DraftModel | None = None,
     judge_model: JudgeModel | None = None,
+    rubric_model: RubricModel | None = None,
     now: datetime | None = None,
 ) -> ReplayReport:
     """Redraft up to `limit` past decisions with `candidate` and compare with the baseline.
@@ -387,7 +524,9 @@ def replay(
     `draft_model` / `judge_model` replace the real models (tests inject stubs); when a draft
     model is injected, `candidate.model_name` and `candidate.effort` are not applied to it.
     A model error on a case is recorded in `errors` and the case is left out of the stats.
-    Nothing is written to the database.
+    `rubric_model` judges the baseline and the candidate draft of every case (same context,
+    same length band); `None` skips the rubric. A rubric error goes to `rubric_errors` and
+    only that verdict is missing; the case stays in the stats. Nothing is written to the database.
     """
     if draft_model is None:
         real = AnthropicDraftModel(candidate.model_name or DRAFT_MODEL)
@@ -438,6 +577,18 @@ def replay(
             report.errors.append({"decision_id": decision_id, "error": str(exc)})
             continue
 
+        baseline_rubric = candidate_rubric = None
+        if rubric_model is not None:
+            band = band_for(conn, bundle)
+            trigger = trigger_text(bundle, row["kind"])
+            baseline_rubric = _rubric(
+                report, decision_id, "baseline", row["draft_body"], trigger, bundle, band,
+                rubric_model,
+            )  # fmt: skip
+            candidate_rubric = _rubric(
+                report, decision_id, "candidate", out.body, trigger, bundle, band, rubric_model
+            )
+
         stored = _stored_trajectory(row["trajectory"])
         replayed = bundle.trajectory()
         report.cases.append(
@@ -460,6 +611,8 @@ def replay(
                 as_of=as_of,
                 candidate_questions=list(out.questions),
                 baseline_questions=_stored_questions(row["trajectory"]),
+                baseline_rubric=baseline_rubric,
+                candidate_rubric=candidate_rubric,
             )
         )
     return report

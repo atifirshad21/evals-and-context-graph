@@ -171,6 +171,8 @@ def test_replay_records_one_row(replay_env):
     assert set(stats) == {
         "n", "baseline_mean", "candidate_mean", "baseline_median", "candidate_median",
         "improved", "regressed", "unchanged", "asked",
+        "baseline_sendable_rate", "candidate_sendable_rate",
+        "baseline_rubric_mean", "candidate_rubric_mean",
     }  # fmt: skip
     assert stats["n"] == 3 and stats["improved"] == 1 and stats["regressed"] == 1
     assert stats["unchanged"] == 1 and stats["asked"] == 0

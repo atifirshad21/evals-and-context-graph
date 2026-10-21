@@ -20,11 +20,19 @@ from relay.drafting import context as ctx
 from relay.drafting.backfill import similarity
 from relay.drafting.model import DraftModelError
 from relay.drafting.prompts import SYSTEM_PROMPT, DraftOutput, build_payload
+from relay.drafting.rubric import AnthropicRubricModel, RubricError, rubric_record
 from relay.evals import cli
 from relay.evals import replay as replay_mod
 from relay.evals.replay import Candidate, CaseResult, ReplayReport, replay
 from relay.models import Account, Decision, Draft
-from test_drafting_support import StubJudge, add_message, add_thread, day
+from test_drafting_support import (
+    StubJudge,
+    StubRubric,
+    add_message,
+    add_thread,
+    day,
+    rubric_verdict,
+)
 
 runner = CliRunner()
 
@@ -129,10 +137,22 @@ def inbox_case(conn, me, *, subject="Inbox thread", body="Thursday works.", labe
     return SimpleNamespace(thread=thread, m=m, late=late, draft=draft, d=decision)
 
 
-def run(conn, draft, judge=None, **kw):
+def run(conn, draft, judge=None, rubric=None, **kw):
     kw.setdefault("candidate", CAND)
     kw.setdefault("now", NOW)
-    return replay(conn, draft_model=draft, judge_model=judge or StubJudge(), **kw)
+    return replay(
+        conn, draft_model=draft, judge_model=judge or StubJudge(), rubric_model=rubric, **kw
+    )
+
+
+def draft_in(payload):
+    """The draft body a rubric payload carries."""
+    return payload.user.split("<draft words=", 1)[1].split(">\n", 1)[1].split("\n</draft>")[0]
+
+
+def by_draft(rules, default=None):
+    """Rubric stub: `rules` maps a draft body to a verdict (or exception)."""
+    return StubRubric(lambda p: rules.get(draft_in(p).strip(), default or rubric_verdict()))
 
 
 def table_counts(conn):
@@ -468,6 +488,109 @@ def test_write_json_round_trips(conn, me, tmp_path):
     assert case["candidate_body"] == "noise"
 
 
+# --- rubric ------------------------------------------------------------------------------
+
+BAD = rubric_verdict(
+    questions_addressed=False, unanswered_questions=["when?"], unsupported_claims=["a room"],
+    sendable=False,
+)  # fmt: skip
+
+
+def test_rubric_judges_baseline_and_candidate_with_the_same_context(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    rubric = by_draft({"Hi Alice, sure.": BAD})
+    report = run(conn, fixed(FINAL), rubric=rubric)
+
+    (case,) = report.cases
+    assert case.baseline_rubric["sendable"] is False and case.baseline_rubric["score"] == 0.5
+    assert case.baseline_rubric["failed"] == ["questions", "claims"]
+    assert case.candidate_rubric["sendable"] is True and case.candidate_rubric["score"] == 1.0
+    assert len(rubric.calls) == 2
+    base, cand = rubric.calls
+    assert "Hi Alice, sure." in base.user and FINAL in cand.user
+    for payload in rubric.calls:
+        assert "Can we sync?" in payload.user  # the inbound that was answered
+        assert LATE not in payload.user  # as-of cut applies to the rubric context too
+    strip = lambda p: p.user.split("<draft")[0] + p.user.split("</draft>")[1]  # noqa: E731
+    assert strip(base) == strip(cand)  # same trigger, band and bundle
+
+    assert report.baseline_sendable_rate == 0.0 and report.candidate_sendable_rate == 1.0
+    assert report.baseline_rubric_mean == 0.5 and report.candidate_rubric_mean == 1.0
+    shifts = report.rubric_shifts
+    assert shifts["questions"] == {
+        "baseline_failed": 1, "candidate_failed": 0, "fixed": 1, "broke": 0,
+    }  # fmt: skip
+    assert shifts["length"]["baseline_failed"] == 0
+    assert shifts["unsendable"]["fixed"] == 1
+
+    text = report.as_text()
+    assert "sendable rate" in text and "mean score" in text
+    assert "0.00" in text and "1.00" in text and "questions" in text
+    # difflib similarity is still reported next to it
+    assert "similarity to the human's text" in text and report.candidate_mean == 1.0
+
+
+def test_rubric_shows_a_regression_the_similarity_misses(conn, me):
+    inbox_case(conn, me, body="Thursday works for me.")
+    rubric = by_draft(
+        {
+            "Thursday works for me!": rubric_verdict(
+                unsupported_commitments=["Thursday"], sendable=False
+            )
+        }
+    )
+    report = run(conn, fixed("Thursday works for me!"), rubric=rubric)
+    assert (report.improved, report.regressed, report.unchanged) == (0, 0, 1)  # wording ~same
+    assert report.baseline_sendable_rate == 1.0 and report.candidate_sendable_rate == 0.0
+    assert report.rubric_shifts["commitments"]["broke"] == 1
+
+
+def test_rubric_off_by_default(conn, me):
+    backfill_case(conn, me)
+    report = run(conn, fixed("noise"))
+    (case,) = report.cases
+    assert case.baseline_rubric is None and case.candidate_rubric is None
+    assert report.baseline_sendable_rate is None and report.candidate_rubric_mean is None
+    assert report.rubric_shifts == {}
+    assert "sendable rate" not in report.as_text()
+
+
+def test_rubric_error_on_one_case_does_not_kill_the_run(conn, me):
+    backfill_case(conn, me, subject="first", reply_day=4)
+    backfill_case(conn, me, subject="second", reply_day=5)
+    bodies = iter(["cand one", "cand two"])
+    draft = ScriptedDraft(lambda _p: next(bodies))
+    rubric = by_draft({"cand one": RubricError("rubric down")})  # newest case drafted first
+    report = run(conn, draft, rubric=rubric)
+
+    assert report.n == 2 and report.errors == []
+    assert len(report.rubric_errors) == 1
+    assert report.rubric_errors[0]["side"] == "candidate"
+    assert report.rubric_errors[0]["error"] == "rubric down"
+    broken = next(c for c in report.cases if c.candidate_rubric is None)
+    ok = next(c for c in report.cases if c.candidate_rubric is not None)
+    assert broken.baseline_rubric is not None and ok.baseline_rubric is not None
+    assert report.candidate_sendable_rate == 1.0  # over the one judged candidate
+    assert len(report.rubric_shifts["questions"]) == 4 and (
+        report.rubric_shifts["questions"]["baseline_failed"] == 0
+    )  # shifts count only cases judged on both sides
+    assert "rubric error (candidate) on decision" in report.as_text()
+    assert report.to_dict()["summary"]["rubric_errors"] == 1
+
+
+def test_rubric_numbers_reach_the_json_report(conn, me, tmp_path):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    report = run(conn, fixed(FINAL), rubric=by_draft({"Hi Alice, sure.": BAD}))
+    data = json.loads(report.write_json(tmp_path / "r.json").read_text())
+    summary = data["summary"]
+    assert summary["baseline_sendable_rate"] == 0.0 and summary["candidate_sendable_rate"] == 1.0
+    assert summary["baseline_rubric_mean"] == 0.5 and summary["candidate_rubric_mean"] == 1.0
+    assert summary["rubric_shifts"]["claims"]["fixed"] == 1
+    case = data["cases"][0]
+    assert case["baseline_rubric"]["unsupported_claims"] == ["a room"]
+    assert case["candidate_rubric"]["model"] == "stub-rubric"
+
+
 # --- CLI ---------------------------------------------------------------------------------
 
 
@@ -563,3 +686,43 @@ def test_cli_replay_help_warns_about_cost():
     flat = " ".join(result.output.split())
     assert result.exit_code == 0
     assert "once per case" in flat and "judge" in flat and "credits" in flat
+
+
+def rubric_report(candidate):
+    good = rubric_record(rubric_verdict(), "stub-rubric")
+    bad = rubric_record(BAD, "stub-rubric")
+    case = CaseResult(
+        decision_id=_uuid(1), draft_id=_uuid(2), thread_id=_uuid(3), subject="Budget review",
+        label="edit", source="backfill", baseline_similarity=0.5, candidate_similarity=0.5,
+        baseline_category=None, candidate_category=None, missing_items=[], candidate_body="b",
+        trajectory_mismatch=[], stored_trajectory={}, replay_trajectory={}, as_of=day(1),
+        baseline_rubric=bad, candidate_rubric=good,
+    )  # fmt: skip
+    report = ReplayReport(candidate=candidate, draft_model="m", judge_model="j")
+    report.cases.append(case)
+    return report
+
+
+def test_cli_replay_records_rubric_numbers_in_eval_runs(fresh_db, cli_env, monkeypatch):
+    conn, _ = fresh_db
+    calls = []
+
+    def fake(c, **kw):
+        calls.append(kw)
+        return rubric_report(kw["candidate"])
+
+    monkeypatch.setattr(replay_mod, "replay", fake)
+    result = runner.invoke(cli.app, ["replay", "--prompt-version", "draft-v9"])
+    assert result.exit_code == 0, result.output
+    assert isinstance(calls[0]["rubric_model"], AnthropicRubricModel)
+    assert "sendable rate" in result.output
+    (metrics,) = conn.execute("select metrics from eval_runs where name = 'draft-v9'").fetchone()
+    assert metrics["baseline_sendable_rate"] == 0.0 and metrics["candidate_sendable_rate"] == 1.0
+    assert metrics["baseline_rubric_mean"] == 0.5 and metrics["candidate_rubric_mean"] == 1.0
+    assert metrics["n"] == 1  # the old metrics are still recorded
+
+
+def test_cli_replay_no_rubric_passes_no_model(cli_env):
+    result = runner.invoke(cli.app, ["replay", "--prompt-version", "p", "--no-rubric"])
+    assert result.exit_code == 0, result.output
+    assert cli_env[0]["rubric_model"] is None

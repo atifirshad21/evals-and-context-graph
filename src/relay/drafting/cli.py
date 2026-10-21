@@ -32,6 +32,7 @@ from relay.drafting.backfill import backfill_drafts
 from relay.drafting.gaps import classify_gaps, context_gap_report
 from relay.drafting.graph import build_graph, split_questions
 from relay.drafting.model import DraftModelError
+from relay.drafting.rubric import AnthropicRubricModel
 from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
 
 app = typer.Typer(help="Drafting: write a reply or follow-up and log the human decision.")
@@ -365,18 +366,28 @@ def backfill_cmd(
             "--dry-run", help="Draft and compare as usual, but write no drafts or decisions."
         ),
     ] = False,
+    no_rubric: Annotated[
+        bool,
+        typer.Option("--no-rubric", help="Skip the rubric judge (one extra Haiku call per pair)."),
+    ] = False,
 ) -> None:
     """Label past sent mail: draft what the agent would have written for each inbound
     message you replied to, and log your real reply as the human's edit.
 
     Calls Sonnet once per pair (plus one cheap judge call when the draft differs from
-    your reply), so it costs API credits; --limit caps the spend and --dry-run does
-    not avoid it. Re-running skips pairs already backfilled. Nothing is sent to Gmail.
+    your reply, and one cheap rubric call unless --no-rubric), so it costs API
+    credits; --limit caps the spend and --dry-run does not avoid it. Re-running skips
+    pairs already backfilled. Nothing is sent to Gmail.
     """
     with db.connect() as conn:
         try:
             report = backfill_drafts(
-                conn, email, limit=limit, since_days=since_days, dry_run=dry_run
+                conn,
+                email,
+                limit=limit,
+                since_days=since_days,
+                dry_run=dry_run,
+                rubric_model=None if no_rubric else AnthropicRubricModel(),
             )
         except ValueError as exc:
             typer.echo(f"Error: {exc}", err=True)

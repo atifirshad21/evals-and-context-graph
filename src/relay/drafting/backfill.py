@@ -5,8 +5,9 @@ written at that moment (`context.gather(as_of=...)` hides the reply and everythi
 it) and treat the user's real reply as the human's edit. The result is `drafts` plus
 `decisions` rows with `source='backfill'`: day-one data for the eval harness.
 
-Each pair costs one draft-model call (Sonnet) and, when the draft differs from the real
-reply, one judge call. Nothing here talks to Gmail.
+Each pair costs one draft-model call (Sonnet), one rubric call (Haiku, unless the rubric
+is off) and, when the draft differs from the real reply, one judge call. Nothing here
+talks to Gmail.
 """
 
 from __future__ import annotations
@@ -35,6 +36,16 @@ from relay.drafting.prompts import (
     normalize_output,
 )
 from relay.drafting.quoting import strip_quoted
+from relay.drafting.rubric import (
+    DIMENSIONS,
+    RubricError,
+    RubricModel,
+    RubricVerdict,
+    band_for,
+    judge_draft,
+    rubric_record,
+    trigger_text,
+)
 from relay.models import Decision, Draft
 from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
 
@@ -83,6 +94,8 @@ class BackfillReport:
     # asking shows up here instead of being hidden
     asked_similarities: list[float] = field(default_factory=list)
     unasked_similarities: list[float] = field(default_factory=list)
+    # rubric verdicts (drafting.rubric) on the drafts; empty when the rubric is off
+    rubric_verdicts: list[RubricVerdict] = field(default_factory=list)
     dry_run: bool = False
 
     @property
@@ -111,6 +124,22 @@ class BackfillReport:
         return statistics.fmean(self.unasked_similarities) if self.unasked_similarities else None
 
     @property
+    def sendable_rate(self) -> float | None:
+        v = self.rubric_verdicts
+        return sum(1 for x in v if x.sendable) / len(v) if v else None
+
+    @property
+    def mean_rubric_score(self) -> float | None:
+        v = self.rubric_verdicts
+        return statistics.fmean(x.score() for x in v) if v else None
+
+    @property
+    def rubric_failures(self) -> dict[str, int]:
+        """Drafts that failed each rubric dimension."""
+        counts = Counter(d for x in self.rubric_verdicts for d in x.failed())
+        return {d: counts[d] for d in DIMENSIONS}
+
+    @property
     def prediction_accuracy(self) -> float | None:
         """Share of processed pairs where the predicted outcome matched the label.
 
@@ -134,7 +163,8 @@ class BackfillReport:
         ]
         lines += [f"  {reason}: {n}" for reason, n in sorted(self.skipped_reasons.items())]
         lines += [
-            f"errors:     {self.errors} (model call failed, pair left for a re-run)",
+            f"errors:     {self.errors} (draft/judge failure: pair left for a re-run; "
+            "rubric failure: pair kept)",
             "",
             f"accept (similarity >= {ACCEPT_THRESHOLD}): {self.accepts}",
             f"edit:                       {self.edits}",
@@ -150,6 +180,14 @@ class BackfillReport:
         ]
         for predicted, (n, correct) in sorted(self.predictions.items()):
             lines.append(f"  predicted {predicted}: {correct} of {n} right")
+        if self.rubric_verdicts:
+            failed = ", ".join(f"{d} {n}" for d, n in self.rubric_failures.items())
+            lines += [
+                "",
+                f"rubric ({len(self.rubric_verdicts)} drafts judged on their own terms): "
+                f"sendable {num(self.sendable_rate)}, mean score {num(self.mean_rubric_score)}",
+                f"  failed dimensions: {failed}",
+            ]
         return "\n".join(lines)
 
 
@@ -241,6 +279,7 @@ def backfill_drafts(
     dry_run: bool = False,
     draft_model: DraftModel | None = None,
     judge_model: JudgeModel | None = None,
+    rubric_model: RubricModel | None = None,
     now: datetime | None = None,
 ) -> BackfillReport:
     """Draft, compare and log past replies. At most `limit` pairs reach a model.
@@ -248,7 +287,9 @@ def backfill_drafts(
     Pairs that were backfilled before, and replies too short to learn from, are skipped
     without a model call and do not count toward `limit`, so a re-run moves on to older
     mail. With `dry_run` the models still run (the comparison needs a draft) but no rows
-    are written.
+    are written. `rubric_model` judges each draft on its own terms and stores the verdict in
+    the draft's `trajectory["rubric"]`; `None` skips the rubric. A rubric error counts in
+    `errors` but does not block the decision row.
     """
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
@@ -291,13 +332,41 @@ def backfill_drafts(
             report.errors += 1
             continue
 
+        verdict, rubric = _run_rubric(conn, bundle, out.body, rubric_model, report)
         if not dry_run:
             _record(
                 conn, pair, bundle, out, final_body, label, category, diff, judged, score, drafter,
-                rates,
+                rates, rubric,
             )  # fmt: skip
-        _tally(report, out, score, label, category)
+        _tally(report, out, score, label, category, verdict)
     return report
+
+
+def _run_rubric(
+    conn: psycopg.Connection,
+    bundle: ctx.ContextBundle,
+    body: str,
+    model: RubricModel | None,
+    report: BackfillReport,
+) -> tuple[RubricVerdict | None, dict | None]:
+    """Judge the draft; (None, None) when the rubric is off or failed (a failure is counted
+    in `report.errors` and never blocks the decision row)."""
+    if model is None:
+        return None, None
+    try:
+        band = band_for(conn, bundle)
+        verdict = judge_draft(
+            trigger_text=trigger_text(bundle, "reply"),
+            draft_body=body,
+            bundle=bundle,
+            band=band,
+            model=model,
+        )
+    except RubricError as exc:
+        log.warning("backfill: rubric error on thread %s: %s", bundle.thread_id, exc)
+        report.errors += 1
+        return None, None
+    return verdict, rubric_record(verdict, model_name(model), band)
 
 
 def _record(
@@ -313,6 +382,7 @@ def _record(
     score: float,
     drafter: DraftModel,
     rates: BaseRates,
+    rubric: dict | None = None,
 ) -> None:
     with conn.transaction():
         draft = repo.insert_draft(
@@ -334,6 +404,7 @@ def _record(
                     "feedback": None,
                     "backfill": True,
                     "reply_message_id": str(pair.reply_id),
+                    **({"rubric": rubric} if rubric is not None else {}),
                 },
                 predicted_decision=out.predicted_decision,
                 prediction_confidence=out.prediction_confidence,
@@ -355,9 +426,16 @@ def _record(
 
 
 def _tally(
-    report: BackfillReport, out: DraftOutput, score: float, label: str, category: str | None
+    report: BackfillReport,
+    out: DraftOutput,
+    score: float,
+    label: str,
+    category: str | None,
+    verdict: RubricVerdict | None = None,
 ) -> None:
     report.processed += 1
+    if verdict is not None:
+        report.rubric_verdicts.append(verdict)
     report.similarities.append(score)
     (report.asked_similarities if out.questions else report.unasked_similarities).append(score)
     if label == "accept":

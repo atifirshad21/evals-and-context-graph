@@ -9,6 +9,7 @@ import typer
 
 from relay import db
 from relay.dashboard import store
+from relay.drafting.rubric import AnthropicRubricModel
 from relay.evals import outcomes, scoring
 from relay.evals import replay as replay_mod
 
@@ -70,11 +71,17 @@ def replay_cmd(
         "--no-record",
         help="Do not save the aggregate result as an eval_runs row (the dashboard reads those).",
     ),
+    no_rubric: bool = typer.Option(
+        False,
+        "--no-rubric",
+        help="Skip the rubric judge (two Haiku calls per case on baseline and candidate).",
+    ),
 ) -> None:
     """Redraft past decisions with a candidate prompt/model and compare to the human's text.
 
     Calls the draft model once per case, plus the judge for each draft that is not
-    near-identical to the human's text. Both cost credits; start with a small --limit.
+    near-identical to the human's text, and the rubric judge twice (baseline and candidate
+    draft) unless --no-rubric. All of it costs credits; start with a small --limit.
     Nothing is written to the decision log; the aggregate result is saved to eval_runs
     unless --no-record.
     """
@@ -93,7 +100,12 @@ def replay_cmd(
     )
     with db.connect() as conn:
         report = replay_mod.replay(
-            conn, candidate=candidate, account_email=email, limit=limit, source=source
+            conn,
+            candidate=candidate,
+            account_email=email,
+            limit=limit,
+            source=source,
+            rubric_model=None if no_rubric else AnthropicRubricModel(),
         )
         if not no_record:
             store.insert_eval_run(
@@ -112,6 +124,7 @@ def replay_cmd(
                     "regressed": report.regressed,
                     "unchanged": report.unchanged,
                     "asked": report.asked,
+                    **report.rubric_metrics(),
                 },
             )
     typer.echo(report.as_text())

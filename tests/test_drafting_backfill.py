@@ -20,11 +20,14 @@ from relay.drafting.prompts import DraftOutput
 from relay.drafting.quoting import strip_quoted
 from relay.models import Account, Decision, Draft
 from test_drafting_support import (
+    FailingRubric,
     StubDraftModel,
     StubJudge,
+    StubRubric,
     add_message,
     add_thread,
     day,
+    rubric_verdict,
 )
 
 runner = CliRunner()
@@ -141,12 +144,13 @@ def count(conn, table):
     return conn.execute(f"select count(*) from {table}").fetchone()[0]
 
 
-def run(conn, draft=None, judge=None, **kw):
+def run(conn, draft=None, judge=None, rubric=None, **kw):
     return backfill_drafts(
         conn,
         "me@example.test",
         draft_model=draft or StubDraftModel(),
         judge_model=judge or StubJudge(),
+        rubric_model=rubric,
         now=NOW,
         **kw,
     )
@@ -364,6 +368,87 @@ def test_report_numbers_and_text(conn, world):
         assert needle in text
 
 
+# --- rubric -----------------------------------------------------------------------------
+
+
+def second_thread(conn, world):
+    ta2 = add_thread(conn, world.me, "t-a2", "Second thread")
+    add_message(conn, world.me, ta2, "a2-m", "inbound", day(4), "Can you review the draft?")
+    add_message(conn, world.me, ta2, "a2-o", "outbound", day(5), "Reviewed, see the doc.")
+    return ta2
+
+
+def test_rubric_is_off_by_default_and_leaves_the_trajectory_alone(conn, world):
+    report = run(conn)
+    (traj,) = conn.execute(
+        "select trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    assert "rubric" not in traj
+    assert report.sendable_rate is None and report.mean_rubric_score is None
+    assert "rubric (" not in report.as_text()
+
+
+def test_rubric_verdict_is_stored_in_the_draft_trajectory(conn, world):
+    rubric = StubRubric(lambda _p: rubric_verdict(unsupported_commitments=["Thursday 3pm"]))
+    report = run(conn, rubric=rubric)
+
+    (traj,) = conn.execute(
+        "select trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    stored = traj["rubric"]
+    assert stored["unsupported_commitments"] == ["Thursday 3pm"]
+    assert stored["failed"] == ["commitments"] and stored["score"] == 0.75
+    assert stored["sendable"] is True and stored["model"] == "stub-rubric"
+    assert stored["prompt_version"] == "rubric-v1" and stored["band"] is None
+    assert traj["backfill"] is True and traj["messages_read"]  # the rest is untouched
+    (payload,) = rubric.calls
+    assert "Can we sync on the plan?" in payload.user  # judged against the inbound
+    assert REAL_REPLY not in payload.user  # never sees the human's reply
+    assert report.processed == 1 and report.errors == 0
+
+
+def test_rubric_rates_and_dimension_counts_in_the_report(conn, world):
+    second_thread(conn, world)
+    verdicts = [
+        rubric_verdict(),
+        rubric_verdict(
+            questions_addressed=False, length_ok=False, sendable=False,
+            unsupported_claims=["a price"],
+        ),
+    ]  # fmt: skip
+    queue = iter(verdicts)
+    rubric = StubRubric(lambda _p: next(queue))
+    report = run(conn, rubric=rubric)
+
+    assert report.processed == 2
+    assert report.sendable_rate == 0.5
+    assert report.mean_rubric_score == pytest.approx((1.0 + 0.25) / 2)
+    assert report.rubric_failures == {"questions": 1, "claims": 1, "commitments": 0, "length": 1}
+    text = report.as_text()
+    assert "sendable 0.50, mean score 0.62" in text or "sendable 0.50, mean score 0.63" in text
+    assert "questions 1, claims 1, commitments 0, length 1" in text
+    assert "similarity mean" in text  # the difflib numbers are still there
+
+
+def test_rubric_error_counts_but_keeps_the_decision_row(conn, world):
+    report = run(conn, rubric=FailingRubric())
+    assert report.errors == 1 and report.processed == 1
+    assert count(conn, "decisions") == 2  # thread C's old row plus this one
+    (traj,) = conn.execute(
+        "select trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    assert "rubric" not in traj
+    assert report.sendable_rate is None
+
+
+def test_rubric_runs_on_dry_run_but_writes_nothing(conn, world):
+    drafts = count(conn, "drafts")
+    rubric = StubRubric()
+    report = run(conn, rubric=rubric, dry_run=True)
+    assert count(conn, "drafts") == drafts and len(rubric.calls) == 1
+    assert report.sendable_rate == 1.0
+
+
 # --- CLI --------------------------------------------------------------------------------
 
 
@@ -383,14 +468,41 @@ def test_backfill_command_runs_with_stub_models(conn, fresh_db, world, monkeypat
         cli,
         "backfill_drafts",
         lambda c, email, **kw: real(
-            c, email, draft_model=StubDraftModel(), judge_model=StubJudge(), now=NOW, **kw
-        ),
+            c,
+            email,
+            draft_model=StubDraftModel(),
+            judge_model=StubJudge(),
+            now=NOW,
+            **{**kw, "rubric_model": StubRubric()},
+        ),  # fmt: skip,
     )
     result = runner.invoke(
         cli.app, ["backfill", "--email", "me@example.test", "--limit", "5", "--dry-run"]
     )
     assert result.exit_code == 0, result.output
     assert "Drafting backfill (dry run" in result.output and "processed:  1" in result.output
+    assert "rubric (1 drafts judged" in result.output
 
     missing = runner.invoke(cli.app, ["backfill", "--email", "nobody@example.test"])
     assert missing.exit_code == 1
+
+
+def test_backfill_command_builds_the_rubric_model_unless_no_rubric(fresh_db, monkeypatch):
+    from relay.drafting.backfill import BackfillReport
+    from relay.drafting.rubric import AnthropicRubricModel
+
+    _, url = fresh_db
+    monkeypatch.setattr(cli.db, "connect", lambda: psycopg.connect(url, autocommit=True))
+    seen: list = []
+
+    def fake(c, email, **kw):
+        seen.append(kw["rubric_model"])
+        return BackfillReport()
+
+    monkeypatch.setattr(cli, "backfill_drafts", fake)
+    assert runner.invoke(cli.app, ["backfill", "--email", "me@example.test"]).exit_code == 0
+    assert (
+        runner.invoke(cli.app, ["backfill", "--email", "me@example.test", "--no-rubric"]).exit_code
+        == 0
+    )
+    assert isinstance(seen[0], AnthropicRubricModel) and seen[1] is None
