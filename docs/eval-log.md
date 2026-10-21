@@ -295,3 +295,25 @@ closer to what the user sent (0.39 vs 0.34). Sendable-as-is is pinned down by as
 which is by design until the asked-for facts arrive from a source. The next measurable
 gain is to reduce "asked" by supplying user-only facts from meeting facts and person
 pages on live threads, which this backfill set cannot exercise.
+
+## 2026-10-21, style learning from edits: first run rejected by its own check
+
+`relay draft style learn` read the 10 style_tone edits, derived 4 rules each backed by
+2 to 5 decisions (drop the greeting line for colleagues; end after the answer, no "let
+me know if you need anything"; at most one short thanks; hard-wrap at 75 characters),
+composed a proposed profile, and replayed 20 cases with the current and the proposed
+profile.
+
+| | current profile | proposed |
+|---|---|---|
+| similarity mean | 0.34 | 0.33 |
+| rubric mean | 0.65 | 0.64 |
+| unsendable | 15 | 17 |
+
+Rejected, nothing stored. Two lessons. The "hard-wrap at 75 characters" rule is an
+artifact of how the user's mail client wraps quoted text, not a voice preference, and
+the rule deriver cannot tell the difference from diffs alone; the replay check is what
+stops it reaching the drafter. And the rules differed between a dry run and the real run
+on the same 10 edits, so with this few edits the derivation is unstable. The job should
+run again once there are 30 or more style edits from live decisions, and rule
+derivation should see the stripped bodies rather than raw diffs.

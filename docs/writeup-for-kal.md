@@ -84,7 +84,8 @@ third was retrievable. Both halves got a build:
   The voice rules moved out of the prompt into a versioned style profile document.
 - **Learned style rules.** A job reads my style edits, derives concrete rules with
   evidence (which decisions), proposes a new profile version, and keeps it only if a
-  replay shows similarity and the rubric did not get worse.
+  replay shows similarity and the rubric did not get worse. Its first run rejected its
+  own proposal: one derived rule was a quoting artifact, and the replay caught it.
 - **A rubric judge** scores every draft on its own terms: questions addressed, claims
   and commitments traceable to context, length in my usual band with that person, and a
   sendable-as-is verdict. Difflib similarity to what I actually sent is the tiebreaker.
