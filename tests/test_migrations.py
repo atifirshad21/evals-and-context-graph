@@ -178,3 +178,35 @@ def test_gmail_drafts_is_append_only_with_checked_actions(conn, seed):
     assert current_gmail_draft_id(conn, draft.id) is None  # the latest entry is 'deleted'
     conn.execute(insert, (draft.id, "created"))
     assert current_gmail_draft_id(conn, draft.id) == "g-1"
+
+
+def test_person_memory_is_versioned_append_only_with_people_columns(conn):
+    assert "0010_person_memory" in applied_versions(conn)
+    columns = {
+        r[0]
+        for r in conn.execute(
+            "select column_name from information_schema.columns where table_name = 'people'"
+        )
+    }
+    assert {"primary_email", "raw"} <= columns
+
+    person = conn.execute("insert into people (name) values ('P') returning id").fetchone()[0]
+    insert = "insert into person_memory (person_id, version, page_md) values (%s, %s, 'page')"
+    conn.execute(insert, (person, 1))
+    conn.execute(insert, (person, 2))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        conn.execute(insert, (person, 2))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute(insert, ("00000000-0000-0000-0000-000000000000", 1))
+    for statement in (
+        "update person_memory set page_md = 'x'",
+        "delete from person_memory",
+        "truncate person_memory",
+    ):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
+            conn.execute(statement)
+    (latest,) = conn.execute(
+        "select max(version) from person_memory where person_id = %s", (person,)
+    ).fetchone()
+    assert latest == 2
+    assert conn.execute("select sources from person_memory limit 1").fetchone() == ({},)

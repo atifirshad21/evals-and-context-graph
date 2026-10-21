@@ -499,7 +499,7 @@ def _counterpart_addresses(conn: psycopg.Connection, counterpart: Counterpart) -
 
 
 def _prior_decisions(
-    conn: psycopg.Connection, addr: str, as_of: datetime | None
+    conn: psycopg.Connection, addr: str | list[str], as_of: datetime | None
 ) -> list[PriorDecision]:
     """The agent's memory: the human's last decisions on drafts in threads with this address."""
     with conn.cursor(row_factory=dict_row) as cur:
@@ -513,12 +513,12 @@ def _prior_decisions(
             where (%(as_of)s::timestamptz is null or d.created_at <= %(as_of)s::timestamptz)
               and exists (
                   select 1 from messages m
-                  where m.thread_id = t.id and {_real_mail_sql("m")} and {_involves_sql("m")}
+                  where m.thread_id = t.id and {_real_mail_sql("m")} and {_involves_any_sql("m")}
               )
             order by d.created_at desc, d.id
             limit {PRIOR_DECISIONS}
             """,
-            {"addr": addr, "as_of": as_of},
+            {"addrs": [addr] if isinstance(addr, str) else list(addr), "as_of": as_of},
         )
         return [
             PriorDecision(
@@ -610,7 +610,7 @@ def gather(
         )
         if addr
         else [],
-        decisions=_prior_decisions(conn, addr, as_of) if addr else [],
+        decisions=_prior_decisions(conn, addresses, as_of) if addr else [],
         style_samples=_style_samples(conn, as_of),
         preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),
         as_of=as_of,

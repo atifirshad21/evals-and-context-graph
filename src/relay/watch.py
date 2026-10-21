@@ -43,6 +43,7 @@ from relay.gmail.auth import AuthError
 from relay.gmail.sync import sync_account
 from relay.models import Decision
 from relay.people import memory as people_memory
+from relay.people.resolve import resolve_people
 from relay.triage.context import not_draft_sql, not_reaction_sql
 from relay.triage.digest import detect_misses
 from relay.triage.followups import find_followup_candidates
@@ -414,6 +415,10 @@ def _refresh_people(
     cycle that submits nothing makes no model call.
     """
     try:
+        _step(conn, resolve_people)  # incremental and idempotent: DB only, no model call
+    except Exception as exc:  # noqa: BLE001
+        report.errors.append(_err("people resolve", exc))
+    try:
         thread_ids: list[UUID] = []
         state = load_state(path, now)
         for email in emails:
@@ -435,7 +440,7 @@ def _refresh_people(
             _step(
                 conn,
                 lambda cn, person_id=person_id: people_memory.refresh_person(
-                    cn, person_id, model=model, now=None
+                    cn, person_id, model=model, now=now
                 ),
             )
             report.people_refreshed += 1
@@ -874,6 +879,18 @@ def watch(interval_minutes: float = 10, **kwargs: Any) -> None:
 
 _Server = Annotated[str, typer.Option("--server", help="LangGraph server URL.")]
 _SinceDays = Annotated[int, typer.Option("--since-days", min=1, help="Triage window in days.")]
+_NoPeople = Annotated[
+    bool,
+    typer.Option(
+        "--no-people",
+        help="Skip person memory: no resolve step and no Haiku refresh of stale pages.",
+    ),
+]
+
+
+def _person_model(no_people: bool) -> people_memory.PersonModel | None:
+    """Haiku page writer (lazy: no API key is needed until a refresh happens), or None."""
+    return None if no_people else people_memory.AnthropicPersonModel()
 
 
 @app.command("once")
@@ -883,9 +900,16 @@ def once_command(
         bool, typer.Option("--no-submit", help="Do not send threads to the server.")
     ] = False,
     since_days: _SinceDays = 2,
+    no_people: _NoPeople = False,
 ) -> None:
     """Run one watch cycle and print the report."""
-    report = run_once(None, server_url=server, since_days=since_days, submit=not no_submit)
+    report = run_once(
+        None,
+        server_url=server,
+        since_days=since_days,
+        submit=not no_submit,
+        person_model=_person_model(no_people),
+    )
     typer.echo(report.as_text())
     for email in report.auth_failed:
         typer.echo(f"run `relay gmail auth` for {email}", err=True)
@@ -896,6 +920,12 @@ def loop_command(
     interval: Annotated[float, typer.Option("--interval", min=0.1, help="Minutes per cycle.")] = 10,
     server: _Server = DEFAULT_SERVER,
     since_days: _SinceDays = 2,
+    no_people: _NoPeople = False,
 ) -> None:
     """Run watch cycles forever."""
-    watch(interval_minutes=interval, server_url=server, since_days=since_days)
+    watch(
+        interval_minutes=interval,
+        server_url=server,
+        since_days=since_days,
+        person_model=_person_model(no_people),
+    )

@@ -16,7 +16,7 @@ from relay.drafting.context import (
     relevant_meetings,
 )
 from relay.drafting.prompts import build_payload
-from relay.models import Decision, Draft, Meeting, MeetingFact
+from relay.models import Decision, Draft, Meeting, MeetingFact, PersonMemory
 from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
 
@@ -67,7 +67,9 @@ def test_trajectory_lists_the_ids_read(conn):
         "decisions",
         "style_samples",
         "preferences",
+        "person_memory_version",
     }
+    assert t["person_memory_version"] is None
     assert t["preferences"] == []
     assert t["messages_read"] == [str(w.m1.id), str(w.m2.id), str(w.m3.id)]
     assert t["related_threads"] == [str(w.related.id)]
@@ -366,3 +368,123 @@ def test_payload_falls_back_to_summary_without_facts_and_flags_topic_meetings(co
     assert "Agreed to meet in the Orion room." in user  # no facts: the summary
     assert 'tag="meeting-2"' in user and 'relation="same topic' in user
     assert "Prep notes on the sync" in user
+
+
+# --- person memory and related-thread messages ------------------------------------------
+
+
+def _page(conn, w, version_text, created_at):
+    return repo.insert_person_memory(
+        conn, PersonMemory(person_id=w.person, page_md=version_text, created_at=created_at)
+    )
+
+
+def test_gather_includes_the_person_page_only_when_created_before_as_of(conn):
+    w = seed_world(conn)
+    assert gather(conn, w.thread.id).person_page is None
+
+    _page(conn, w, "# Alice Smith\n## Who they are\nv1", day(2))
+    _page(conn, w, "# Alice Smith\n## Who they are\nv2", day(4))
+
+    latest = gather(conn, w.thread.id)
+    assert latest.person_page.endswith("v2") and latest.person_memory_version == 2
+    assert latest.trajectory()["person_memory_version"] == 2
+    assert ("person-1", "memory page about Alice Smith") in latest.items()
+
+    replay = gather(conn, w.thread.id, as_of=day(3))
+    assert replay.person_page.endswith("v1") and replay.trajectory()["person_memory_version"] == 1
+    assert gather(conn, w.thread.id, as_of=day(1.9)).person_page is None
+    assert gather(conn, w.thread.id, as_of=day(1.9)).person_memory_version is None
+
+    # the page survives the graph-state round trip
+    assert ContextBundle.from_state(latest.to_state()).person_page == latest.person_page
+
+
+def test_no_page_for_a_counterpart_without_a_person_record(conn):
+    w = seed_world(conn)
+    thread = add_thread(conn, w.me, "t-stranger", "Hello")
+    add_message(conn, w.me, thread, "s1", "inbound", day(1), "Hi", from_email="x@other.test")
+    b = gather(conn, thread.id)
+    assert b.counterpart.person_id is None and b.person_page is None
+
+
+def test_related_threads_carry_their_last_three_messages(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me2, "t-long", "Long running thing")
+    bodies = ["first", "second", "third", "fourth"]
+    for i, body in enumerate(bodies):
+        direction = "inbound" if i % 2 == 0 else "outbound"
+        add_message(conn, w.me2, t, f"L{i}", direction, day(1 + i / 10),
+                    body + ("\n\nOn Mon, Sep 1, 2026 at 9:00 AM Alice wrote:\n> quoted history"
+                            if i == 3 else "") + ("x" * 800 if i == 2 else ""))  # fmt: skip
+    add_message(conn, w.me2, t, "L-draft", "outbound", day(1.25), "draft", labels=["DRAFT"])
+    add_message(conn, w.me2, t, "L-react", "outbound", day(1.26), "\U0001f44d")
+
+    b = gather(conn, w.thread.id)
+    long = next(r for r in b.related_threads if r.thread_id == t.id)
+    assert long.subject == "Long running thing" and long.last_direction == "outbound"
+    assert [(m.direction, m.text[:5]) for m in long.messages] == [
+        ("outbound", "secon"), ("inbound", "third"), ("outbound", "fourt"),
+    ]  # fmt: skip
+    assert all(len(m.text) <= 600 for m in long.messages)
+    assert "quoted history" not in long.messages[-1].text
+    assert [m.sent_at for m in long.messages] == sorted(m.sent_at for m in long.messages)
+
+    # the older related thread still shows its single message
+    old = next(r for r in b.related_threads if r.thread_id == w.related.id)
+    assert [m.text for m in old.messages] == ["Renewal terms attached."]
+
+    # as_of hides messages written later
+    past = gather(conn, w.thread.id, as_of=day(1.15))
+    long_then = next(r for r in past.related_threads if r.thread_id == t.id)
+    assert [m.text for m in long_then.messages] == ["first", "second"]
+
+
+def test_related_threads_match_every_address_of_the_person(conn):
+    w = seed_world(conn)
+    conn.execute("insert into person_emails values ('alice.home@example.test', %s)", (w.person,))
+    t = add_thread(conn, w.me2, "t-home", "From her other address")
+    add_message(
+        conn, w.me2, t, "h1", "inbound", day(2), "Hello again",
+        from_email="alice.home@example.test",
+    )  # fmt: skip
+    b = gather(conn, w.thread.id)
+    assert t.id in {r.thread_id for r in b.related_threads}
+
+
+def test_prompt_renders_the_person_page_and_related_messages(conn):
+    w = seed_world(conn)
+    plain = build_payload(gather(conn, w.thread.id), "reply")
+    assert "<person_memory" not in plain.user
+
+    page = "# Alice Smith\n\n## Who they are\nHead of ops.\n\n## Watch-outs\n- none known\n"
+    _page(conn, w, page, day(2))
+    bundle = gather(conn, w.thread.id)
+    user = build_payload(bundle, "reply").user
+    assert page.strip() in user  # verbatim
+    assert user.index("</counterpart>") < user.index("<person_memory") < user.index("<thread ")
+    assert "company: Acme\n</counterpart>\n\n<person_memory" in user
+
+    tag = "other_threads_with_counterpart"
+    related = user.split(f"<{tag}>")[1].split(f"</{tag}>")[0]
+    assert '<related_thread tag="thread-1"' in related and 'subject="Contract renewal"' in related
+    assert 'last_message_from="them"' in related
+    assert '<message direction="inbound"' in related and "Renewal terms attached." in related
+
+
+def test_prior_decisions_match_every_address_of_the_person(conn):
+    w = seed_world(conn)
+    conn.execute("insert into person_emails values ('alice.home@example.test', %s)", (w.person,))
+    t = add_thread(conn, w.me2, "t-home-dec", "From her other address")
+    add_message(
+        conn, w.me2, t, "hd1", "inbound", day(2), "Hello",
+        from_email="alice.home@example.test",
+    )  # fmt: skip
+    draft = repo.insert_draft(
+        conn, Draft(thread_id=t.id, kind="reply", body="b", created_at=day(2.5))
+    )
+    d = repo.insert_decision(
+        conn, Decision(draft_id=draft.id, label="accept", final_body="b", created_at=day(2.5))
+    )
+    b = gather(conn, w.thread.id)
+    assert {x.decision_id for x in b.decisions} == {w.past_decision.id, d.id}

@@ -195,7 +195,7 @@ def _person_block(bundle: ContextBundle) -> str:
         return ""
     return (
         '\n<person_memory tag="person-1" purpose="background about this person written from '
-        'earlier mail and meetings; it may be incomplete or out of date, and the thread wins '
+        "earlier mail and meetings; it may be incomplete or out of date, and the thread wins "
         'when they disagree">\n'
         f"{bundle.person_page.strip()}\n</person_memory>\n"
     )

@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from relay import watch
+from relay.people.memory import AnthropicPersonModel
 from test_watch_run_once import isolated  # noqa: F401  (autouse stubs)
 
 runner = CliRunner()
@@ -32,7 +33,9 @@ def test_once_prints_the_report_and_honours_flags(wired, monkeypatch):
         watch.app, ["once", "--server", "http://h:1", "--no-submit", "--since-days", "4"]
     )
     assert result.exit_code == 0, result.output
-    assert calls == [{"server_url": "http://h:1", "since_days": 4, "submit": False}]
+    (kw,) = calls
+    assert isinstance(kw.pop("person_model"), AnthropicPersonModel)  # lazy: no key needed here
+    assert kw == {"server_url": "http://h:1", "since_days": 4, "submit": False}
     assert "watch cycle" in result.output and "run `relay gmail auth` for a@x" in result.output
 
 
@@ -44,7 +47,27 @@ def test_once_defaults(wired, monkeypatch):
         lambda conn, **kw: calls.append(kw) or watch.WatchReport(at=watch.datetime.now(watch.UTC)),
     )
     assert runner.invoke(watch.app, ["once"]).exit_code == 0
-    assert calls == [{"server_url": "http://localhost:2024", "since_days": 2, "submit": True}]
+    (kw,) = calls
+    assert isinstance(kw.pop("person_model"), AnthropicPersonModel)
+    assert kw == {"server_url": "http://localhost:2024", "since_days": 2, "submit": True}
+
+
+def test_no_people_skips_person_memory_in_once_and_loop(wired, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        watch,
+        "run_once",
+        lambda conn, **kw: calls.append(kw) or watch.WatchReport(at=watch.datetime.now(watch.UTC)),
+    )
+    assert runner.invoke(watch.app, ["once", "--no-people"]).exit_code == 0
+    assert calls[0]["person_model"] is None
+
+    loops = []
+    monkeypatch.setattr(watch, "watch", lambda **kw: loops.append(kw))
+    assert runner.invoke(watch.app, ["loop", "--no-people"]).exit_code == 0
+    assert runner.invoke(watch.app, ["loop"]).exit_code == 0
+    assert loops[0]["person_model"] is None
+    assert isinstance(loops[1]["person_model"], AnthropicPersonModel)
 
 
 def test_loop_runs_cycles_prints_auth_lines_and_stops_on_ctrl_c(wired, monkeypatch, capsys):
@@ -86,6 +109,7 @@ def test_loop_command_passes_options(wired, monkeypatch):
     monkeypatch.setattr(watch, "watch", lambda **kw: seen.update(kw))
     result = runner.invoke(watch.app, ["loop", "--interval", "5", "--server", "http://h:2"])
     assert result.exit_code == 0, result.output
+    assert isinstance(seen.pop("person_model"), AnthropicPersonModel)
     assert seen == {"interval_minutes": 5.0, "server_url": "http://h:2", "since_days": 2}
 
 
