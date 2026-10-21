@@ -337,6 +337,48 @@ def style_set(
     typer.echo(f"stored style profile v{version} for {email}")
 
 
+@style_app.command("learn")
+def style_learn(
+    email: Annotated[str, typer.Option("--email", help="Mailbox to learn the voice of.")],
+    since_days: Annotated[
+        int, typer.Option("--since-days", min=1, help="Use style edits from this many days.")
+    ] = 90,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Derive and print rules only: no replay, no store.")
+    ] = False,
+    no_verify: Annotated[
+        bool, typer.Option("--no-verify", help="Store the proposal without the replay check.")
+    ] = False,
+) -> None:
+    """Learn voice rules from style_tone edits and store them as the next profile version.
+
+    Calls Haiku once to derive rules, then (unless --no-verify) runs two replays of up to
+    20 past decisions, current profile against proposed (a Sonnet draft plus Haiku rubric
+    calls per case), and stores the proposal only if it does not make drafts worse. This
+    costs credits; --dry-run costs one Haiku call.
+    """
+    from relay.drafting.style_learn import learn
+
+    if no_verify and not dry_run:
+        typer.echo("Warning: --no-verify stores the rules without checking them by replay.")
+    with db.connect() as conn:
+        try:
+            report = learn(
+                conn,
+                email,
+                since_days=since_days,
+                store=not dry_run,
+                verify=not (dry_run or no_verify),
+            )
+        except (ValueError, DraftModelError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(report.as_text())
+    if report.proposed_profile and dry_run:
+        typer.echo("\nProposed profile (not stored):\n")
+        typer.echo(report.proposed_profile)
+
+
 @app.command("gmail-sync")
 def gmail_sync_cmd(
     dry_run: Annotated[

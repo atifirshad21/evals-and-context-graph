@@ -82,6 +82,9 @@ class Candidate:
     system_prompt: str | None = None  # None: the current prompt in drafting.prompts
     model_name: str | None = None  # None: the default draft model
     effort: str | None = None  # None: the draft model's default effort
+    # Replace the style profile in every case's context (a proposed profile, not stored).
+    # None: the profile stored as of each draft.
+    style_profile_override: str | None = None
 
 
 @dataclass
@@ -319,7 +322,8 @@ class ReplayReport:
             f"draft model: {self.draft_model or 'default'}"
             + (f", effort {cand.effort}" if cand.effort else "")
             + f"; judge: {self.judge_model or 'default'}"
-            + ("; custom system prompt" if cand.system_prompt is not None else ""),
+            + ("; custom system prompt" if cand.system_prompt is not None else "")
+            + ("; custom style profile" if cand.style_profile_override is not None else ""),
             f"cases: {self.n}, skipped: {len(self.skipped)}, errors: {len(self.errors)}",
             "",
             "similarity to the human's text   baseline  candidate",
@@ -569,6 +573,8 @@ def replay(
         if not bundle.messages:
             report.skipped.append({"decision_id": decision_id, "reason": SKIP_NO_CONTEXT})
             continue
+        if candidate.style_profile_override is not None:
+            bundle.style_profile = candidate.style_profile_override
 
         try:
             out = drafter.invoke(
