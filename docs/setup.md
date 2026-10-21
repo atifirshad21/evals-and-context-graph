@@ -77,7 +77,7 @@ exit, so a sleeping Mac only pauses them.
 scripts/install-launchd.sh
 ```
 
-Logs land in `~/Library/Logs/relay/` (`watch.log`, `server.log`, plus `.err.log` files).
+A third agent runs `caffeinate` so the Mac does not idle-sleep on mains power (a closed lid still sleeps). Logs land in `~/Library/Logs/relay/` (`watch.log`, `server.log`, plus `.err.log` files).
 `scripts/install-launchd.sh --uninstall` removes them. Rerun the installer after moving
 the project folder. While the agents are installed, do not also run the two commands
 below by hand, or two loops will compete.
@@ -97,10 +97,16 @@ minutes it syncs new mail for every account, triages it, submits any thread that
 a reply or follow-up to the server (one card per thread in Agent Inbox), and links
 outcomes as replies arrive. Threads you have already answered are never submitted.
 
-What you do: keep https://dev.agentinbox.ai open in Chrome, pointed at
-`http://localhost:2024` with graph id `relay_draft`. Act on cards as they appear.
-Accept or Edit saves a Gmail draft in the right account; you send it from Gmail.
-Respond answers the agent's questions and it re-drafts. Ignore closes the card.
+What you do: reply from Gmail as usual. Every draft the agent writes is saved as a
+Gmail draft in the thread the moment it is written, so it sits under the message in
+Gmail; send it, edit it there, or write your own reply instead. The loop notices what
+you sent, logs it as your decision, and removes any stale agent draft.
+
+The Agent Inbox card (https://dev.agentinbox.ai in Chrome, pointed at
+`http://localhost:2024`, graph id `relay_draft`) is for feedback: Respond answers the
+agent's questions or tells it why to drop the thread, Edit updates the Gmail draft,
+Ignore removes it from Gmail. `relay draft gmail-sync` reconciles Gmail drafts with the
+log if they ever drift.
 
 Things that stop it:
 
