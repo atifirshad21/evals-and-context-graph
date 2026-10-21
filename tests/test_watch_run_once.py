@@ -145,6 +145,48 @@ def test_a_restart_does_not_resubmit_within_24h_but_does_after(conn, monkeypatch
     assert len(later.submitted) == 2
 
 
+def test_an_ignored_thread_is_not_resubmitted_after_the_window_expires(conn, tmp_path):
+    from test_drafting_cli import ignored_thread_world
+
+    w, t, _, _ = ignored_thread_world(conn)
+    # the card was submitted 30h ago: the 24h window has expired
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({str(t.id): {
+        "langgraph_thread_id": "lg-old", "run_id": "r", "kind": "reply",
+        "submitted_at": (NOW - timedelta(hours=30)).isoformat(),
+    }}))  # fmt: skip
+    http = FakeHttp()
+    report = watch.run_once(conn, accounts=["me@example.test"], http=http, now=NOW)
+    assert report.submitted == [] and http.posts == []
+
+    d = add_message(conn, w.me, t, "ig-d", "inbound", day(15), "Fourth")
+    triage(conn, w, d, "draft_reply", day(15.1))
+    report = watch.run_once(conn, accounts=["me@example.test"], http=http, now=NOW)
+    assert [s.relay_thread_id for s in report.submitted] == [str(t.id)]
+
+
+def test_a_resolved_state_entry_blocks_resubmission_until_new_inbound(conn, tmp_path):
+    w, _ = world_with_two_candidates(conn)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({str(w.thread.id): {
+        "langgraph_thread_id": "lg-old", "run_id": "r", "kind": "reply",
+        "message_id": str(w.m3.id),
+        "submitted_at": (NOW - timedelta(hours=30)).isoformat(),
+        "resolved_at": day(5).isoformat(), "resolved_label": "ignore",
+    }}))  # fmt: skip
+    http = FakeHttp()
+    report = watch.run_once(conn, accounts=["me@example.test"], http=http, now=NOW)
+    assert str(w.thread.id) not in [s.relay_thread_id for s in report.submitted]
+    assert not any(str(w.thread.id) in json.dumps(b) for _, b in http.posts)
+
+    # new inbound after resolved_at lets it through (m3 is the pending trigger; a newer
+    # message D with a fresh triage is what the loop would see)
+    d = add_message(conn, w.me, w.thread, "m5", "inbound", day(6), "Any news?")
+    triage(conn, w, d, "draft_reply", day(6.1))
+    report = watch.run_once(conn, accounts=["me@example.test"], http=http, now=NOW)
+    assert str(w.thread.id) in [s.relay_thread_id for s in report.submitted]
+
+
 def test_state_entries_older_than_seven_days_are_pruned(tmp_path):
     path = tmp_path / "s.json"
     path.write_text(json.dumps({

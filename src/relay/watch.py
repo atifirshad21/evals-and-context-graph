@@ -207,6 +207,36 @@ def _recently_submitted(state: dict[str, dict[str, Any]], key: str, now: datetim
     return when is not None and now - when < RESUBMIT_AFTER
 
 
+def _resolved_without_news(conn, key: str, entry: dict[str, Any] | None, report) -> bool:
+    """True when the state entry is resolved and no inbound mail arrived after it.
+
+    Any failure to check errs on the side of not resubmitting.
+    """
+    if not entry or not entry.get("resolved_label"):
+        return False
+    resolved_at = _parse_time(entry.get("resolved_at"))
+    if resolved_at is None:
+        return True
+    try:
+        row = _step(
+            conn,
+            lambda cn: cn.execute(
+                f"""
+                select 1 from messages i
+                where i.thread_id = %s and i.direction = 'inbound'
+                  and {not_draft_sql("i")} and {not_reaction_sql("i")}
+                  and i.sent_at > %s
+                limit 1
+                """,
+                (key, resolved_at),
+            ).fetchone(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.errors.append(_err(f"resolved check {key}", exc))
+        return True
+    return row is None
+
+
 # --- the cycle --------------------------------------------------------------
 
 
@@ -375,11 +405,16 @@ def _submit_candidates(
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"pending {email}", exc))
 
+    # The 24h window only guards against submitting the same cycle twice; whether a thread
+    # still wants a card is `pending_candidates`' call. A resolved card stays closed until
+    # new inbound mail arrives after it was resolved.
     state = load_state(path, now)
     todo = []
     for c in candidates:
         key = str(c.thread_id)
         if key in _SUBMITTED or _recently_submitted(state, key, now):
+            report.already_submitted += 1
+        elif _resolved_without_news(conn, key, state.get(key), report):
             report.already_submitted += 1
         else:
             todo.append(c)

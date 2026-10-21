@@ -62,8 +62,15 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
     mail), and no draft exists for it: none triggered by that message, and for a
     followup none on the thread created after the decision. Of a thread's qualifying
     messages the one with the latest decision is returned. A thread is also dropped when
-    the user mailed its counterpart after the triggering message from any account or
-    thread (see `user_replied_after`).
+    any of these hold:
+      - for a reply, any draft on the thread was created after the triggering message was
+        sent, whatever message the draft was keyed to (the graph keys drafts to the latest
+        inbound, which can differ from the message triage labelled);
+      - the latest human decision on any draft of the thread is ignore or respond and no
+        inbound message arrived after it (the user told the agent to drop the thread; a
+        new inbound makes it eligible again);
+      - the user mailed its counterpart after the triggering message from any account or
+        thread (see `user_replied_after`).
     """
     account_id_for(conn, account_email)  # unknown account -> ValueError
     with conn.cursor(row_factory=dict_row) as cur:
@@ -91,6 +98,33 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
                       select 1 from drafts d
                       where d.thread_id = m.thread_id and d.created_at > l.created_at
                   )
+              )
+              and not (
+                  l.label = 'draft_reply'
+                  and exists (
+                      select 1 from drafts d
+                      where d.thread_id = m.thread_id and d.created_at > m.sent_at
+                  )
+              )
+              and not exists (
+                  select 1
+                  from (
+                      select dc.label, dc.created_at
+                      from decisions dc
+                      join drafts d on d.id = dc.draft_id
+                      where d.thread_id = m.thread_id
+                      order by dc.created_at desc, dc.id desc
+                      limit 1
+                  ) last
+                  where last.label in ('ignore', 'respond')
+                    and not exists (
+                        select 1 from messages i
+                        where i.thread_id = m.thread_id
+                          and i.direction = 'inbound'
+                          and {not_draft_sql("i")}
+                          and {not_reaction_sql("i")}
+                          and i.sent_at > last.created_at
+                    )
               )
               and not exists (
                   select 1 from messages o

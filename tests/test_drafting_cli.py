@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from relay import repo
 from relay.drafting import cli
 from relay.drafting.graph import build_graph
-from relay.models import Draft, TriageDecision
+from relay.models import Decision, Draft, TriageDecision
 from test_drafting_support import (
     StubDraftModel,
     StubGmail,
@@ -270,6 +270,67 @@ def test_pending_excludes_an_already_drafted_message(conn):
     assert [c.kind for c in cli.pending_candidates(conn, "me@example.test")] == ["followup"]
     repo.insert_draft(conn, Draft(thread_id=t.id, kind="followup", body="f", created_at=day(10)))
     assert cli.pending_candidates(conn, "me@example.test") == []
+
+
+def ignored_thread_world(conn):
+    """The live bug: inbound A, B, C; triage draft_reply on B and notify on C; both drafts
+    were keyed to C (the latest inbound); the user responded, then ignored."""
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-ignored", "Dropped thread")
+    a = add_message(conn, w.me, t, "ig-a", "inbound", day(10), "First")
+    b = add_message(conn, w.me, t, "ig-b", "inbound", day(12), "Second")
+    c = add_message(conn, w.me, t, "ig-c", "inbound", day(13), "Third")
+    _triage(conn, w, a, "ignore", day(10.1))
+    _triage(conn, w, b, "draft_reply", day(12.1))
+    _triage(conn, w, c, "notify", day(13.1))
+    d1 = repo.insert_draft(
+        conn, Draft(thread_id=t.id, trigger_message_id=c.id, kind="reply", body="1",
+                    created_at=day(13.2)),
+    )  # fmt: skip
+    d2 = repo.insert_draft(
+        conn, Draft(thread_id=t.id, trigger_message_id=c.id, kind="reply", body="2",
+                    created_at=day(13.4)),
+    )  # fmt: skip
+    repo.insert_decision(
+        conn, Decision(draft_id=d1.id, label="respond", feedback="drop it", created_at=day(13.3))
+    )
+    repo.insert_decision(
+        conn, Decision(draft_id=d2.id, label="ignore", feedback="drop it", created_at=day(13.5))
+    )
+    return w, t, d1, d2
+
+
+def test_pending_excludes_a_thread_drafted_under_another_trigger_and_ignored(conn):
+    w, t, d1, d2 = ignored_thread_world(conn)
+    assert cli.pending_candidates(conn, "me@example.test") == []
+
+    # a new inbound after the ignore, triaged for a reply, makes the thread eligible again
+    d = add_message(conn, w.me, t, "ig-d", "inbound", day(15), "Fourth")
+    _triage(conn, w, d, "draft_reply", day(15.1))
+    found = cli.pending_candidates(conn, "me@example.test")
+    assert [(c.thread_id, c.message_id) for c in found] == [(t.id, d.id)]
+
+
+def test_pending_ignore_rule_alone_and_reaction_or_draft_do_not_reopen(conn):
+    """No draft is newer than the trigger message, so only the ignore rule can exclude."""
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-ig2", "Dropped")
+    b = add_message(conn, w.me, t, "ig2-b", "inbound", day(12), "Second")
+    old = repo.insert_draft(
+        conn, Draft(thread_id=t.id, trigger_message_id=b.id, kind="reply", body="x",
+                    created_at=day(11)),
+    )  # fmt: skip
+    # E has no draft keyed to it and the draft above predates it
+    e = add_message(conn, w.me, t, "ig2-e", "inbound", day(12.5), "Third")
+    _triage(conn, w, e, "draft_reply", day(12.6))
+    repo.insert_decision(conn, Decision(draft_id=old.id, label="ignore", created_at=day(13)))
+    assert cli.pending_candidates(conn, "me@example.test") == []
+    # a Gmail draft and a reaction after the ignore are not new inbound mail
+    add_message(conn, w.me, t, "ig2-x", "inbound", day(14), "wip", labels=["DRAFT"])
+    assert cli.pending_candidates(conn, "me@example.test") == []
+    # an accept as the latest decision does not block
+    repo.insert_decision(conn, Decision(draft_id=old.id, label="accept", created_at=day(14.5)))
+    assert len(cli.pending_candidates(conn, "me@example.test")) == 1
 
 
 def test_pending_command_output(conn, fresh_db, monkeypatch):
