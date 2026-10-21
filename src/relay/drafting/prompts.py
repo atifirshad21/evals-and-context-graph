@@ -11,10 +11,11 @@ from pydantic import BaseModel, Field
 
 from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
-from relay.drafting.context import ContextBundle, MeetingContext, one_line
+from relay.drafting.context import ContextBundle, Exemplar, MeetingContext, one_line
+from relay.drafting.style import DEFAULT_STYLE_PROFILE
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v3"
+DRAFT_PROMPT_VERSION = "draft-v4"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -30,15 +31,11 @@ Task:
 - kind "followup": the user wrote last and nobody has answered. Write a short, polite \
 nudge that moves the thread forward. Do not repeat the whole earlier message.
 
-Style:
-- Short and plain. Say what needs saying and stop.
-- No filler openers. Never write "I hope this finds you well", "Hope you're doing well", \
-"Thank you for reaching out" or similar.
-- No bullet lists unless the thread itself uses them.
-- Reuse the thread's own conventions for greeting and sign-off (first name or not, \
-"Hi" or "Hey", "Thanks," or "Best,"). If the thread has none, copy the greeting and \
-sign-off from the user's recent sent mail.
-- Match the length and register of the user's recent sent mail.
+Voice:
+- Write in the voice described by <style_profile>, and follow the user's own mail in \
+<exemplars>: how they write to this person and in similar situations. Reuse the thread's \
+own greeting and sign-off.
+- Exemplars are voice references only. Never reuse their content as facts about now.
 - Write the body only. No subject line, no quoted earlier messages.
 
 Facts:
@@ -58,6 +55,10 @@ missing fact, only for facts the user must supply, nothing the context already a
 - When you need a retrievable fact that is not in the context, do not ask the user. Leave \
 a bracketed placeholder such as [date] or [price] and say in the rationale that the fact \
 is missing from the context and has to be looked up.
+- Any sentence about what the user has done, built, decided, or will do must trace to a \
+context item (message, meeting fact, person page, preference). If it does not, do not write \
+it: leave a bracketed placeholder and add a question. Never describe the user's own work \
+from assumption.
 - Past human decisions on this contact show what the user accepted, edited, or sent \
 back with a note. Learn from them: a "missing_context" edit means the user had to add \
 facts you lacked; a "style_tone" edit means the facts were right but the wording was not.
@@ -66,7 +67,9 @@ facts you lacked; a "style_tone" edit means the facts were right but the wording
 Output fields:
 - body: the email body.
 - rationale: 2 to 4 sentences. Name the context items (by tag, such as msg-3, meeting-1, \
-decision-2, style-1) that shaped the draft and why. State every placeholder you left.
+decision-2, style-1) that shaped the draft and why. State every placeholder you left. For \
+each sentence about what the user has done, built, decided or will do, list the context tag \
+it rests on.
 - context_used: the tags of the items you actually used.
 - questions: the specific user-only facts you need from the user, one string per question, \
 empty when you need nothing from them. Each placeholder for a user-only fact in the body \
@@ -280,13 +283,33 @@ def _decisions_block(bundle: ContextBundle) -> str:
     return "\n".join(lines)
 
 
-def _style_block(bundle: ContextBundle) -> str:
+def _style_profile_block(bundle: ContextBundle) -> str:
+    profile = (bundle.style_profile or DEFAULT_STYLE_PROFILE).strip()
+    return f"<style_profile>\n{profile}\n</style_profile>"
+
+
+def _exemplar_xml(i: int, e: Exemplar) -> str:
+    head = f'<exemplar tag="style-{i}" kind="{e.kind}" date="{_stamp(e.sent_at)}"'
+    if e.counterpart:
+        head += f' counterpart="{e.counterpart}"'
+    if e.kind == "before_after":
+        return (
+            f"{head}>\nagent draft → what the user actually sent\n"
+            f"<agent_draft>\n{e.draft or ''}\n</agent_draft>\n"
+            f"<user_sent>\n{e.final or e.text}\n</user_sent>\n</exemplar>"
+        )
+    if e.kind == "similar_inbound":
+        return (
+            f"{head}>\n<they_wrote>\n{e.prompt_snippet or ''}\n</they_wrote>\n"
+            f"<user_replied>\n{e.text}\n</user_replied>\n</exemplar>"
+        )
+    return f"{head}>\n{e.text}\n</exemplar>"
+
+
+def _exemplars_block(bundle: ContextBundle) -> str:
     if not bundle.style_samples:
         return "(none)"
-    return "\n".join(
-        f'<sample tag="style-{i}">\n{s.text}\n</sample>'
-        for i, s in enumerate(bundle.style_samples, 1)
-    )
+    return "\n".join(_exemplar_xml(i, e) for i, e in enumerate(bundle.style_samples, 1))
 
 
 PREFERENCES_NOTE = (
@@ -370,8 +393,11 @@ to: {to}
 {_decisions_block(bundle)}
 </past_decisions_involving_counterpart>
 
-<users_recent_sent_mail purpose="voice reference only; do not reuse their content">
-{_style_block(bundle)}
-</users_recent_sent_mail>
+{_style_profile_block(bundle)}
+
+<exemplars purpose="the user's own words: mail to this person, replies to similar mail, and \
+drafts the user rewrote; voice reference only, not facts about now">
+{_exemplars_block(bundle)}
+</exemplars>
 {_preferences_block(bundle)}{calibration}{revision}"""
     return DraftPayload(system=system, user=user)

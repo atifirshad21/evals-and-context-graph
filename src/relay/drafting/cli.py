@@ -295,6 +295,48 @@ def run(
         typer.echo("Reason logged; no further draft.")
 
 
+style_app = typer.Typer(help="The style profile: the voice document the drafter follows.")
+app.add_typer(style_app, name="style")
+
+
+@style_app.command("show")
+def style_show(
+    email: Annotated[
+        str | None, typer.Option("--email", help="Mailbox (default: the built-in profile).")
+    ] = None,
+) -> None:
+    """Print the latest stored style profile of the mailbox, or the built-in default."""
+    from relay.drafting.style import DEFAULT_STYLE_PROFILE, latest_style_profile
+
+    found = None
+    if email:
+        with db.connect() as conn:
+            found = latest_style_profile(conn, email)
+    if found:
+        typer.echo(f"# {email} style profile v{found[0]}\n")
+        typer.echo(found[1])
+    else:
+        typer.echo("# built-in default style profile (none stored)\n")
+        typer.echo(DEFAULT_STYLE_PROFILE)
+
+
+@style_app.command("set")
+def style_set(
+    path: Annotated[Path, typer.Argument(help="Markdown file with the new profile.")],
+    email: Annotated[str, typer.Option("--email", help="Mailbox the profile is for.")],
+) -> None:
+    """Store the file as the next version of the mailbox's style profile (append-only)."""
+    from relay.drafting.style import insert_style_profile
+
+    text = path.read_text().strip()
+    if not text:
+        typer.echo("Error: the profile file is empty.", err=True)
+        raise typer.Exit(1)
+    with db.connect() as conn:
+        version = insert_style_profile(conn, email, text, {"source": "manual"})
+    typer.echo(f"stored style profile v{version} for {email}")
+
+
 @app.command("gmail-sync")
 def gmail_sync_cmd(
     dry_run: Annotated[

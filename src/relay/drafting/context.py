@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 
 from relay import preferences as prefs_mod
 from relay import repo
+from relay.drafting import style as style_mod
 from relay.drafting.quoting import strip_quoted
 from relay.models import DraftKind, Message
 from relay.people.resolve import person_addresses, resolve_person
@@ -39,9 +40,17 @@ KEYWORD_WEIGHT = 2.0
 MIN_TOKEN_CHARS = 4
 TOPIC_CANDIDATES = 300  # newest meetings scanned for topic-only matches
 PRIOR_DECISIONS = 5
-STYLE_SAMPLES = 5
 SUMMARY_CHARS = 1_500
-STYLE_CHARS = 400
+EXEMPLARS = 6
+EXEMPLAR_CHARS = 700
+EXEMPLAR_SNIPPET_CHARS = 200
+EXEMPLAR_PAIR_CHARS = 300
+TO_COUNTERPART_MAX = 3
+SIMILAR_INBOUND_MAX = 2
+BEFORE_AFTER_MAX = 1
+SIMILAR_REPLY_DAYS = 14
+SIMILAR_CANDIDATES = 40
+TRIGGER_TEXT_CHARS = 300
 RELATED_MESSAGES = 3  # messages shown per related thread
 RELATED_MESSAGE_CHARS = 600
 SNIPPET_CHARS = 160
@@ -111,10 +120,26 @@ class PriorDecision:
 
 
 @dataclass
-class StyleSample:
-    message_id: UUID
-    sent_at: datetime | None
+class Exemplar:
+    """One piece of the user's own writing shown to the drafter as a voice reference.
+
+    kind: `to_counterpart` (mail to this person), `similar_inbound` (the user's reply to
+    earlier mail like the trigger; `prompt_snippet` is that mail) or `before_after` (an
+    agent draft and what the user sent instead; `draft` and `final`; `text` = `final`).
+    `source_id` is the user's message id, or the draft id for `before_after`.
+    """
+
+    kind: str
     text: str
+    counterpart: str | None
+    sent_at: datetime | None
+    source_id: UUID
+    prompt_snippet: str | None = None
+    draft: str | None = None
+    final: str | None = None
+
+    def __getitem__(self, key: str) -> Any:  # dict-style access: exemplar["kind"]
+        return getattr(self, key)
 
 
 @dataclass
@@ -131,11 +156,13 @@ class ContextBundle:
     related_threads: list[RelatedThread] = field(default_factory=list)
     meetings: list[MeetingContext] = field(default_factory=list)
     decisions: list[PriorDecision] = field(default_factory=list)
-    style_samples: list[StyleSample] = field(default_factory=list)
+    style_samples: list[Exemplar] = field(default_factory=list)  # the exemplars (kept name)
     preferences: list[prefs_mod.Preference] = field(default_factory=list)
     as_of: datetime | None = None
     person_page: str | None = None  # the counterpart's memory page as of `as_of`
     person_memory_version: int | None = None
+    style_profile: str | None = None  # the mailbox's style profile as of `as_of`; None: default
+    style_profile_version: int | None = None
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -150,16 +177,19 @@ class ContextBundle:
 
     def trajectory(self) -> dict[str, Any]:
         """Ids read; `meeting_facts` lists "meeting id:fact count" for each meeting;
-        `person_memory_version` is the counterpart's page version used (None: no page)."""
+        `person_memory_version` is the counterpart's page version used (None: no page);
+        `exemplars` are the source ids of the voice exemplars; `style_profile_version` is the
+        stored style profile used (None: the built-in default)."""
         return {
             "messages_read": [str(m.id) for m in self.messages],
             "related_threads": [str(t.thread_id) for t in self.related_threads],
             "meetings": [str(m.meeting_id) for m in self.meetings],
             "meeting_facts": [f"{m.meeting_id}:{len(m.facts)}" for m in self.meetings],
             "decisions": [str(d.decision_id) for d in self.decisions],
-            "style_samples": [str(s.message_id) for s in self.style_samples],
+            "exemplars": [str(s.source_id) for s in self.style_samples],
             "preferences": [str(p.decision_id) for p in self.preferences],
             "person_memory_version": self.person_memory_version,
+            "style_profile_version": self.style_profile_version,
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -212,7 +242,7 @@ class ContextBundle:
         for i, d in enumerate(self.decisions, 1):
             out.append((f"decision-{i}", f"{d.label} on '{d.subject or '(no subject)'}'"))
         for i, s in enumerate(self.style_samples, 1):
-            out.append((f"style-{i}", f"user's sent mail {_date(s.sent_at)}"))
+            out.append((f"style-{i}", f"user's {s.kind} exemplar {_date(s.sent_at)}"))
         return out
 
     def context_items(self) -> list[str]:
@@ -535,26 +565,297 @@ def _prior_decisions(
         ]
 
 
-def _style_samples(conn: psycopg.Connection, as_of: datetime | None) -> list[StyleSample]:
+def _top_keywords(text: str | None, n: int = 3) -> list[str]:
+    """The n most frequent keyword tokens (longer wins ties), for the ILIKE fallback."""
+    keep = keyword_tokens(text)
+    counts = Counter(t for t in _TOKEN_RE.findall((text or "").lower()) if t in keep)
+    return sorted(counts, key=lambda t: (-counts[t], -len(t), t))[:n]
+
+
+def _first_reply_sql(trigger: str, reply: str) -> str:
+    """Lateral subquery: the user's first real outbound reply to message `trigger` in its
+    thread within SIMILAR_REPLY_DAYS, no inbound in between and not after %(as_of)s."""
+    return f"""
+        join lateral (
+            select o2.id, o2.sent_at, o2.body_text
+            from messages o2
+            where o2.thread_id = {trigger}.thread_id
+              and o2.direction = 'outbound'
+              and {not_draft_sql("o2")} and {not_reaction_sql("o2")}
+              and o2.sent_at > {trigger}.sent_at
+              and o2.sent_at <= {trigger}.sent_at + make_interval(days => {SIMILAR_REPLY_DAYS})
+              and (%(as_of)s::timestamptz is null or o2.sent_at <= %(as_of)s::timestamptz)
+              and not exists (
+                  select 1 from messages i2
+                  where i2.thread_id = {trigger}.thread_id and i2.direction = 'inbound'
+                    and i2.sent_at > {trigger}.sent_at and i2.sent_at < o2.sent_at
+              )
+            order by o2.sent_at, o2.id
+            limit 1
+        ) {reply} on true"""
+
+
+_NOT_THREAD_SQL = "(%(thread)s::uuid is null or {alias}.thread_id <> %(thread)s::uuid)"
+
+
+def _similar_cases(
+    conn: psycopg.Connection,
+    *,
+    select_sql: str,
+    from_sql: str,
+    where_sql: str,
+    order_sql: str,
+    params: dict[str, Any],
+    query: str,
+) -> list[dict]:
+    """Rows from the query ranked by similarity to `query`: Postgres full-text search over
+    subject + body first; when nothing matches, ILIKE on the top three keywords of `query`
+    (rows containing the most of them first). `order_sql` breaks ties, newest first."""
+    doc = "to_tsvector('english', coalesce(t.subject, '') || ' ' || coalesce({body}, ''))"
+    body = params["_body"]
+    params = {k: v for k, v in params.items() if k != "_body"}
+    with conn.cursor(row_factory=dict_row) as cur:
+        if query.strip():
+            cur.execute(
+                f"""
+                select {select_sql}, ts_rank({doc.format(body=body)}, q.q) as score
+                {from_sql}, plainto_tsquery('english', %(query)s) as q(q)
+                where {where_sql} and {doc.format(body=body)} @@ q.q
+                order by score desc, {order_sql}
+                limit {SIMILAR_CANDIDATES}
+                """,
+                {**params, "query": query},
+            )
+            rows = cur.fetchall()
+            if rows:
+                return rows
+        words = _top_keywords(query)
+        if not words:
+            return []
+        cur.execute(
+            f"""
+            select {select_sql}, 0::float as score
+            {from_sql}
+            where {where_sql}
+              and (coalesce(t.subject, '') || ' ' || coalesce({body}, '')) ilike any(%(pats)s)
+            order by {order_sql}
+            limit {SIMILAR_CANDIDATES}
+            """,
+            {**params, "pats": [f"%{w}%" for w in words]},
+        )
+        rows = cur.fetchall()
+    for r in rows:
+        hay = f"{r.get('subject') or ''} {r.get('match_body') or ''}".lower()
+        r["score"] = float(sum(w in hay for w in words))
+    rows.sort(key=lambda r: -r["score"])  # stable: newest first among equals
+    return rows
+
+
+def _to_counterpart(
+    conn: psycopg.Connection,
+    addrs: list[str],
+    as_of: datetime | None,
+    exclude_thread_id: UUID | None,
+    limit: int,
+) -> list[Exemplar]:
+    if not addrs:
+        return []
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""
-            select m.id, m.sent_at, m.body_text
+            select m.id, m.sent_at, m.body_text, m.to_emails, m.cc_emails
             from messages m
-            where m.direction = 'outbound'
-              and {_real_mail_sql("m")}
+            where m.direction = 'outbound' and {_real_mail_sql("m")}
+              and {_involves_any_sql("m")}
+              and {_NOT_THREAD_SQL.format(alias="m")}
               and btrim(coalesce(m.body_text, '')) <> ''
             order by m.sent_at desc nulls last, m.id
-            limit {STYLE_SAMPLES}
+            limit {limit * 5}
             """,
-            {"as_of": as_of},
+            {"addrs": addrs, "as_of": as_of, "thread": exclude_thread_id},
         )
-        return [
-            StyleSample(
-                message_id=r["id"], sent_at=r["sent_at"], text=r["body_text"].strip()[:STYLE_CHARS]
+        rows = cur.fetchall()
+    out: list[Exemplar] = []
+    for r in rows:
+        text = strip_quoted(r["body_text"])[:EXEMPLAR_CHARS]
+        if not text:
+            continue
+        recipients = [normalize_email(a) for a in (r["to_emails"] or []) + (r["cc_emails"] or [])]
+        out.append(
+            Exemplar(
+                kind="to_counterpart",
+                text=text,
+                counterpart=next((a for a in recipients if a in addrs), addrs[0]),
+                sent_at=r["sent_at"],
+                source_id=r["id"],
             )
-            for r in cur.fetchall()
-        ]
+        )
+        if len(out) == limit:
+            break
+    return out
+
+
+def _similar_inbound(
+    conn: psycopg.Connection,
+    query: str,
+    as_of: datetime | None,
+    exclude_thread_id: UUID | None,
+    skip: set[UUID],
+    limit: int,
+) -> list[Exemplar]:
+    rows = _similar_cases(
+        conn,
+        select_sql=(
+            "i.from_email, i.snippet, i.body_text as match_body, t.subject, "
+            "o.id as reply_id, o.sent_at as reply_at, o.body_text as reply_body"
+        ),
+        from_sql=(
+            "from messages i join threads t on t.id = i.thread_id " + _first_reply_sql("i", "o")
+        ),
+        where_sql=(
+            f"i.direction = 'inbound' and {_real_mail_sql('i')} "
+            f"and {_NOT_THREAD_SQL.format(alias='i')}"
+        ),
+        order_sql="o.sent_at desc, o.id",
+        params={"as_of": as_of, "thread": exclude_thread_id, "_body": "i.body_text"},
+        query=query,
+    )
+    out: list[Exemplar] = []
+    for r in rows:
+        if r["reply_id"] in skip:
+            continue
+        text = strip_quoted(r["reply_body"] or "")[:EXEMPLAR_CHARS]
+        if not text:
+            continue
+        skip.add(r["reply_id"])
+        out.append(
+            Exemplar(
+                kind="similar_inbound",
+                text=text,
+                counterpart=normalize_email(r["from_email"]),
+                sent_at=r["reply_at"],
+                source_id=r["reply_id"],
+                prompt_snippet=one_line(
+                    strip_quoted(r["match_body"] or r["snippet"] or ""), EXEMPLAR_SNIPPET_CHARS
+                ),
+            )
+        )
+        if len(out) == limit:
+            break
+    return out
+
+
+def _before_after(
+    conn: psycopg.Connection,
+    addrs: list[str],
+    query: str,
+    as_of: datetime | None,
+    exclude_thread_id: UUID | None,
+    limit: int,
+) -> list[Exemplar]:
+    """Backfill triples where the user changed the agent's draft: same counterpart first,
+    else the most similar trigger. Only triples whose real reply predates `as_of`, so a
+    replay never sees the answer to the case it is replaying."""
+    select_sql = (
+        "dr.id as draft_id, dr.body as draft_body, d.final_body, t.subject, m.from_email, "
+        "m.body_text as match_body, o.sent_at as reply_at"
+    )
+    from_sql = (
+        "from decisions d join drafts dr on dr.id = d.draft_id "
+        "join messages m on m.id = dr.trigger_message_id "
+        "join threads t on t.id = dr.thread_id " + _first_reply_sql("m", "o")
+    )
+    where_sql = (
+        "d.source = 'backfill' and d.label = 'edit' and btrim(coalesce(d.final_body, '')) <> '' "
+        f"and d.final_body <> dr.body and {_real_mail_sql('m')} "
+        f"and {_NOT_THREAD_SQL.format(alias='m')}"
+    )
+    params: dict[str, Any] = {"as_of": as_of, "thread": exclude_thread_id}
+    rows: list[dict] = []
+    if addrs:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                select {select_sql} {from_sql}
+                where {where_sql} and {_addr_expr("m.from_email")} = any(%(addrs)s)
+                order by o.sent_at desc, dr.id
+                limit {limit}
+                """,
+                {**params, "addrs": addrs},
+            )
+            rows = cur.fetchall()
+    if len(rows) < limit:
+        rows += _similar_cases(
+            conn,
+            select_sql=select_sql,
+            from_sql=from_sql,
+            where_sql=where_sql,
+            order_sql="o.sent_at desc, dr.id",
+            params={**params, "_body": "m.body_text"},
+            query=query,
+        )
+    out: list[Exemplar] = []
+    seen: set[UUID] = set()
+    for r in rows:
+        if r["draft_id"] in seen:
+            continue
+        seen.add(r["draft_id"])
+        final = (r["final_body"] or "").strip()[:EXEMPLAR_PAIR_CHARS]
+        out.append(
+            Exemplar(
+                kind="before_after",
+                text=final,
+                counterpart=normalize_email(r["from_email"]),
+                sent_at=r["reply_at"],
+                source_id=r["draft_id"],
+                draft=(r["draft_body"] or "").strip()[:EXEMPLAR_PAIR_CHARS],
+                final=final,
+            )
+        )
+        if len(out) == limit:
+            break
+    return out
+
+
+def exemplars(
+    conn: psycopg.Connection,
+    *,
+    account_email: str,
+    counterpart_addresses: list[str],
+    trigger_text: str,
+    as_of: datetime | None,
+    limit: int = EXEMPLARS,
+    exclude_thread_id: UUID | None = None,
+) -> list[Exemplar]:
+    """Up to `limit` examples of how the user writes, in priority order, deduplicated, none
+    after `as_of`:
+
+    1. `to_counterpart`: the user's past mail to any address of the counterpart (up to 3).
+    2. `similar_inbound`: the user's replies to earlier inbound mail similar to the trigger
+       (full-text search over subject + body, ILIKE on the top keywords when nothing
+       matches; replied to within 14 days) with the inbound snippet attached (up to 2).
+    3. `before_after`: a backfill case where the user edited the agent's draft (up to 1).
+
+    Texts are the user's own words with quoted history stripped. `exclude_thread_id` leaves
+    out the thread being drafted (already in the prompt). `account_email` is accepted for
+    the caller's symmetry with the style profile but is not a filter: the user's voice is
+    shared across both mailboxes.
+    """
+    addrs = sorted({a for a in (normalize_email(x) for x in counterpart_addresses) if a})
+    query = " ".join((trigger_text or "").split())
+    out: list[Exemplar] = []
+    seen: set[UUID] = set()
+
+    def add(found: list[Exemplar]) -> None:
+        for e in found:
+            if e.source_id not in seen and len(out) < limit:
+                seen.add(e.source_id)
+                out.append(e)
+
+    add(_to_counterpart(conn, addrs, as_of, exclude_thread_id, TO_COUNTERPART_MAX))
+    add(_similar_inbound(conn, query, as_of, exclude_thread_id, set(seen), SIMILAR_INBOUND_MAX))
+    add(_before_after(conn, addrs, query, as_of, exclude_thread_id, BEFORE_AFTER_MAX))
+    return out
 
 
 def _latest_inbound_text(messages: list[Message]) -> str:
@@ -590,6 +891,13 @@ def gather(
         if counterpart.person_id is not None
         else None
     )
+    trigger = (
+        f"{thread['subject'] or ''}\n"
+        f"{strip_quoted(_latest_inbound_text(messages))[:TRIGGER_TEXT_CHARS]}"
+    )
+    style_version, style_md = style_mod.latest_style_profile(
+        conn, thread["email"], as_of=as_of
+    ) or (None, None)
     return ContextBundle(
         thread_id=thread_id,
         provider_thread_id=thread["provider_thread_id"],
@@ -611,9 +919,18 @@ def gather(
         if addr
         else [],
         decisions=_prior_decisions(conn, addresses, as_of) if addr else [],
-        style_samples=_style_samples(conn, as_of),
+        style_samples=exemplars(
+            conn,
+            account_email=thread["email"],
+            counterpart_addresses=addresses,
+            trigger_text=trigger,
+            as_of=as_of,
+            exclude_thread_id=thread_id,
+        ),
         preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),
         as_of=as_of,
         person_page=page.page_md if page else None,
         person_memory_version=page.version if page else None,
+        style_profile=style_md,
+        style_profile_version=style_version,
     )

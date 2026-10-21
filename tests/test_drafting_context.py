@@ -8,14 +8,19 @@ import pytest
 
 from relay import repo
 from relay.drafting.context import (
+    EXEMPLAR_CHARS,
+    EXEMPLAR_PAIR_CHARS,
+    EXEMPLAR_SNIPPET_CHARS,
     SUMMARY_CHARS,
     ContextBundle,
     _recency_score,
+    exemplars,
     gather,
     keyword_tokens,
     relevant_meetings,
 )
 from relay.drafting.prompts import build_payload
+from relay.drafting.style import insert_style_profile
 from relay.models import Decision, Draft, Meeting, MeetingFact, PersonMemory
 from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
@@ -45,14 +50,11 @@ def test_gather_collects_each_kind_of_context(conn):
     assert [d.decision_id for d in b.decisions] == [w.past_decision.id]
     assert (b.decisions[0].label, b.decisions[0].edit_category) == ("edit", "missing_context")
 
-    # the user's last 5 outbound messages to anyone, newest first, 400 chars each
-    assert len(b.style_samples) == 5
-    assert [x.message_id for x in b.style_samples] == [w.m2.id] + [
-        x.id for x in reversed(w.style[3:])
-    ]
-    assert all(len(s.text) <= 400 for s in b.style_samples)
-    assert all(s.message_id != w.draft_msg.id and s.message_id != w.reaction.id
-               for s in b.style_samples)  # fmt: skip
+    # exemplars are the user's mail to Alice elsewhere or replies to similar mail; the only
+    # mail to her here is in the thread being drafted (already in the prompt), and the sent
+    # mail to Bob is not about this person or this situation
+    assert b.style_samples == []
+    assert b.style_profile is None and b.style_profile_version is None
 
 
 def test_trajectory_lists_the_ids_read(conn):
@@ -65,9 +67,10 @@ def test_trajectory_lists_the_ids_read(conn):
         "meetings",
         "meeting_facts",
         "decisions",
-        "style_samples",
+        "exemplars",
         "preferences",
         "person_memory_version",
+        "style_profile_version",
     }
     assert t["person_memory_version"] is None
     assert t["preferences"] == []
@@ -76,7 +79,7 @@ def test_trajectory_lists_the_ids_read(conn):
     assert t["meetings"] == [str(w.meeting.id)]
     assert t["meeting_facts"] == [f"{w.meeting.id}:0"]
     assert t["decisions"] == [str(w.past_decision.id)]
-    assert t["style_samples"] == [str(w.m2.id)] + [str(s.id) for s in reversed(w.style[3:])]
+    assert t["exemplars"] == [] and t["style_profile_version"] is None
 
 
 def test_as_of_excludes_the_future(conn):
@@ -103,7 +106,6 @@ def test_as_of_excludes_the_future(conn):
     assert [m.provider_message_id for m in past.messages] == ["m1", "m2", "m3"]
     assert [m.title for m in past.meetings] == ["Q3 planning"]
     assert [d.decision_id for d in past.decisions] == [w.past_decision.id]
-    assert all(s.sent_at <= day(3.5) for s in past.style_samples)
 
     earliest = gather(conn, w.thread.id, as_of=day(0.5))
     assert [m.provider_message_id for m in earliest.messages] == ["m1"]
@@ -116,7 +118,7 @@ def test_drafts_and_reactions_are_never_context(conn):
     ids = {m.id for m in b.messages}
     assert w.draft_msg.id not in ids and w.reaction.id not in ids
     # nor as the user's voice
-    assert {s.message_id for s in b.style_samples}.isdisjoint({w.draft_msg.id, w.reaction.id})
+    assert {s.source_id for s in b.style_samples}.isdisjoint({w.draft_msg.id, w.reaction.id})
 
     # a related thread that holds only a draft and a reaction does not show up
     quiet = add_thread(conn, w.me, "t-quiet", "Only noise")
@@ -194,7 +196,7 @@ def test_items_are_tagged_for_the_prompt_and_judge(conn):
     tags = [tag for tag, _ in b.items()]
     assert tags[:3] == ["msg-1", "msg-2", "msg-3"]
     assert "thread-1" in tags and "meeting-1" in tags and "decision-1" in tags
-    assert tags.count("style-1") == 1 and "style-5" in tags
+    assert not any(t.startswith("style-") for t in tags)  # no exemplars in the seed world
     assert any("Q3 planning" in line for line in b.context_items())
     assert isinstance(b.as_of, (type(None), datetime))
     assert datetime(2026, 9, 1, tzinfo=UTC) <= w.m1.sent_at
@@ -488,3 +490,229 @@ def test_prior_decisions_match_every_address_of_the_person(conn):
     )
     b = gather(conn, w.thread.id)
     assert {x.decision_id for x in b.decisions} == {w.past_decision.id, d.id}
+
+
+# --- exemplars --------------------------------------------------------------------------------
+
+
+def _alice_world(conn):
+    """The seed world plus a second address for Alice."""
+    w = seed_world(conn)
+    conn.execute(
+        "insert into person_emails (email, person_id) values ('alice.work@example.test', %s)",
+        (w.person,),
+    )
+    return w
+
+
+def _sent(conn, w, key, when, body, to, subject="Misc", account=None):
+    acct = account or w.me
+    t = add_thread(conn, acct, f"t-{key}", subject)
+    return t, add_message(conn, acct, t, key, "outbound", day(when), body, to_emails=[to])
+
+
+def _exemplars(conn, w, trigger="Planning sync\nCan we sync?", as_of=None, **kw):
+    kw.setdefault("exclude_thread_id", w.thread.id)  # the seed thread has Alice mail in it
+    return exemplars(
+        conn,
+        account_email=w.me.email,
+        counterpart_addresses=["alice@example.test", "alice.work@example.test"],
+        trigger_text=trigger,
+        as_of=as_of,
+        **kw,
+    )
+
+
+def _backfill_triple(
+    conn, w, key, when, sender, trigger_body, draft_body, final_body, label="edit"
+):
+    """An inbound trigger, the agent's draft, the user's real reply and the backfill decision."""
+    t = add_thread(conn, w.me, f"t-{key}", f"Case {key}")
+    trig = add_message(conn, w.me, t, f"{key}-in", "inbound", day(when), trigger_body,
+                       from_email=sender)  # fmt: skip
+    reply = add_message(conn, w.me, t, f"{key}-out", "outbound", day(when + 1), final_body,
+                        to_emails=[sender])  # fmt: skip
+    draft = repo.insert_draft(
+        conn,
+        Draft(thread_id=t.id, trigger_message_id=trig.id, kind="reply", body=draft_body,
+              created_at=day(when + 30)),
+    )  # fmt: skip
+    repo.insert_decision(
+        conn,
+        Decision(draft_id=draft.id, label=label, final_body=final_body, source="backfill",
+                 created_at=day(when + 30)),
+    )  # fmt: skip
+    return t, trig, reply, draft
+
+
+def test_to_counterpart_matches_every_address_newest_first_and_caps_at_three(conn):
+    w = _alice_world(conn)
+    long_body = "Short answer. " + "z" * 900 + "\n\nOn Mon, Alice wrote:\n> old quoted text"
+    _, a = _sent(conn, w, "a", -30, "Oldest to Alice", "alice@example.test")
+    _, b = _sent(conn, w, "b", -20, long_body, "alice.work@example.test", account=w.me2)
+    _, c = _sent(conn, w, "c", -15, "Middle to Alice", "alice@example.test")
+    _, d = _sent(conn, w, "d", -10, "Newest to Alice", "alice@example.test")
+    _sent(conn, w, "bob", -5, "To somebody else", "bob@example.test")
+
+    found = _exemplars(conn, w)
+    assert [e.kind for e in found] == ["to_counterpart"] * 3
+    assert [e.source_id for e in found] == [d.id, c.id, b.id]  # newest first, both mailboxes
+    assert found[0].counterpart == "alice@example.test"
+    assert found[2].counterpart == "alice.work@example.test"
+    assert len(found[2].text) == EXEMPLAR_CHARS and "old quoted text" not in found[2].text
+    assert found[2].text.startswith("Short answer.")
+    assert a.id not in {e.source_id for e in found}
+    assert found[0]["text"] == "Newest to Alice" and found[0].sent_at == day(-10)
+
+
+def test_to_counterpart_skips_drafts_and_reactions_and_the_drafted_thread(conn):
+    w = _alice_world(conn)
+    t = add_thread(conn, w.me, "t-noise", "Noise")
+    add_message(conn, w.me, t, "n1", "outbound", day(-3), "draft text", labels=["DRAFT"])
+    add_message(conn, w.me, t, "n2", "outbound", day(-2), "\U0001f44d")
+    assert _exemplars(conn, w) == []
+    # m2 is a real mail to Alice, but in the thread being drafted
+    assert [e.source_id for e in _exemplars(conn, w, exclude_thread_id=None)] == [w.m2.id]
+
+
+def test_similar_inbound_finds_the_users_reply_and_attaches_the_snippet(conn):
+    w = _alice_world(conn)
+    t = add_thread(conn, w.me, "t-inv", "Invoice")
+    add_message(conn, w.me, t, "inv-in", "inbound", day(-40),
+                "Please confirm the Orion pilot invoice before Friday.\n\nThanks, Carol",
+                from_email="carol@example.test")  # fmt: skip
+    reply = add_message(conn, w.me, t, "inv-out", "outbound", day(-39), "Confirmed, paying today.",
+                        to_emails=["carol@example.test"])  # fmt: skip
+    t2 = add_thread(conn, w.me, "t-other", "Lunch")
+    add_message(conn, w.me, t2, "lu-in", "inbound", day(-38), "Lunch on Tuesday?",
+                from_email="dan@example.test")  # fmt: skip
+    add_message(conn, w.me, t2, "lu-out", "outbound", day(-37), "Tuesday works.",
+                to_emails=["dan@example.test"])  # fmt: skip
+
+    # full-text path: every query term appears in the earlier inbound
+    found = _exemplars(conn, w, trigger="Orion pilot invoice")
+    assert [(e.kind, e.source_id) for e in found] == [("similar_inbound", reply.id)]
+    assert found[0].text == "Confirmed, paying today."
+    assert found[0].prompt_snippet.startswith("Please confirm the Orion pilot invoice")
+    assert len(found[0].prompt_snippet) <= EXEMPLAR_SNIPPET_CHARS
+    assert found[0].counterpart == "carol@example.test"
+
+    # keyword fallback: the full query has terms the earlier mail lacks, so the AND match
+    # fails, but the top keywords (orion, pilot, invoice) still find it
+    found = _exemplars(conn, w, trigger="Orion pilot invoice reminder about overdue payment terms")
+    assert [e.source_id for e in found] == [reply.id]
+    assert _exemplars(conn, w, trigger="quarterly roadmap offsite") == []
+
+
+def test_similar_inbound_ignores_late_and_unanswered_mail(conn):
+    w = _alice_world(conn)
+    t = add_thread(conn, w.me, "t-late", "Invoice")
+    add_message(conn, w.me, t, "late-in", "inbound", day(-40), "Orion pilot invoice please",
+                from_email="carol@example.test")  # fmt: skip
+    add_message(
+        conn, w.me, t, "late-out", "outbound", day(-20), "Paid.", to_emails=["carol@example.test"]
+    )  # a reply 20 days later: not a reply to it
+    t2 = add_thread(conn, w.me, "t-unans", "Invoice again")
+    add_message(conn, w.me, t2, "un-in", "inbound", day(-10), "Orion pilot invoice again",
+                from_email="carol@example.test")  # fmt: skip
+    assert _exemplars(conn, w, trigger="Orion pilot invoice") == []
+
+
+def test_exemplars_dedupe_across_kinds(conn):
+    w = _alice_world(conn)
+    t = add_thread(conn, w.me, "t-dup", "Orion pilot invoice")
+    add_message(conn, w.me, t, "dup-in", "inbound", day(-11), "Orion pilot invoice?")
+    dup = add_message(conn, w.me, t, "dup-out", "outbound", day(-10), "Sent it.",
+                      to_emails=["alice@example.test"])  # fmt: skip
+    # a second, older similar case with someone else
+    t2 = add_thread(conn, w.me, "t-dup2", "Invoice")
+    add_message(conn, w.me, t2, "dup2-in", "inbound", day(-50), "Orion pilot invoice status",
+                from_email="carol@example.test")  # fmt: skip
+    older = add_message(conn, w.me, t2, "dup2-out", "outbound", day(-49), "Done.",
+                        to_emails=["carol@example.test"])  # fmt: skip
+
+    found = _exemplars(conn, w, trigger="Orion pilot invoice")
+    ids = [e.source_id for e in found]
+    assert len(ids) == len(set(ids))
+    assert dup.id in ids and ids.count(dup.id) == 1
+    assert next(e for e in found if e.source_id == dup.id).kind == "to_counterpart"
+    assert next(e for e in found if e.source_id == older.id).kind == "similar_inbound"
+
+
+def test_before_after_pulls_a_backfill_triple_for_the_same_counterpart(conn):
+    w = _alice_world(conn)
+    _backfill_triple(conn, w, "ba1", -60, "alice@example.test", "Can we move Thursday?",
+                     "Dear Alice, I would be delighted to move our meeting. " + "d" * 400,
+                     "Yes, Friday is fine. " + "f" * 400)  # fmt: skip
+    # same-looking case for someone else, newer: the counterpart's wins
+    _backfill_triple(conn, w, "ba2", -50, "carol@example.test", "Can we move Thursday?",
+                     "Draft for Carol", "Final for Carol")  # fmt: skip
+    # an accepted draft is not a before/after
+    _backfill_triple(conn, w, "ba3", -40, "alice@example.test", "Thursday?", "same", "same",
+                     label="accept")  # fmt: skip
+
+    found = [e for e in _exemplars(conn, w, trigger="nothing alike") if e.kind == "before_after"]
+    assert len(found) == 1
+    e = found[0]
+    assert e.counterpart == "alice@example.test"
+    assert e.draft.startswith("Dear Alice") and len(e.draft) == EXEMPLAR_PAIR_CHARS
+    assert e.final.startswith("Yes, Friday") and len(e.final) == EXEMPLAR_PAIR_CHARS
+    assert e.text == e.final
+
+
+def test_before_after_falls_back_to_the_most_similar_trigger(conn):
+    w = _alice_world(conn)
+    _backfill_triple(conn, w, "bs1", -60, "carol@example.test", "Lunch on Tuesday?",
+                     "Draft lunch", "Final lunch")  # fmt: skip
+    _, _, _, want = _backfill_triple(conn, w, "bs2", -70, "dan@example.test",
+                                     "Please confirm the Orion pilot invoice",
+                                     "Draft invoice", "Final invoice")  # fmt: skip
+    found = [
+        e for e in _exemplars(conn, w, trigger="Orion pilot invoice") if e.kind == "before_after"
+    ]
+    assert [(e.source_id, e.final) for e in found] == [(want.id, "Final invoice")]
+    assert found[0].counterpart == "dan@example.test"
+
+
+def test_exemplars_never_see_the_future(conn):
+    w = _alice_world(conn)
+    _sent(conn, w, "old", -30, "Old mail to Alice", "alice@example.test")
+    _sent(conn, w, "new", -5, "New mail to Alice", "alice@example.test")
+    # a backfill case whose real reply (day -4) is after the cut-off, though its trigger is before
+    _backfill_triple(conn, w, "late", -5, "alice@example.test", "Orion pilot invoice",
+                     "Draft late", "Final late")  # fmt: skip
+    # a similar case answered after the cut-off
+    t = add_thread(conn, w.me, "t-sim-late", "Invoice")
+    add_message(conn, w.me, t, "sl-in", "inbound", day(-8), "Orion pilot invoice",
+                from_email="carol@example.test")  # fmt: skip
+    add_message(conn, w.me, t, "sl-out", "outbound", day(-6), "Replied late.",
+                to_emails=["carol@example.test"])  # fmt: skip
+
+    everything = _exemplars(conn, w, trigger="Orion pilot invoice")
+    assert {"New mail to Alice", "Final late", "Replied late."} <= {e.text for e in everything}
+
+    cut = day(-7)
+    past = _exemplars(conn, w, trigger="Orion pilot invoice", as_of=cut)
+    assert [e.text for e in past] == ["Old mail to Alice"]
+    assert all(e.sent_at <= cut for e in past)
+
+
+def test_gather_fills_the_bundle_with_exemplars_and_lists_their_ids(conn):
+    w = _alice_world(conn)
+    _, older = _sent(conn, w, "g1", -30, "Earlier note to Alice", "alice@example.test")
+    b = gather(conn, w.thread.id)
+    assert [(e.kind, e.source_id) for e in b.style_samples] == [("to_counterpart", older.id)]
+    assert b.trajectory()["exemplars"] == [str(older.id)]
+    assert ("style-1", "user's to_counterpart exemplar 2026-08-02") in b.items()
+    assert ContextBundle.from_state(b.to_state()).style_samples == b.style_samples
+    # the replay of an earlier moment sees the same past mail but nothing later
+    assert gather(conn, w.thread.id, as_of=day(-40)).style_samples == []
+
+
+def test_gather_carries_the_stored_style_profile_as_of(conn):
+    w = _alice_world(conn)
+    insert_style_profile(conn, w.me.email, "## Openers\nBe brief.", {"source": "manual"})
+    b = gather(conn, w.thread.id)
+    assert (b.style_profile_version, b.style_profile) == (1, "## Openers\nBe brief.")
+    assert b.trajectory()["style_profile_version"] == 1
+    assert gather(conn, w.thread.id, as_of=day(0)).style_profile is None  # written after day 0
