@@ -140,12 +140,17 @@ def acct(conn):
     return me, add_thread(conn, me, "t-rates", "Rates")
 
 
-def decide(conn, thread, label, category=None, created=None):
+def decide(conn, thread, label, category=None, created=None, source="inbox"):
     d = repo.insert_draft(conn, Draft(thread_id=thread.id, kind="reply", body="b"))
     repo.insert_decision(
         conn,
         Decision(
-            draft_id=d.id, label=label, final_body="f", edit_category=category, created_at=created
+            draft_id=d.id,
+            label=label,
+            final_body="f",
+            edit_category=category,
+            created_at=created,
+            source=source,
         ),
     )
 
@@ -178,6 +183,8 @@ def test_base_rates_from_seeded_decisions(conn, acct):
         (0.25, 0.25, 0.5)
     )
     assert rates.as_dict()["n"] == 12 and rates.as_dict()["window_days"] == 90
+    assert rates.source_counts == {"inbox": 12, "backfill": 0}
+    assert rates.as_dict()["source_counts"] == {"inbox": 12, "backfill": 0}
     assert rates.line() == (
         "Historically for this user: accept 25%, edit for style 25%, "
         "rewrite for missing context 50% (from 12 decisions in the last 90 days)."
@@ -192,12 +199,54 @@ def test_base_rates_fall_back_to_a_neutral_prior_when_history_is_thin(conn, acct
     rates = compute_base_rates(conn, me.id, now=NOW)
     # nine all-missing-context decisions are too few to trust, so the prior is used
     assert rates.is_prior and rates.n == MIN_DECISIONS - 1
+    assert rates.source_counts == {"inbox": MIN_DECISIONS - 1, "backfill": 0}
     assert rates.accept == rates.style_tone == rates.missing_context == pytest.approx(1 / 3)
     assert "neutral prior: accept 33%, edit for style 33%, rewrite for missing context 33%" in (
         rates.line()
     )
     decide(conn, thread, "accept", None, NOW - timedelta(days=1))  # the 10th decision
     assert not compute_base_rates(conn, me.id, now=NOW).is_prior
+
+
+def test_backfill_only_history_gives_the_neutral_prior(conn, acct):
+    me, thread = acct
+    for _ in range(50):  # backfill can only ever produce edits
+        decide(conn, thread, "edit", "missing_context", NOW - timedelta(days=1), "backfill")
+    rates = compute_base_rates(conn, me.id, now=NOW)
+    assert rates.is_prior and rates.n == 0
+    assert rates.accept == rates.style_tone == rates.missing_context == pytest.approx(1 / 3)
+    assert rates.source_counts == {"inbox": 0, "backfill": 50}
+    assert "accept 33%" in rates.line()
+
+
+def test_mixed_history_counts_only_inbox_decisions(conn, acct):
+    me, thread = acct
+    recent = NOW - timedelta(days=2)
+    for _ in range(50):
+        decide(conn, thread, "edit", "missing_context", recent, "backfill")
+    for label, category, n in [
+        ("accept", None, 4),
+        ("edit", "style_tone", 4),
+        ("edit", "missing_context", 4),
+    ]:
+        for _ in range(n):
+            decide(conn, thread, label, category, recent)
+    rates = compute_base_rates(conn, me.id, now=NOW)
+    assert not rates.is_prior and rates.n == 12
+    assert (rates.accept, rates.style_tone, rates.missing_context) == pytest.approx(
+        (1 / 3, 1 / 3, 1 / 3)
+    )
+    assert rates.source_counts == {"inbox": 12, "backfill": 50}
+    # too few inbox decisions: backfill must not fill the gap
+    other = repo.upsert_account(conn, Account(email="few@example.test"))
+    t2 = add_thread(conn, other, "t-few", "Few")
+    for _ in range(MIN_DECISIONS - 1):
+        decide(conn, t2, "accept", None, recent)
+    for _ in range(30):
+        decide(conn, t2, "edit", "style_tone", recent, "backfill")
+    few = compute_base_rates(conn, other.id, now=NOW)
+    assert few.is_prior and few.n == MIN_DECISIONS - 1
+    assert few.source_counts == {"inbox": MIN_DECISIONS - 1, "backfill": 30}
 
 
 # --- the graph --------------------------------------------------------------------------
@@ -285,6 +334,7 @@ def test_trajectory_base_rates_reflect_the_decision_log(conn):
     (traj,) = drafts_trajectories(conn, w.thread.id)
     assert traj["base_rates"]["n"] == 12 and traj["base_rates"]["is_prior"] is False
     assert traj["base_rates"]["accept"] == pytest.approx(0.25)
+    assert traj["base_rates"]["source_counts"] == {"inbox": 12, "backfill": 0}
     assert traj["questions"] == []
     assert "Historically for this user: accept 25%" in draft.calls[0].user
 
