@@ -14,6 +14,7 @@ from relay.models import Decision, Draft, TriageDecision
 from test_drafting_support import (
     StubDraftModel,
     StubGmail,
+    StubGmailDelete,
     StubIntent,
     StubJudge,
     add_feedback,
@@ -36,7 +37,14 @@ def wired(conn, fresh_db, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_make_graph",
-        lambda c: build_graph(c, StubDraftModel(), judge, gmail, checkpointer=InMemorySaver()),
+        lambda c: build_graph(
+            c,
+            StubDraftModel(),
+            judge,
+            gmail,
+            checkpointer=InMemorySaver(),
+            delete_gmail_draft=StubGmailDelete(),
+        ),
     )
     monkeypatch.delenv("VISUAL", raising=False)
     monkeypatch.delenv("EDITOR", raising=False)
@@ -84,7 +92,7 @@ def test_run_edit_without_an_editor_reads_stdin(conn, wired):
         "missing_context",
     )
     assert "edit category: missing_context" in result.output
-    assert gmail.calls[0]["body"] == body and len(judge.calls) == 1
+    assert gmail.calls[-1]["body"] == body and len(judge.calls) == 1
 
 
 def test_run_edit_in_the_editor(conn, wired, monkeypatch, tmp_path):
@@ -104,7 +112,7 @@ def test_run_respond_then_ignore(conn, wired):
     assert result.exit_code == 0, result.output
     assert [d[0] for d in decisions(conn, w)] == ["respond", "ignore"]
     assert "(draft 2)" in result.output
-    assert gmail.calls == []
+    assert len(gmail.calls) == 2  # one Gmail draft per round; the ignore removed the last
 
 
 def test_run_respond_with_an_ignore_reason_stops_without_a_redraft(conn, wired):
@@ -114,10 +122,10 @@ def test_run_respond_with_an_ignore_reason_stops_without_a_redraft(conn, wired):
     assert "tell the agent why to drop this" in result.output  # the card tells the user how
     assert "Reason logged; no further draft." in result.output
     assert "(draft 2)" not in result.output
+    assert len(gmail.calls) == 1  # saved when drafted, removed by the ignore
     assert conn.execute(
         f"select label, feedback from decisions where draft_id <> '{w.past_draft.id}'"
     ).fetchall() == [("ignore", "ignore: family matter")]
-    assert gmail.calls == []
 
 
 def test_prefs_prints_what_the_user_has_told_the_agent(conn, wired):

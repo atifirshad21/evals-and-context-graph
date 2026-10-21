@@ -55,15 +55,39 @@ class StubJudge:
 
 
 class StubGmail:
-    def __init__(self, fail_times: int = 0):
+    """Stub for `create_gmail_draft`. Returns "gmail-draft-1" every time, or with
+    `numbered` a new id per successful create (gmail-draft-1, -2, ...)."""
+
+    def __init__(self, fail_times: int = 0, numbered: bool = False):
         self.calls: list[dict] = []
         self.fail_times = fail_times
+        self.numbered = numbered
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
         if len(self.calls) <= self.fail_times:
             raise RuntimeError("gmail is down")
-        return "gmail-draft-1"
+        n = len(self.calls) - self.fail_times
+        return f"gmail-draft-{n}" if self.numbered else "gmail-draft-1"
+
+
+class HttpNotFound(Exception):
+    """What Gmail raises for a draft that is already gone (carries a 404 like HttpError)."""
+
+    status_code = 404
+
+
+class StubGmailDelete:
+    """Stub for `delete_gmail_draft`: records calls; ids in `missing` raise a 404."""
+
+    def __init__(self, missing=()):
+        self.calls: list[dict] = []
+        self.missing = set(missing)
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs["draft_id"] in self.missing:
+            raise HttpNotFound("draft not found")
 
 
 def add_message(conn, account, thread, mid, direction, sent_at, body, **kw) -> Message:

@@ -19,6 +19,7 @@ EXPECTED_TABLES = {
     "gap_labels",
     "feedback_labels",
     "eval_runs",
+    "gmail_drafts",
     "schema_migrations",
 }
 
@@ -141,3 +142,37 @@ def test_feedback_labels_is_append_only_and_unique_per_decision(conn, seed):
         with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
             conn.execute(statement)
     assert conn.execute("select count(*) from feedback_labels").fetchone() == (1,)
+
+
+def test_gmail_drafts_is_append_only_with_checked_actions(conn, seed):
+    from relay.models import Draft
+
+    assert "0008_gmail_drafts" in applied_versions(conn)
+    _, thread, _ = seed
+    draft = repo.insert_draft(conn, Draft(thread_id=thread.id, kind="reply", body="Hi"))
+    insert = (
+        "insert into gmail_drafts (draft_id, account_email, gmail_draft_id, action) "
+        "values (%s, 'me@example.test', 'g-1', %s)"
+    )
+    conn.execute(insert, (draft.id, "created"))
+    conn.execute(insert, (draft.id, "replaced"))
+    conn.execute(insert, (draft.id, "deleted"))
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(insert, (draft.id, "sent"))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute(insert, ("00000000-0000-0000-0000-000000000000", "created"))
+    for statement in (
+        "update gmail_drafts set action = 'created'",
+        "delete from gmail_drafts",
+        "truncate gmail_drafts",
+    ):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
+            conn.execute(statement)
+
+    from relay.drafting.gmail_sync import current_gmail_draft_id
+
+    assert conn.execute("select count(*) from gmail_drafts").fetchone() == (3,)
+    assert current_gmail_draft_id(conn, draft.id) is None  # the latest entry is 'deleted'
+    conn.execute(insert, (draft.id, "created"))
+    assert current_gmail_draft_id(conn, draft.id) == "g-1"

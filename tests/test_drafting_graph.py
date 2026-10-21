@@ -9,21 +9,48 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from relay.drafting.graph import MAX_ROUNDS, build_graph, parse_response
+from relay.drafting.gmail_sync import current_gmail_draft_id
+from relay.drafting.graph import (
+    GMAIL_FAILED,
+    GMAIL_OFF,
+    GMAIL_SAVED,
+    MAX_ROUNDS,
+    build_graph,
+    parse_response,
+)
 from relay.drafting.judge import JUDGE_PROMPT_VERSION
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput
-from test_drafting_support import StubDraftModel, StubGmail, StubIntent, StubJudge, seed_world
+from test_drafting_support import (
+    StubDraftModel,
+    StubGmail,
+    StubGmailDelete,
+    StubIntent,
+    StubJudge,
+    seed_world,
+)
 
 
-def make(conn, *, draft=None, judge=None, gmail=None, intent=None):
+def make(conn, *, draft=None, judge=None, gmail=None, intent=None, delete=None):
+    """Graph with stubs. Gmail ids are numbered (gmail-draft-1, -2, ...); `delete` is the
+    stub for deleting Gmail drafts (pass your own to inspect it)."""
     draft = draft or StubDraftModel()
     judge = judge or StubJudge()
-    gmail = gmail or StubGmail()
+    gmail = gmail or StubGmail(numbered=True)
     graph = build_graph(
         conn, draft, judge, gmail, checkpointer=InMemorySaver(),
         intent_model=intent or StubIntent("answer"),
+        delete_gmail_draft=delete or StubGmailDelete(),
     )  # fmt: skip
     return graph, draft, judge, gmail
+
+
+def gmail_log(conn):
+    """The gmail_drafts log as (action, gmail_draft_id, draft body) in write order."""
+    return rows(
+        conn,
+        "select g.action, g.gmail_draft_id, d.body from gmail_drafts g "
+        "join drafts d on d.id = g.draft_id order by g.created_at, g.id",
+    )
 
 
 def start(graph, thread_id, kind="reply", name="run-1", **extra):
@@ -72,7 +99,11 @@ def test_interrupt_payload_follows_the_agent_inbox_schema(conn):
     assert "Used msg-3" in desc  # the rationale
     assert "edit" in desc and "0.70" in desc  # the prediction
     assert "3 message(s)" in desc and "1 meeting(s)" in desc and "Alice Smith" in desc
-    assert "Nothing is sent" in desc
+    assert GMAIL_SAVED in desc and desc.count(GMAIL_SAVED) == 1
+    assert GMAIL_SAVED == (
+        "A draft of this reply is already saved in your Gmail thread. Send it from Gmail, "
+        "or edit here to update it. Ignore removes it from Gmail."
+    )
 
 
 # --- accept ---------------------------------------------------------------------------
@@ -104,11 +135,13 @@ def test_accept_path(conn):
     assert d[8]["meetings"] == [str(w.meeting.id)]
     assert d[8]["decisions"] == [str(w.past_decision.id)]
     assert d[8]["context_used"] == ["msg-3", "style-1"] and d[8]["round"] == 1
-    # nothing decided, nothing sent yet
+    # nothing decided yet, but the Gmail draft is already in the thread, logged as created
     assert rows(conn, f"select count(*) from decisions where draft_id <> '{w.past_draft.id}'") == [
         (0,)
     ]
-    assert gmail.calls == []
+    assert len(gmail.calls) == 1
+    assert gmail_log(conn) == [("created", "gmail-draft-1", d[1])]
+    assert result["gmail_draft_id"] == "gmail-draft-1"
 
     result = graph.invoke(Command(resume=accept_response(payload)), config)
 
@@ -128,6 +161,7 @@ def test_accept_path(conn):
     assert draft_id == result["draft_id"]
     assert result["decision"]["label"] == "accept"
     assert result["gmail_draft_id"] == "gmail-draft-1"
+    assert gmail_log(conn) == [("created", "gmail-draft-1", d[1])]  # accept left it alone
     assert gmail.calls == [
         {
             "email": "me@example.test",
@@ -144,24 +178,72 @@ def test_accept_path(conn):
 
 def test_accept_with_the_bare_object_and_skip_gmail(conn):
     w = seed_world(conn)
-    graph, _, _, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, _, _, gmail = make(conn, delete=delete)
     config, result = start(graph, w.thread.id, skip_gmail=True)
+    assert GMAIL_OFF in interrupt_payload(result)["description"]
+    assert gmail.calls == [] and rows(conn, "select count(*) from gmail_drafts") == [(0,)]
     result = graph.invoke(Command(resume={"type": "accept", "args": None}), config)
     assert result["decision"]["label"] == "accept"
     assert result["gmail_draft_id"] is None
     assert gmail.calls == []
+    assert rows(conn, "select count(*) from gmail_drafts") == [(0,)]
 
 
-def test_gmail_failure_can_be_retried_without_a_second_decision(conn):
+def test_skip_gmail_never_touches_gmail_on_edit_ignore_or_redraft(conn):
     w = seed_world(conn)
-    graph, _, _, gmail = make(conn, gmail=StubGmail(fail_times=1))
+    delete = StubGmailDelete()
+    graph, _, _, gmail = make(conn, delete=delete)
+    config, _ = start(graph, w.thread.id, skip_gmail=True)
+    graph.invoke(Command(resume=[{"type": "response", "args": "Shorter"}]), config)
+    edit = {"type": "edit", "args": {"action": "x", "args": {"body": "Edited."}}}
+    graph.invoke(Command(resume=[edit]), config)
+    config2, _ = start(graph, w.thread.id, name="run-2", skip_gmail=True)
+    graph.invoke(Command(resume=[{"type": "ignore", "args": None}]), config2)
+    assert gmail.calls == [] and delete.calls == []
+    assert rows(conn, "select count(*) from gmail_drafts") == [(0,)]
+
+
+def test_a_gmail_failure_when_drafting_does_not_block_the_card_and_accept_saves_it(conn):
+    w = seed_world(conn)
+    graph, _, _, gmail = make(conn, gmail=StubGmail(fail_times=1, numbered=True))
     config, result = start(graph, w.thread.id)
+    payload = interrupt_payload(result)  # the card is shown anyway
+    assert GMAIL_FAILED in payload["description"] and GMAIL_SAVED not in payload["description"]
+    assert result["gmail_draft_id"] is None and rows(conn, "select count(*) from gmail_drafts") == [
+        (0,)
+    ]
+
+    result = graph.invoke(Command(resume=accept_response(payload)), config)
+    assert result["gmail_draft_id"] == "gmail-draft-1" and len(gmail.calls) == 2
+    assert [r[:2] for r in gmail_log(conn)] == [("created", "gmail-draft-1")]
+    assert rows(conn, f"select count(*) from decisions where draft_id <> '{w.past_draft.id}'") == [
+        (1,)
+    ]
+
+
+def test_a_gmail_failure_after_the_edit_can_be_retried_without_a_second_decision(conn):
+    w = seed_world(conn)
+
+    class FailsOnSecondCall(StubGmail):
+        def __call__(self, **kwargs):
+            if len(self.calls) == 1:
+                self.calls.append(kwargs)
+                raise RuntimeError("gmail is down")
+            return super().__call__(**kwargs)
+
+    gmail = FailsOnSecondCall(numbered=True)
+    delete = StubGmailDelete()
+    graph, _, _, _ = make(conn, gmail=gmail, delete=delete)
+    config, _ = start(graph, w.thread.id)
+    edit = {"type": "edit", "args": {"action": "x", "args": {"body": "Edited body."}}}
     with pytest.raises(RuntimeError, match="gmail is down"):
-        graph.invoke(Command(resume=accept_response(interrupt_payload(result))), config)
-    assert len(gmail.calls) == 1
+        graph.invoke(Command(resume=[edit]), config)
 
     result = graph.invoke(None, config)  # retry from the checkpoint
-    assert result["gmail_draft_id"] == "gmail-draft-1" and len(gmail.calls) == 2
+    assert result["gmail_draft_id"] is not None
+    assert [r[0] for r in gmail_log(conn)] == ["created", "replaced"]
+    assert gmail.calls[-1]["body"] == "Edited body."
     assert rows(conn, f"select count(*) from decisions where draft_id <> '{w.past_draft.id}'") == [
         (1,)
     ]
@@ -172,7 +254,8 @@ def test_gmail_failure_can_be_retried_without_a_second_decision(conn):
 
 def test_edit_path_classifies_and_drafts_the_edited_body(conn):
     w = seed_world(conn)
-    graph, draft, judge, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, draft, judge, gmail = make(conn, delete=delete)
     config, result = start(graph, w.thread.id)
     payload = interrupt_payload(result)
     original = payload["action_request"]["args"]["body"]
@@ -211,10 +294,17 @@ def test_edit_path_classifies_and_drafts_the_edited_body(conn):
     # the judge saw both texts and the context the draft had
     (jp,) = judge.calls
     assert original in jp.user and edited in jp.user and "msg-3" in jp.user
-    # Gmail got the edited body
-    (call,) = gmail.calls
+    # the Gmail draft was swapped: the old one deleted, a new one with the edited body created
+    first, call = gmail.calls
+    assert first["body"] == original
     assert call["body"] == edited and call["to"] == ["alice@example.test"]
-    assert result["gmail_draft_id"] == "gmail-draft-1"
+    assert delete.calls == [{"email": "me@example.test", "draft_id": "gmail-draft-1"}]
+    assert result["gmail_draft_id"] == "gmail-draft-2"
+    assert gmail_log(conn) == [
+        ("created", "gmail-draft-1", original),
+        ("replaced", "gmail-draft-2", original),
+    ]
+    assert current_gmail_draft_id(conn, result["draft_id"]) == "gmail-draft-2"
 
 
 def test_edit_can_change_recipients_and_subject(conn):
@@ -235,7 +325,7 @@ def test_edit_can_change_recipients_and_subject(conn):
     }
     result = graph.invoke(Command(resume=[edit]), config)
     assert result["decision"]["edit_category"] == "style_tone"
-    (call,) = gmail.calls
+    call = gmail.calls[-1]
     assert call["to"] == ["alice@example.test", "bob@example.test"]
     assert call["subject"] == "Re: Sync on Thursday"
     assert args["subject"] == "Re: Planning sync"
@@ -257,7 +347,7 @@ def test_edit_that_changes_nothing_in_the_body_skips_the_judge(conn):
         f"select label, edit_category, diff from decisions where draft_id <> '{w.past_draft.id}'",
     )
     assert (label, category, diff) == ("edit", None, [])
-    assert judge.calls == [] and gmail.calls[0]["subject"] == "New subject"
+    assert judge.calls == [] and gmail.calls[-1]["subject"] == "New subject"
 
 
 # --- respond --------------------------------------------------------------------------
@@ -265,7 +355,8 @@ def test_edit_that_changes_nothing_in_the_body_skips_the_judge(conn):
 
 def test_respond_redrafts_with_the_feedback_and_caps_at_three_rounds(conn):
     w = seed_world(conn)
-    graph, draft, judge, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, draft, judge, gmail = make(conn, delete=delete)
     config, result = start(graph, w.thread.id)
     p1 = interrupt_payload(result)
     assert p1["config"]["allow_respond"] is True and "round 1 of 3" in p1["description"]
@@ -321,28 +412,54 @@ def test_respond_redrafts_with_the_feedback_and_caps_at_three_rounds(conn):
         conn,
         "select count(*) from decisions where label = 'respond'",
     ) == [(3,)]
-    assert gmail.calls == []
+    # one Gmail draft per round, each replacing the last; the final respond removes the third
+    assert len(gmail.calls) == 3
+    assert [r[0] for r in gmail_log(conn)] == [
+        "created", "deleted", "replaced", "deleted", "replaced", "deleted",
+    ]  # fmt: skip
+    assert delete.calls == [
+        {"email": "me@example.test", "draft_id": f"gmail-draft-{n}"} for n in (1, 2, 3)
+    ]
 
 
-def test_respond_then_accept_drafts_gmail_with_the_new_body(conn):
+def test_respond_then_accept_leaves_the_replacement_draft_in_gmail(conn):
     w = seed_world(conn)
-    graph, _, _, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, _, _, gmail = make(conn, delete=delete)
     config, _ = start(graph, w.thread.id)
     result = graph.invoke(Command(resume=[{"type": "response", "args": "Shorter"}]), config)
+    # the re-draft replaced the Gmail draft before the second card was shown
+    assert len(gmail.calls) == 2 and "(draft 2)" in gmail.calls[1]["body"]
+    assert delete.calls == [{"email": "me@example.test", "draft_id": "gmail-draft-1"}]
     p2 = interrupt_payload(result)
+    assert result["gmail_draft_id"] == "gmail-draft-2"
+
     result = graph.invoke(Command(resume=accept_response(p2)), config)
-    assert result["gmail_draft_id"] == "gmail-draft-1"
-    assert "(draft 2)" in gmail.calls[0]["body"]
+    assert result["gmail_draft_id"] == "gmail-draft-2"
+    assert len(gmail.calls) == 2  # accept created nothing new
     labels = [r[0] for r in rows(conn, "select label from decisions order by created_at, id")]
     assert labels[-2:] == ["respond", "accept"]
+
+    # 'deleted' is logged against the OLD draft row, 'replaced' against the NEW one
+    log = gmail_log(conn)
+    assert [(a, g) for a, g, _ in log] == [
+        ("created", "gmail-draft-1"),
+        ("deleted", "gmail-draft-1"),
+        ("replaced", "gmail-draft-2"),
+    ]
+    assert "(draft 1)" in log[1][2] and "(draft 2)" in log[2][2]
+    assert current_gmail_draft_id(conn, result["draft_id"]) == "gmail-draft-2"
+    old = rows(conn, "select id from drafts where body like '%(draft 1)%'")[0][0]
+    assert current_gmail_draft_id(conn, old) is None
 
 
 # --- ignore ---------------------------------------------------------------------------
 
 
-def test_ignore_logs_a_decision_and_never_calls_gmail(conn):
+def test_ignore_logs_a_decision_and_deletes_the_gmail_draft(conn):
     w = seed_world(conn)
-    graph, _, judge, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, _, judge, gmail = make(conn, delete=delete)
     config, _ = start(graph, w.thread.id)
     result = graph.invoke(Command(resume=[{"type": "ignore", "args": None}]), config)
     assert "__interrupt__" not in result
@@ -352,8 +469,21 @@ def test_ignore_logs_a_decision_and_never_calls_gmail(conn):
         f"where draft_id <> '{w.past_draft.id}'",
     )
     assert (label, final_body, category, feedback) == ("ignore", None, None, None)
-    assert gmail.calls == [] and judge.calls == []
+    assert len(gmail.calls) == 1 and judge.calls == []  # saved when drafted, never re-created
+    assert delete.calls == [{"email": "me@example.test", "draft_id": "gmail-draft-1"}]
+    assert [a for a, _, _ in gmail_log(conn)] == ["created", "deleted"]
     assert result.get("gmail_draft_id") is None
+    assert current_gmail_draft_id(conn, result["draft_id"]) is None
+
+
+def test_ignore_when_the_gmail_draft_is_already_gone_still_logs_deleted(conn):
+    w = seed_world(conn)
+    delete = StubGmailDelete(missing={"gmail-draft-1"})  # e.g. the user already deleted it
+    graph, *_ = make(conn, delete=delete)
+    config, _ = start(graph, w.thread.id)
+    result = graph.invoke(Command(resume=[{"type": "ignore", "args": None}]), config)
+    assert "__interrupt__" not in result and len(delete.calls) == 1
+    assert [a for a, _, _ in gmail_log(conn)] == ["created", "deleted"]
 
 
 def _user_decisions(conn, w):
@@ -377,7 +507,8 @@ def test_interrupt_description_ends_with_the_ignore_hint(conn):
 
 def test_respond_ignore_with_a_reason_is_an_ignore_decision_without_a_redraft(conn):
     w = seed_world(conn)
-    graph, draft, judge, gmail = make(conn)
+    delete = StubGmailDelete()
+    graph, draft, judge, gmail = make(conn, delete=delete)
     config, _ = start(graph, w.thread.id)
 
     result = graph.invoke(
@@ -389,7 +520,9 @@ def test_respond_ignore_with_a_reason_is_an_ignore_decision_without_a_redraft(co
     assert result["decision"]["label"] == "ignore"
     assert len(draft.calls) == 1
     assert rows(conn, f"select count(*) from drafts where thread_id = '{w.thread.id}'") == [(1,)]
-    assert gmail.calls == [] and judge.calls == []
+    assert len(gmail.calls) == 1 and judge.calls == []
+    assert [d["draft_id"] for d in delete.calls] == ["gmail-draft-1"]
+    assert [a for a, _, _ in gmail_log(conn)] == ["created", "deleted"]
 
 
 @pytest.mark.parametrize(
@@ -440,17 +573,19 @@ def _labels(conn, w):
 def test_a_plain_language_reason_closes_the_card_without_a_redraft(conn, text):
     w = seed_world(conn)
     intent = StubIntent("ignore_reason")
-    graph, draft, judge, gmail = make(conn, intent=intent)
+    delete = StubGmailDelete()
+    graph, draft, judge, gmail = make(conn, intent=intent, delete=delete)
     config, _ = start(graph, w.thread.id)
 
     result = graph.invoke(Command(resume=[{"type": "response", "args": text}]), config)
 
     assert "__interrupt__" not in result
     assert result["decision"]["label"] == "ignore"
+    assert [d["draft_id"] for d in delete.calls] == ["gmail-draft-1"]
     assert len(draft.calls) == 1 and len(intent.calls) == 1
     assert _user_decisions(conn, w) == [("ignore", text, None)]
     assert _labels(conn, w) == [("ignore_reason", "stub-intent", "intent-v1")]
-    assert gmail.calls == [] and judge.calls == []
+    assert len(gmail.calls) == 1 and judge.calls == []
     assert rows(conn, f"select count(*) from drafts where thread_id = '{w.thread.id}'") == [(1,)]
 
 

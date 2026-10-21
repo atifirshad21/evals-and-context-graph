@@ -8,8 +8,9 @@ from datetime import timedelta
 import pytest
 
 from relay import repo, watch
+from relay.drafting.gmail_sync import current_gmail_draft_id, log_gmail_draft
 from relay.models import Decision, Draft
-from test_drafting_support import StubJudge, add_message, day, seed_world
+from test_drafting_support import StubGmailDelete, StubJudge, add_message, day, seed_world
 from test_watch_run_once import NOW, FakeHttp, isolated  # noqa: F401  (autouse fixture)
 
 DRAFT_BODY = "Hi Alice,\n\nThursday at 3pm works for me, see you then.\n\nPat"
@@ -55,10 +56,11 @@ def put_state(w, extra=None):
     watch.save_state(watch.state_path(), {str(w.thread.id): entry})
 
 
-def cycle(conn, http, judge=None):
+def cycle(conn, http, judge=None, delete_gmail_draft=None):
     return watch.run_once(
-        conn, accounts=["me@example.test"], http=http, now=NOW, judge_model=judge, submit=True
-    )
+        conn, accounts=["me@example.test"], http=http, now=NOW, judge_model=judge, submit=True,
+        delete_gmail_draft=delete_gmail_draft or StubGmailDelete(),
+    )  # fmt: skip
 
 
 def decisions(conn):
@@ -286,3 +288,124 @@ def test_submission_records_kind_and_message_id(conn):
 @pytest.mark.parametrize("url", ["http://x/threads/abc"])
 def test_urllib_client_has_delete(url):
     assert callable(watch.UrllibHttp().delete)
+
+
+# --- the agent's Gmail draft must not linger ------------------------------------------
+
+
+def gmail_actions(conn, draft_id):
+    return [
+        r[0]
+        for r in conn.execute(
+            "select action from gmail_drafts where draft_id = %s order by created_at, id",
+            (draft_id,),
+        )
+    ]
+
+
+def test_a_reply_written_by_hand_deletes_the_agents_gmail_draft(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    put_state(w)
+    add_message(conn, w.me, w.thread, "m5", "outbound", day(3.5), "Totally different reply text.")
+    delete = StubGmailDelete()
+
+    report = cycle(conn, DeleteHttp(), StubJudge(), delete)
+
+    assert delete.calls == [{"email": "me@example.test", "draft_id": "g-1"}]
+    assert gmail_actions(conn, draft.id) == ["created", "deleted"]
+    assert current_gmail_draft_id(conn, draft.id) is None
+    assert len(decisions(conn)) == 1 and report.errors == []
+
+    cycle(conn, DeleteHttp(), StubJudge(), delete)  # nothing left to delete the next cycle
+    assert len(delete.calls) == 1
+
+
+def test_sending_our_draft_from_gmail_is_a_404_on_delete_and_still_logs(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    put_state(w)
+    add_message(conn, w.me, w.thread, "m5", "outbound", day(3.5), DRAFT_BODY)  # sent as written
+    delete = StubGmailDelete(missing={"g-1"})  # Gmail removed the draft when it was sent
+
+    report = cycle(conn, DeleteHttp(), StubJudge(), delete)
+
+    assert decisions(conn)[0][0] == "accept"
+    assert len(delete.calls) == 1 and report.errors == []
+    assert gmail_actions(conn, draft.id) == ["created", "deleted"]
+
+
+def test_no_gmail_draft_means_no_delete_call(conn):
+    w = seed_world(conn)
+    seed_draft(conn, w)
+    put_state(w)
+    add_message(conn, w.me, w.thread, "m5", "outbound", day(3.5), DRAFT_BODY)
+    delete = StubGmailDelete()
+    cycle(conn, DeleteHttp(), StubJudge(), delete)
+    assert delete.calls == []
+
+
+def test_a_failed_gmail_delete_is_reported_and_does_not_undo_the_decision(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    put_state(w)
+    add_message(conn, w.me, w.thread, "m5", "outbound", day(3.5), DRAFT_BODY)
+
+    def broken(**kw):
+        raise RuntimeError("gmail is down")
+
+    report = cycle(conn, DeleteHttp(), StubJudge(), broken)
+
+    assert len(decisions(conn)) == 1 and report.resolved_accept == 1
+    assert any("deleting gmail draft" in e for e in report.errors)
+    assert gmail_actions(conn, draft.id) == ["created"]  # left for `relay draft gmail-sync`
+
+
+def test_dry_run_deletes_no_gmail_draft(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    put_state(w)
+    add_message(conn, w.me, w.thread, "m5", "outbound", day(3.5), DRAFT_BODY)
+    delete = StubGmailDelete()
+    state = watch.load_state(watch.state_path(), NOW)
+    watch.resolve_answered(
+        conn, http=DeleteHttp(), state=state, dry_run=True, now=NOW, delete_gmail_draft=delete
+    )
+    assert delete.calls == [] and current_gmail_draft_id(conn, draft.id) == "g-1"
+
+
+class _Gone(DeleteHttp):
+    def get(self, url):
+        import urllib.error
+
+        raise urllib.error.HTTPError(url, 404, "not found", None, None)
+
+
+def test_a_card_that_is_gone_takes_the_undecided_gmail_draft_with_it(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    put_state(w)
+    delete = StubGmailDelete()
+
+    report = cycle(conn, _Gone(), StubJudge(), delete)
+
+    assert saved_entry(w)["resolved_label"] == "card_gone" and report.errors == []
+    assert delete.calls == [{"email": "me@example.test", "draft_id": "g-1"}]
+    assert gmail_actions(conn, draft.id) == ["created", "deleted"]
+    assert decisions(conn) == []
+
+
+def test_a_card_that_is_gone_keeps_the_gmail_draft_of_an_accepted_draft(conn):
+    w = seed_world(conn)
+    draft = seed_draft(conn, w)
+    log_gmail_draft(conn, draft.id, "me@example.test", "g-1", "created")
+    repo.insert_decision(conn, Decision(draft_id=draft.id, label="accept", final_body=DRAFT_BODY))
+    put_state(w)
+    delete = StubGmailDelete()
+    cycle(conn, _Gone(), StubJudge(), delete)
+    assert delete.calls == [] and current_gmail_draft_id(conn, draft.id) == "g-1"

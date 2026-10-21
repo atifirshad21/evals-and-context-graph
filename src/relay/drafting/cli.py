@@ -262,10 +262,11 @@ def run(
     thread_id: Annotated[UUID, typer.Option("--thread-id", help="Thread to draft for.")],
     kind: Annotated[Kind, typer.Option("--kind", help="reply or followup.")] = Kind.reply,
     no_gmail: Annotated[
-        bool, typer.Option("--no-gmail", help="Log decisions but never create a Gmail draft.")
+        bool, typer.Option("--no-gmail", help="Log decisions but never touch Gmail drafts.")
     ] = False,
 ) -> None:
-    """Draft, review in the terminal, log the decision, and (on accept/edit) save a Gmail draft."""
+    """Draft, review in the terminal and log the decision. The draft is saved in Gmail right
+    away (edit updates it, ignore removes it) unless --no-gmail is given."""
     with db.connect() as conn:
         graph = _make_graph(conn)
         config = {"configurable": {"thread_id": f"draft-{thread_id}"}}
@@ -291,6 +292,23 @@ def run(
         typer.echo("Round limit reached; feedback logged, no further draft.")
     elif decision["label"] == "ignore" and decision.get("feedback"):
         typer.echo("Reason logged; no further draft.")
+
+
+@app.command("gmail-sync")
+def gmail_sync_cmd(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report what would change; touch nothing.")
+    ] = False,
+) -> None:
+    """Reconcile Gmail drafts with the decision log (one-off backfill for waiting cards).
+
+    Creates the Gmail draft for every draft whose Agent Inbox card is still waiting and
+    has none, and deletes the Gmail draft of anything ignored or answered by hand. Only
+    drafts are created or deleted; nothing is sent.
+    """
+    from relay.drafting import gmail_sync
+
+    typer.echo(gmail_sync.run(dry_run=dry_run).as_text())
 
 
 @app.command("prefs")

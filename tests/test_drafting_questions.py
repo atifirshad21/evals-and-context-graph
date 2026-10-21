@@ -43,6 +43,7 @@ from relay.models import Account, Decision, Draft
 from test_drafting_support import (
     StubDraftModel,
     StubGmail,
+    StubGmailDelete,
     StubJudge,
     add_message,
     add_thread,
@@ -204,7 +205,8 @@ def test_base_rates_fall_back_to_a_neutral_prior_when_history_is_thin(conn, acct
 
 def make(conn, *outputs):
     draft = StubDraftModel(list(outputs))
-    graph = build_graph(conn, draft, StubJudge(), StubGmail(), checkpointer=InMemorySaver())
+    graph = build_graph(conn, draft, StubJudge(), StubGmail(), checkpointer=InMemorySaver(),
+                          delete_gmail_draft=StubGmailDelete())  # fmt: skip
     return graph, draft
 
 
@@ -333,7 +335,14 @@ def wired(conn, fresh_db, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_make_graph",
-        lambda c: build_graph(c, draft, StubJudge(), StubGmail(), checkpointer=InMemorySaver()),
+        lambda c: build_graph(
+            c,
+            draft,
+            StubJudge(),
+            StubGmail(),
+            checkpointer=InMemorySaver(),
+            delete_gmail_draft=StubGmailDelete(),
+        ),  # fmt: skip,
     )
     monkeypatch.delenv("VISUAL", raising=False)
     monkeypatch.delenv("EDITOR", raising=False)
@@ -367,7 +376,12 @@ def test_cli_without_questions_prints_no_questions_block(conn, wired, monkeypatc
         cli,
         "_make_graph",
         lambda c: build_graph(
-            c, StubDraftModel(), StubJudge(), StubGmail(), checkpointer=InMemorySaver()
+            c,
+            StubDraftModel(),
+            StubJudge(),
+            StubGmail(),
+            checkpointer=InMemorySaver(),
+            delete_gmail_draft=StubGmailDelete(),
         ),
     )
     result = runner.invoke(

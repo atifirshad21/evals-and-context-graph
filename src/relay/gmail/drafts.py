@@ -94,6 +94,60 @@ def delete_draft(email: str, draft_id: str, client: Any = None) -> None:
     client.delete_draft(draft_id)
 
 
+def is_not_found(exc: BaseException) -> bool:
+    """True for an HTTP 404 from Gmail (an HttpError, or anything carrying a 404 status)."""
+    resp = getattr(exc, "resp", None)
+    for status in (getattr(resp, "status", None), getattr(exc, "status_code", None),
+                   getattr(exc, "code", None)):  # fmt: skip
+        if status == 404:
+            return True
+    return False
+
+
+def delete_draft_if_exists(email: str, draft_id: str, client: Any = None) -> bool:
+    """Delete a draft; a draft that is already gone (404) is fine. Returns True if deleted.
+
+    Gmail removes a draft itself when the user sends it, so a 404 is the normal outcome
+    for a draft the user sent from Gmail. Removes only the draft; nothing is sent.
+    """
+    client = client or GmailClient.for_account(email)
+    try:
+        client.delete_draft(draft_id)
+    except Exception as exc:  # noqa: BLE001 - only 404 is tolerated, the rest re-raises
+        if is_not_found(exc):
+            return False
+        raise
+    return True
+
+
+def replace_reply_draft(
+    email: str,
+    old_draft_id: str | None,
+    *,
+    provider_thread_id: str,
+    to: list[str],
+    subject: str,
+    body: str,
+    in_reply_to_provider_message_id: str | None = None,
+    cc: list[str] | None = None,
+    client: Any = None,
+) -> str:
+    """Delete the old Gmail draft (a 404 is fine), create a new reply draft, return its id."""
+    client = client or GmailClient.for_account(email)
+    if old_draft_id:
+        delete_draft_if_exists(email, old_draft_id, client=client)
+    return create_reply_draft(
+        email=email,
+        provider_thread_id=provider_thread_id,
+        to=to,
+        subject=subject,
+        body=body,
+        in_reply_to_provider_message_id=in_reply_to_provider_message_id,
+        cc=cc,
+        client=client,
+    )
+
+
 def list_drafts(email: str, client: Any = None) -> list[dict[str, Any]]:
     """Return `[{id, message_id, thread_id, snippet}]` for the account's drafts."""
     client = client or GmailClient.for_account(email)

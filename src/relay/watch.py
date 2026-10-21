@@ -3,7 +3,7 @@
 Each cycle syncs new mail, triages it, finds silent threads and missed emails, submits
 every thread that needs a draft to the LangGraph server (so a card appears in Agent
 Inbox), and links outcomes as replies arrive. It never sends mail: the user sends from
-Gmail themselves, and the drafting graph only ever saves Gmail drafts after approval.
+Gmail themselves; the drafting graph only saves, replaces and deletes Gmail drafts.
 
 Every step runs in its own try/except, so one failure never stops the rest of the cycle.
 Submissions are remembered in memory and in a small JSON file (`RELAY_WATCH_STATE`,
@@ -17,6 +17,7 @@ import os
 import time
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from relay.drafting.answered import counterpart_emails, user_replied_after
 from relay.drafting.backfill import ACCEPT_THRESHOLD, MIN_REPLY_CHARS, similarity
 from relay.drafting.cli import pending_candidates
 from relay.drafting.context import gather
+from relay.drafting.gmail_sync import is_open, remove_gmail_draft
 from relay.drafting.graph import model_name
 from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
 from relay.drafting.quoting import strip_quoted
@@ -269,6 +271,7 @@ def run_once(
     now: datetime | None = None,
     state_file: Path | None = None,
     judge_model: JudgeModel | None = None,
+    delete_gmail_draft: Callable[..., Any] | None = None,
 ) -> WatchReport:
     """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
     connection with one reconnect retry; pass a connection (tests) to use it throughout."""
@@ -326,7 +329,7 @@ def run_once(
 
     # 3a. cards the user already answered in Gmail become decisions and are closed
     _resolve_step(conn, http, server, now, report, state_file or state_path(), judge_model,
-                  close_cards=submit)  # fmt: skip
+                  close_cards=submit, delete_gmail_draft=delete_gmail_draft)  # fmt: skip
 
     # 3b. submit threads that want a draft
     if submit:
@@ -351,6 +354,7 @@ def _resolve_step(
     judge_model: JudgeModel | None,
     *,
     close_cards: bool,
+    delete_gmail_draft: Callable[..., Any] | None = None,
 ) -> None:
     try:
         state = load_state(path, now)
@@ -367,6 +371,7 @@ def _resolve_step(
             judge_model=judge_model,
             server=server,
             now=now,
+            delete_gmail_draft=delete_gmail_draft,
         )
         report.cards_gone = sum(
             1 for k, e in state.items() if e.get("resolved_label") == CARD_GONE and k not in before
@@ -587,6 +592,15 @@ def _ensure_alive(conn, reconnect, owned: list):
     return fresh
 
 
+def _drop_gmail_draft(conn, draft_id, delete, errors: list[str], key: str) -> None:
+    """Delete the Gmail draft held for `draft_id` and log it; a failure is reported and left
+    for `relay draft gmail-sync` rather than blocking the resolution."""
+    try:
+        remove_gmail_draft(conn, draft_id, delete)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_err(f"deleting gmail draft {key}", exc))
+
+
 def _resolve_entry(
     conn,
     key: str,
@@ -600,6 +614,7 @@ def _resolve_entry(
     dry_run: bool,
     now: datetime,
     reconnect=None,
+    delete_gmail_draft: Callable[..., Any] | None = None,
 ) -> Resolution | None:
     """Resolve one state entry on `conn`. May be re-run on a new connection after an
     OperationalError, so a judge verdict and the fresh flag live in `ctx` across runs."""
@@ -662,6 +677,9 @@ def _resolve_entry(
                         source="inbox",
                     ),
                 )
+                # The user answered by hand (or sent our draft, which Gmail already removed):
+                # the agent's Gmail draft must not linger. A 404 on delete still logs.
+                _drop_gmail_draft(conn, draft["id"], delete_gmail_draft, errors, key)
                 entry["resolved_at"] = now.isoformat()
                 entry["resolved_label"] = label
                 entry["card_closed"] = False
@@ -682,6 +700,24 @@ def _resolve_entry(
             db.close_quietly(extra)
 
 
+def _drop_gone_gmail_draft(conn, key: str, entry, delete, errors: list[str]) -> None:
+    """A card deleted from the server leaves no one to review its Gmail draft: remove it,
+    unless the user already accepted or edited the draft (then it is theirs to send)."""
+
+    def work(c):
+        draft = _find_draft(c, key, entry.get("kind"), entry.get("message_id"))
+        if draft is not None and is_open(c, draft["id"]):
+            remove_gmail_draft(c, draft["id"], delete)
+
+    try:
+        if conn is None:
+            db.with_fresh_conn(work)
+        else:
+            work(conn)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_err(f"deleting gmail draft {key}", exc))
+
+
 def resolve_answered(
     conn,
     *,
@@ -691,6 +727,7 @@ def resolve_answered(
     dry_run: bool = False,
     server: str = DEFAULT_SERVER,
     now: datetime | None = None,
+    delete_gmail_draft: Callable[..., Any] | None = None,
 ) -> tuple[list[Resolution], list[str]]:
     """Turn replies the user sent from Gmail into decisions, then close their cards.
 
@@ -702,6 +739,10 @@ def resolve_answered(
     retry), so a failure or a slow judge call on one entry cannot poison the rest. An
     entry with no reply yet whose server thread is gone (404) is marked
     `resolved_label="card_gone"` and skipped from then on; no decision is written.
+
+    The agent's Gmail draft (see `gmail_drafts`) is deleted when the user's own reply
+    resolves a card, and when a card is gone unless the user had accepted or edited it.
+    `delete_gmail_draft(email=, draft_id=)` is injectable for tests.
     """
     now = now or datetime.now(UTC)
     server = server.rstrip("/")
@@ -727,6 +768,7 @@ def resolve_answered(
                     entry["card_closed"] = True
                     entry["resolved_at"] = now.isoformat()
                     entry["resolved_label"] = CARD_GONE
+                    _drop_gone_gmail_draft(conn, key, entry, delete_gmail_draft, errors)
                     continue
             ctx: dict[str, Any] = {}
 
@@ -734,6 +776,7 @@ def resolve_answered(
                 return _resolve_entry(
                     c, key, entry, http=http, server=server, judge_box=judge_box, ctx=ctx,
                     errors=errors, dry_run=dry_run, now=now, reconnect=reconnect,
+                    delete_gmail_draft=delete_gmail_draft,
                 )  # fmt: skip
 
             if conn is None:

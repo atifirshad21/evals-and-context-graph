@@ -119,6 +119,64 @@ def test_delete_draft_calls_client():
     assert client.deleted == ["d1"]
 
 
+class NotFound(Exception):
+    """Looks like googleapiclient's HttpError for a 404: carries `resp.status`."""
+
+    def __init__(self):
+        super().__init__("not found")
+        self.resp = type("Resp", (), {"status": 404})()
+
+
+class GoneClient(FakeClient):
+    def delete_draft(self, draft_id):
+        self.deleted.append(draft_id)
+        raise NotFound()
+
+
+def test_delete_draft_if_exists_tolerates_a_404_only():
+    client = GoneClient()
+    assert drafts.delete_draft_if_exists("me@example.test", "d1", client=client) is False
+    assert client.deleted == ["d1"]
+
+    class Broken(FakeClient):
+        def delete_draft(self, draft_id):
+            raise RuntimeError("500")
+
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        drafts.delete_draft_if_exists("me@example.test", "d1", client=Broken())
+    assert drafts.delete_draft_if_exists("me@example.test", "d1", client=FakeClient()) is True
+
+
+def test_replace_reply_draft_deletes_the_old_one_then_creates_the_new():
+    client = FakeClient(_parent("<abc@mail.test>"))
+    new_id = drafts.replace_reply_draft(
+        "me@example.test",
+        "old-1",
+        provider_thread_id="thread-9",
+        to=["a@example.test"],
+        subject="Lunch",
+        body="New body.",
+        in_reply_to_provider_message_id="pm1",
+        client=client,
+    )
+    assert new_id == "draft-1" and client.deleted == ["old-1"]
+    thread_id, raw = client.created[0]
+    msg = _decode(raw)
+    assert thread_id == "thread-9" and msg.get_content().strip() == "New body."
+    assert msg["In-Reply-To"] == "<abc@mail.test>" and msg["Subject"] == "Re: Lunch"
+
+
+def test_replace_reply_draft_tolerates_a_missing_old_draft():
+    client = GoneClient()
+    new_id = drafts.replace_reply_draft(
+        "me@example.test", "old-1", provider_thread_id="t", to=["a@example.test"],
+        subject="Lunch", body="x", client=client,
+    )  # fmt: skip
+    assert new_id == "draft-1" and client.deleted == ["old-1"] and len(client.created) == 1
+
+
 def test_list_drafts_shape():
     assert drafts.list_drafts("me@example.test", client=FakeClient()) == [
         {"id": "d1", "message_id": "m1", "thread_id": "t1", "snippet": "hi"},

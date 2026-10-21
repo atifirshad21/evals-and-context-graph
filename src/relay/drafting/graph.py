@@ -1,12 +1,16 @@
 """LangGraph drafting workflow with a human in the loop.
 
-    gather -> draft -> record_draft -> review (interrupt) -> apply_decision
-                ^                                               |  respond (max 3 rounds)
-                +-----------------------------------------------+
-                                       accept / edit -> gmail_draft -> END
+    gather -> draft -> record_draft -> gmail_draft -> review (interrupt) -> apply_decision
+                ^                                                               |
+                +---------------- respond (max 3 rounds) -----------------------+
+                                  accept / edit / ignore -> gmail_apply -> END
 
-Every draft and every human decision is appended to the event log. The only
-Gmail action is creating a DRAFT in the user's mailbox; nothing here sends mail.
+Every draft and every human decision is appended to the event log. The only Gmail
+actions are creating, replacing and deleting a DRAFT in the user's mailbox; nothing here
+sends mail. The Gmail draft is saved right after the draft is recorded, so it is in the
+thread before the human has looked at the card; later decisions keep it in step:
+accept leaves it, edit replaces it, a respond re-draft replaces it, ignore deletes it.
+Each Gmail change is logged in `gmail_drafts`.
 
 Human-in-the-loop follows the Agent Inbox schema (HumanInterrupt out, a list with
 one HumanResponse back), so the same graph runs in Agent Inbox via `langgraph dev`
@@ -33,6 +37,11 @@ from relay import preferences as prefs_mod
 from relay import repo
 from relay.drafting import context as ctx
 from relay.drafting.calibration import compute_base_rates
+from relay.drafting.gmail_sync import (
+    current_gmail_draft_id,
+    delete_tolerating_404,
+    log_gmail_draft,
+)
 from relay.drafting.judge import (
     EditVerdict,
     JudgeModel,
@@ -56,6 +65,15 @@ MAX_ROUNDS = 3
 ACTION_NAME = "send_email_draft"
 HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
 QUESTIONS_HEADER = "The agent needs from you:"
+GMAIL_SAVED = (
+    "A draft of this reply is already saved in your Gmail thread. Send it from Gmail, "
+    "or edit here to update it. Ignore removes it from Gmail."
+)
+GMAIL_FAILED = (
+    "Saving a draft in your Gmail thread failed just now. Accept or edit here and it "
+    "will be saved then. Nothing is sent."
+)
+GMAIL_OFF = "Gmail drafts are off for this run. Nothing is sent."
 IGNORE_HINT = (
     "Respond with answers to re-draft, or tell the agent why to drop this "
     "(e.g. already handled) and it will close the card."
@@ -69,12 +87,13 @@ class DraftModel(Protocol):
 
 
 GmailDraftFn = Callable[..., str]
+GmailDeleteFn = Callable[..., Any]
 
 
 class DraftState(TypedDict, total=False):
     thread_id: UUID
     kind: DraftKind
-    skip_gmail: bool  # run without touching Gmail (accept/edit then only log)
+    skip_gmail: bool  # run without touching Gmail (decisions are still logged)
     # bundle and draft are stored as plain dicts (ContextBundle.to_state / DraftOutput
     # model_dump) so the checkpointer never has to deserialize our own classes.
     bundle: dict[str, Any]
@@ -86,7 +105,8 @@ class DraftState(TypedDict, total=False):
     response: dict[str, Any]  # the normalized HumanResponse
     final: dict[str, Any]  # {"to": [...], "subject": ..., "body": ...} for Gmail
     decision: dict[str, Any]  # the stored decisions row (JSON mode)
-    gmail_draft_id: str | None
+    gmail_draft_id: str | None  # the live Gmail draft for this run, None when there is none
+    gmail_owner_id: UUID | None  # the draft row `gmail_draft_id` is logged against
 
 
 def model_name(model: Any) -> str:
@@ -143,7 +163,13 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
     ]
     if state.get("feedback"):
         lines += ["", f"Your last note: {state['feedback']}"]
-    lines += ["", "Accepting saves a Gmail draft. Nothing is sent.", IGNORE_HINT]
+    if state.get("skip_gmail"):
+        gmail_line = GMAIL_OFF
+    elif state.get("gmail_draft_id"):
+        gmail_line = GMAIL_SAVED
+    else:
+        gmail_line = GMAIL_FAILED
+    lines += ["", gmail_line, IGNORE_HINT]
 
     return {
         "action_request": {
@@ -212,9 +238,12 @@ def build_graph(
     create_gmail_draft: GmailDraftFn | None = None,
     checkpointer: Any | None = None,
     intent_model: prefs_mod.IntentModel | None = None,
+    delete_gmail_draft: GmailDeleteFn | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
-    is needed until a node calls one); `create_gmail_draft` defaults to the Gmail helper.
+    is needed until a node calls one); `create_gmail_draft` and `delete_gmail_draft`
+    (called with keyword arguments, see the nodes below) default to the Gmail helpers; a
+    delete of a draft that is already gone must not raise.
     `intent_model` classifies respond notes the prefix rules do not recognise."""
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
@@ -223,7 +252,13 @@ def build_graph(
         bundle = ctx.gather(conn, state["thread_id"])
         if not bundle.messages:
             raise ValueError(f"thread {state['thread_id']} has no readable messages")
-        return {"bundle": bundle.to_state(), "round": 0, "feedback": None}
+        return {
+            "bundle": bundle.to_state(),
+            "round": 0,
+            "feedback": None,
+            "gmail_draft_id": None,
+            "gmail_owner_id": None,
+        }
 
     def draft(state: DraftState) -> DraftState:
         feedback = state.get("feedback")
@@ -334,47 +369,117 @@ def build_graph(
 
     def route(state: DraftState) -> str:
         label = state["decision"]["label"]
-        if label in ("accept", "edit"):
-            return "gmail_draft"
         if label == "respond" and state["round"] < MAX_ROUNDS:
             return "draft"
-        return END
+        return "gmail_apply"
 
-    def gmail_draft(state: DraftState) -> DraftState:
-        if state.get("skip_gmail"):
-            return {"gmail_draft_id": None}
+    # --- Gmail drafts ---------------------------------------------------------------
+
+    def _create(state: DraftState, to: list[str], subject: str, body: str) -> str:
         create = create_gmail_draft
         if create is None:
             from relay.gmail.drafts import create_reply_draft as create
 
-        bundle, final = ctx.ContextBundle.from_state(state["bundle"]), state["final"]
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
         trigger = bundle.trigger_message(state["kind"])
-        draft_id = create(
+        return create(
             email=bundle.account_email,
             provider_thread_id=bundle.provider_thread_id,
-            to=final["to"],
-            subject=final["subject"],
-            body=final["body"],
+            to=to,
+            subject=subject,
+            body=body,
             in_reply_to_provider_message_id=trigger.provider_message_id if trigger else None,
         )
-        return {"gmail_draft_id": draft_id}
+
+    def _delete(state: DraftState, gmail_id: str) -> None:
+        delete = delete_gmail_draft
+        if delete is None:
+            from relay.gmail.drafts import delete_draft_if_exists as delete
+
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
+        delete_tolerating_404(delete, bundle.account_email, gmail_id)
+
+    def _account(state: DraftState) -> str:
+        return ctx.ContextBundle.from_state(state["bundle"]).account_email
+
+    def gmail_draft(state: DraftState) -> DraftState:
+        """Save the draft just recorded as a Gmail draft in the thread. On a re-draft the
+        previous round's Gmail draft is replaced. A Gmail failure here does not stop the
+        card from being shown: the run goes on without a Gmail draft and accept/edit
+        saves one."""
+        if state.get("skip_gmail"):
+            return {"gmail_draft_id": None, "gmail_owner_id": None}
+        bundle = ctx.ContextBundle.from_state(state["bundle"])
+        kind, draft_id = state["kind"], state["draft_id"]
+        old_id, old_owner = state.get("gmail_draft_id"), state.get("gmail_owner_id")
+        removed_old = False
+        try:
+            if old_id:
+                _delete(state, old_id)
+                removed_old = True
+            new_id = _create(
+                state,
+                bundle.reply_to(kind),
+                bundle.reply_subject(),
+                DraftOutput.model_validate(state["draft"]).body,
+            )
+        except Exception:
+            log.exception("could not save the Gmail draft for draft %s", draft_id)
+            if not removed_old:
+                return {}  # the previous Gmail draft (if any) is still the live one
+            if old_owner:
+                log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
+            return {"gmail_draft_id": None, "gmail_owner_id": None}
+        if old_id and old_owner:
+            log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
+            log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "replaced")
+        else:
+            log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "created")
+        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id}
+
+    def gmail_apply(state: DraftState) -> DraftState:
+        """After the decision: accept keeps the Gmail draft (saving one if the earlier save
+        failed), edit replaces it with the edited text, ignore (and a respond with no
+        round left) deletes it."""
+        if state.get("skip_gmail"):
+            return {}
+        label, draft_id = state["decision"]["label"], state["draft_id"]
+        account = _account(state)
+        old_id = state.get("gmail_draft_id") or current_gmail_draft_id(conn, draft_id)
+
+        if label in ("ignore", "respond"):
+            if old_id:
+                _delete(state, old_id)
+                log_gmail_draft(conn, draft_id, account, old_id, "deleted")
+            return {"gmail_draft_id": None, "gmail_owner_id": None}
+
+        if label == "accept" and old_id:
+            return {}  # the Gmail draft is already in the thread; the user sends it from there
+        final = state["final"]
+        if old_id:
+            _delete(state, old_id)
+        new_id = _create(state, final["to"], final["subject"], final["body"])
+        log_gmail_draft(conn, draft_id, account, new_id, "replaced" if old_id else "created")
+        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id}
 
     g = StateGraph(DraftState)
     g.add_node("gather", gather)
     g.add_node("draft", draft)
     g.add_node("record_draft", record_draft)
+    g.add_node("gmail_draft", gmail_draft)
     g.add_node("review", review)
     g.add_node("apply_decision", apply_decision)
-    g.add_node("gmail_draft", gmail_draft)
+    g.add_node("gmail_apply", gmail_apply)
     g.add_edge(START, "gather")
     g.add_edge("gather", "draft")
     g.add_edge("draft", "record_draft")
-    g.add_edge("record_draft", "review")
+    g.add_edge("record_draft", "gmail_draft")
+    g.add_edge("gmail_draft", "review")
     g.add_edge("review", "apply_decision")
     g.add_conditional_edges(
-        "apply_decision", route, {"gmail_draft": "gmail_draft", "draft": "draft", END: END}
+        "apply_decision", route, {"gmail_apply": "gmail_apply", "draft": "draft"}
     )
-    g.add_edge("gmail_draft", END)
+    g.add_edge("gmail_apply", END)
     return g.compile(checkpointer=checkpointer)
 
 
