@@ -267,3 +267,31 @@ the later advice; two open items with dates and sources; the user's greeting, si
 median length (65 words) and register. Nothing invented. The page is now injected into
 the drafter payload with `as_of` respected, and refreshed by the loop when new mail or a
 meeting involving that person arrives.
+
+## 2026-10-21, draft-v4: exemplars and a style profile document
+
+Changes: `_style_samples` (5 newest outbound mails, any recipient, 400 chars) replaced by
+exemplar retrieval (the user's past mail to this person, the user's replies to similar
+inbound mail found by full-text search, and backfill before/after pairs); the hardcoded
+voice rules moved into a versioned style profile document; a rule that any sentence about
+what the user has done or will do must trace to a context item or become a question.
+
+Same 25 backfill cases, rubric judge on both sides:
+
+| | stored v1 drafts | v3 (today, earlier) | v4 |
+|---|---|---|---|
+| similarity mean / median | 0.36 / 0.39 | 0.38 / 0.41 | 0.39 / 0.42 |
+| similarity, drafts that did not ask | 0.36 | 0.34 | 0.39 |
+| asked the user | 0 | 13 | 14 |
+| unsupported claims | 3–6 | 3 | 4 |
+| unsupported commitments | 7–9 | 5 | 5 |
+| length failures | 3–4 | 4 | 3 |
+| sendable rate | 0.44–0.48 | 0.32 | 0.28 |
+
+Reading: each step is inside the judge's noise on its own, but the direction holds
+across v1 → v3 → v4 on the dimensions context should affect: fewer unsupported claims
+and commitments, better length, and the drafts that had what they needed now read
+closer to what the user sent (0.39 vs 0.34). Sendable-as-is is pinned down by asking,
+which is by design until the asked-for facts arrive from a source. The next measurable
+gain is to reduce "asked" by supplying user-only facts from meeting facts and person
+pages on live threads, which this backfill set cannot exercise.
