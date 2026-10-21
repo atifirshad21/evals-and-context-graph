@@ -48,12 +48,12 @@ def seed_world(conn):
         ),
     )
 
-    def decide(when, predicted, label, category=None, source="inbox", feedback=None):
+    def decide(when, predicted, label, category=None, source="inbox", feedback=None, kind="reply"):
         draft = repo.insert_draft(
             conn,
             Draft(
                 thread_id=thread.id,
-                kind="reply",
+                kind=kind,
                 body="ZZ draft body",
                 predicted_decision=predicted,
                 created_at=when,
@@ -79,6 +79,8 @@ def seed_world(conn):
     decide(at(WK2, 1), None, "respond", feedback="answered in Gmail")
     decide(at(WK2, 2), "accept", "accept")
     decide(at(WK2, 2), "accept", "ignore", source="backfill")
+    decide(at(WK1, 2), None, "ignore")  # inbox: an ignored reply
+    decide(at(WK2, 3), None, "ignore", kind="followup")  # inbox: an ignored follow-up
     decide(at("2025-01-06"), None, "accept")  # outside the 12-week window
 
     for item, category, kind in (

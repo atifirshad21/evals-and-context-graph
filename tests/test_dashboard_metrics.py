@@ -10,7 +10,7 @@ from relay.dashboard.store import insert_eval_run
 
 KEYS = {
     "weeks", "totals", "decisions_weekly", "edit_categories", "prediction", "gaps",
-    "triage_daily", "triage_evals", "replays", "outcomes",
+    "triage_daily", "triage_evals", "replays", "outcomes", "inbox_weekly", "inbox_ratio",
 }  # fmt: skip
 
 
@@ -61,7 +61,7 @@ def test_totals(conn):
     seed_world(conn)
     totals = metrics.collect(conn, now=NOW)["totals"]
     assert totals == {
-        "messages": 1, "threads": 1, "triage_decisions": 8, "decisions": 8, "drafts": 8,
+        "messages": 1, "threads": 1, "triage_decisions": 8, "decisions": 10, "drafts": 10,
         "outcomes": 3, "cards_resolved_in_gmail": 1,
     }  # fmt: skip
 
@@ -73,14 +73,58 @@ def test_decisions_weekly_counts_sources_and_rate(conn):
     assert weekly[-1]["week"] == WK2 and weekly[-2]["week"] == WK1
     assert weekly[0]["week"] == "2026-08-03"
     w1, w2 = weekly[-2], weekly[-1]
-    assert w1["counts"] == {"accept": 1, "edit": 1, "respond": 0, "ignore": 0}
+    assert w1["counts"] == {"accept": 1, "edit": 1, "respond": 0, "ignore": 1}
     assert w1["by_source"]["backfill"]["accept"] == 1 and w1["by_source"]["inbox"]["edit"] == 1
     assert w1["accept_rate"] == 0.5
-    assert w2["counts"] == {"accept": 1, "edit": 2, "respond": 1, "ignore": 1}
+    assert w2["counts"] == {"accept": 1, "edit": 2, "respond": 1, "ignore": 2}
     assert w2["by_source"]["backfill"] == {"accept": 0, "edit": 1, "respond": 0, "ignore": 1}
     assert w2["accept_rate"] == pytest.approx(1 / 3, abs=1e-4)
     assert weekly[0]["accept_rate"] is None  # an empty week has no rate
     assert sum(w["counts"]["accept"] for w in weekly) == 2  # the 2025 decision is outside
+
+
+def test_inbox_weekly_splits_ignores_by_kind_and_skips_backfill(conn):
+    seed_world(conn)
+    data = metrics.collect(conn, weeks=12, now=NOW)
+    inbox = data["inbox_weekly"]
+    assert len(inbox) == 12 and [w["week"] for w in inbox] == [
+        w["week"] for w in data["decisions_weekly"]
+    ]
+    w1, w2 = inbox[-2], inbox[-1]
+    assert w1 == {
+        "week": WK1,
+        "accept": 0,
+        "edit": 1,
+        "respond": 0,
+        "ignore_reply": 1,
+        "ignore_followup": 0,
+    }  # fmt: skip  (the WK1 accept is backfill)
+    assert w2 == {
+        "week": WK2,
+        "accept": 1,
+        "edit": 1,
+        "respond": 1,
+        "ignore_reply": 0,
+        "ignore_followup": 1,
+    }  # fmt: skip  (the WK2 backfill edit and ignore are excluded)
+    assert all(not any(v for k, v in w.items() if k != "week") for w in inbox[:-2])
+    assert data["inbox_ratio"] == 2.0  # 2 ignores per 1 accept
+
+
+def test_inbox_ratio_uses_last_four_weeks_and_is_none_without_accepts(conn):
+    seed_world(conn)
+    # a one-week window sees WK2 only: 1 ignore, 1 accept
+    assert metrics.collect(conn, weeks=1, now=NOW)["inbox_ratio"] == 1.0
+    assert metrics.inbox_ratio_for([]) is None
+    weekly = [{"accept": 0, "ignore_reply": 3, "ignore_followup": 1}] * 4
+    assert metrics.inbox_ratio_for(weekly) is None
+    old = {"accept": 9, "ignore_reply": 0, "ignore_followup": 0}  # older than 4 weeks: ignored
+    recent = [{"accept": 1, "ignore_reply": 1, "ignore_followup": 2}] * 4
+    assert metrics.inbox_ratio_for([old, *recent]) == 3.0
+
+
+def test_inbox_ratio_none_when_no_accepts(conn):
+    assert metrics.collect(conn, now=NOW)["inbox_ratio"] is None
 
 
 def test_window_shrinks_with_weeks(conn):

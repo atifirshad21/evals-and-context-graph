@@ -104,8 +104,40 @@ def test_hidden_table_carries_the_same_numbers(conn):
         re.findall(r"<td>(.*?)</td>", r)[0]: re.findall(r"<td>(.*?)</td>", r)[1:] for r in rows
     }
     # accept, edit style, edit missing, respond, ignore
-    assert cells["2026-10-12"] == ["1", "1", "0", "0", "0"]
-    assert cells["2026-10-19"] == ["1", "1", "1", "1", "1"]
+    assert cells["2026-10-12"] == ["1", "1", "0", "0", "1"]
+    assert cells["2026-10-19"] == ["1", "1", "1", "1", "2"]
+
+
+def test_live_inbox_section_renders_chart_legend_table_and_tile(conn):
+    seed_world(conn)
+    html = page(conn)
+    fig = next(
+        f
+        for f in re.findall(r"<figure>.*?</figure>", html, flags=re.S)
+        if "Live inbox decisions per week" in f
+    )
+    assert html.index("Decisions per week, by label") < html.index(fig)
+    assert fig.index('<ul class="legend">') < fig.index("<svg")
+    for cls in ("s1", "s2", "n1", "s3", "s4"):
+        assert f'<rect class="{cls}"' in fig and f'<i class="{cls}"></i>' in fig
+    head = re.findall(r"<th>(.*?)</th>", fig)
+    assert head == [
+        "period", "accept", "edit", "respond", "ignore reply", "ignore followup"
+    ]  # fmt: skip
+    rows = re.findall(r"<tr>(.*?)</tr>", fig.split("<tbody>")[1], flags=re.S)
+    cells = {
+        re.findall(r"<td>(.*?)</td>", r)[0]: re.findall(r"<td>(.*?)</td>", r)[1:] for r in rows
+    }
+    assert cells["2026-10-12"] == ["0", "1", "0", "1", "0"]
+    assert cells["2026-10-19"] == ["1", "1", "1", "0", "1"]
+    assert "ignores per accept, last 4 weeks" in html
+    assert "falling is good: drafts worth opening" in html
+    assert '<div class="num">2.00</div>' in html
+
+
+def test_live_inbox_ratio_tile_without_accepts_shows_dash(conn):
+    html = render.render_html(metrics.collect(conn, now=NOW), generated_at=NOW)
+    assert '<div class="num">–</div><p class="caption">ignores per accept' in html
 
 
 def test_legend_only_for_multi_series_charts(conn):

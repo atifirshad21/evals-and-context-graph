@@ -8,6 +8,8 @@ Colour: series colours identify one thing each. blue is the primary measure (acc
 drafted reply, precision, the candidate), orange edits that were style or tone, aqua edits
 that lacked context, yellow follow-ups the agent drafted. Everything else (respond, ignore,
 notify, baselines, single-series rates) is neutral grey so it never competes for attention.
+The live-inbox chart is the one place series colours are fixed per decision: accept blue,
+edit orange, respond grey, ignored replies aqua, ignored follow-ups yellow.
 Text always uses the text tokens, never a series colour.
 """
 
@@ -459,8 +461,34 @@ def _drafting(m: dict[str, Any]) -> str:
         else [],
         caption="Style or tone: how it sounded. Missing context: what it did not know.",
     )
+    inbox = m.get("inbox_weekly") or []
+    inbox_chart = stacked_bars(
+        "Live inbox decisions per week",
+        [w["week"] for w in inbox],
+        [
+            (name, cls, [w[key] for w in inbox])
+            for name, cls, key in (
+                ("accept", "s1", "accept"),
+                ("edit", "s2", "edit"),
+                ("respond", "n1", "respond"),
+                ("ignore reply", "s3", "ignore_reply"),
+                ("ignore followup", "s4", "ignore_followup"),
+            )
+        ],
+    )
+    ratio_tile = _tile(
+        _dec(m.get("inbox_ratio")),
+        "ignores per accept, last 4 weeks; falling is good: drafts worth opening",
+    )
     return _section(
-        "drafting", "Drafting", f'<div class="tiles">{tile}</div>', stack, accept_line, split
+        "drafting",
+        "Drafting",
+        f'<div class="tiles">{tile}</div>',
+        stack,
+        f'<div class="tiles">{ratio_tile}</div>',
+        inbox_chart,
+        accept_line,
+        split,
     )
 
 

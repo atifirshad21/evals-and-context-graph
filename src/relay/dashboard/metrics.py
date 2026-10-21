@@ -5,9 +5,10 @@ an email address, person or account name, subject, body or draft text, so whatev
 from it (the HTML page, a screenshot, a write-up) cannot leak other people's mail.
 
 Windows: the weekly series cover the last `weeks` ISO weeks (Monday start, UTC, oldest first,
-empty weeks included as zeros). The `overall` figures inside decisions, edit categories and
-prediction cover the same window, so a chart and its headline always agree. Gaps, outcomes,
-totals and the eval history are all-time.
+empty weeks included as zeros). `inbox_weekly` is the live-inbox slice of the decisions
+(source = 'inbox') with ignores split by the draft's kind. The `overall` figures inside
+decisions, edit categories and prediction cover the same window, so a chart and its headline
+always agree. Gaps, outcomes, totals and the eval history are all-time.
 """
 
 from __future__ import annotations
@@ -24,11 +25,13 @@ from relay.evals import scoring
 
 DECISION_LABELS = ("accept", "edit", "respond", "ignore")
 SOURCES = ("backfill", "inbox")
+INBOX_SERIES = ("accept", "edit", "respond", "ignore_reply", "ignore_followup")
 EDIT_CATEGORIES = ("style_tone", "missing_context")
 TRIAGE_LABELS = ("ignore", "notify", "draft_reply", "draft_followup")
 PREDICTIONS = ("accept", "edit", "rewrite")
 OUTCOME_KINDS = ("replied", "meeting_booked", "no_reply_7d", "no_reply_14d")
 TRIAGE_DAYS = 30
+RATIO_WEEKS = 4
 ANSWERED_IN_GMAIL = "answered in Gmail"
 
 # The same mapping as the v_prediction_accuracy view and the backfill.
@@ -86,6 +89,35 @@ def _decisions_weekly(conn: psycopg.Connection, weeks: list[date]) -> list[dict[
             }
         )
     return out
+
+
+def _inbox_weekly(conn: psycopg.Connection, weeks: list[date]) -> list[dict[str, Any]]:
+    """Live inbox decisions per week; an ignore is split by the kind of draft it dismissed."""
+    counts: dict[tuple[date, str], int] = {}
+    for week, key, n in _rows(
+        conn,
+        """
+        select date_trunc('week', d.created_at at time zone 'UTC')::date,
+               case when d.label = 'ignore' then 'ignore_' || dr.kind else d.label end,
+               count(*)
+        from decisions d join drafts dr on dr.id = d.draft_id
+        where d.source = 'inbox' and d.created_at >= %s
+        group by 1, 2
+        """,
+        (_start(weeks[0]),),
+    ):
+        counts[(week, key)] = n
+    return [
+        {"week": w.isoformat(), **{k: counts.get((w, k), 0) for k in INBOX_SERIES}} for w in weeks
+    ]
+
+
+def inbox_ratio_for(weekly: list[dict[str, Any]]) -> float | None:
+    """Ignores per accept over the last RATIO_WEEKS weeks; None when nothing was accepted."""
+    recent = weekly[-RATIO_WEEKS:]
+    accepts = sum(w["accept"] for w in recent)
+    ignores = sum(w["ignore_reply"] + w["ignore_followup"] for w in recent)
+    return round(ignores / accepts, 4) if accepts else None
 
 
 def _edit_categories(conn: psycopg.Connection, weeks: list[date]) -> dict[str, Any]:
@@ -310,10 +342,13 @@ def collect(
         raise ValueError("weeks must be at least 1")
     now = now or datetime.now(UTC)
     window = _weeks(now, weeks)
+    inbox_weekly = _inbox_weekly(conn, window)
     return {
         "weeks": weeks,
         "totals": _totals(conn),
         "decisions_weekly": _decisions_weekly(conn, window),
+        "inbox_weekly": inbox_weekly,
+        "inbox_ratio": inbox_ratio_for(inbox_weekly),
         "edit_categories": _edit_categories(conn, window),
         "prediction": _prediction(conn, window),
         "gaps": _gaps(conn),
