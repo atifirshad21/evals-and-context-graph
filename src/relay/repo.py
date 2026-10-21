@@ -13,6 +13,7 @@ database default `now()` is used.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -25,6 +26,7 @@ from relay.models import (
     Decision,
     Draft,
     Meeting,
+    MeetingFact,
     Message,
     Outcome,
     Thread,
@@ -131,19 +133,31 @@ def upsert_message(conn: psycopg.Connection, message: Message) -> Message:
 
 
 def upsert_meeting(conn: psycopg.Connection, meeting: Meeting) -> Meeting:
-    """Idempotent on source_id. A meeting without a source_id is always inserted."""
+    """Idempotent on source_id. A meeting without a source_id is always inserted.
+
+    A re-import that carries no transcript keeps the stored one.
+    """
     params = meeting.model_dump(
-        include={"source", "source_id", "title", "meeting_at", "participant_emails", "summary_md"}
+        include={
+            "source",
+            "source_id",
+            "title",
+            "meeting_at",
+            "participant_emails",
+            "summary_md",
+            "transcript_md",
+        }
     )
     params["raw"] = _jsonb(meeting.raw)
     return _one(
         conn,
         """
         insert into meetings (
-            source, source_id, title, meeting_at, participant_emails, summary_md, raw
+            source, source_id, title, meeting_at, participant_emails, summary_md,
+            transcript_md, raw
         ) values (
             %(source)s, %(source_id)s, %(title)s, %(meeting_at)s,
-            %(participant_emails)s::text[], %(summary_md)s, %(raw)s
+            %(participant_emails)s::text[], %(summary_md)s, %(transcript_md)s, %(raw)s
         )
         on conflict (source_id) do update set
             source = excluded.source,
@@ -151,6 +165,7 @@ def upsert_meeting(conn: psycopg.Connection, meeting: Meeting) -> Meeting:
             meeting_at = excluded.meeting_at,
             participant_emails = excluded.participant_emails,
             summary_md = excluded.summary_md,
+            transcript_md = coalesce(excluded.transcript_md, meetings.transcript_md),
             raw = excluded.raw
         returning *
         """,
@@ -298,3 +313,42 @@ def insert_triage_miss(conn: psycopg.Connection, event: TriageMiss) -> TriageMis
         event.model_dump(include={"message_id", "detected_via", "created_at"}),
         TriageMiss,
     )
+
+
+def insert_meeting_facts(conn: psycopg.Connection, facts: list[MeetingFact]) -> list[MeetingFact]:
+    """Append one extraction batch. Facts without a `created_at` share a single timestamp, so
+    "the newest extraction of a meeting" is the set of its rows with the latest `created_at`."""
+    batch_at = datetime.now(UTC)
+    out: list[MeetingFact] = []
+    for fact in facts:
+        params = fact.model_dump(
+            include={
+                "meeting_id",
+                "kind",
+                "text",
+                "attributed_to",
+                "due_hint",
+                "model",
+                "prompt_version",
+                "created_at",
+            }
+        )
+        params["created_at"] = params["created_at"] or batch_at
+        out.append(
+            _one(
+                conn,
+                """
+                insert into meeting_facts (
+                    meeting_id, kind, text, attributed_to, due_hint, model, prompt_version,
+                    created_at
+                ) values (
+                    %(meeting_id)s, %(kind)s, %(text)s, %(attributed_to)s, %(due_hint)s,
+                    %(model)s, %(prompt_version)s, %(created_at)s
+                )
+                returning *
+                """,
+                params,
+                MeetingFact,
+            )
+        )
+    return out

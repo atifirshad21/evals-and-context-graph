@@ -66,7 +66,13 @@ class Meeting(_Row):
     meeting_at: datetime | None = None
     participant_emails: list[str] | None = None
     summary_md: str | None = None
+    transcript_md: str | None = None
     raw: dict[str, Any] | None = None
+
+
+MeetingFactKind = Literal[
+    "decision", "commitment_user", "commitment_them", "open_question", "next_step", "fact"
+]
 
 
 # --- append-only event rows ----------------------------------------------
@@ -116,6 +122,17 @@ class Outcome(_Row):
     kind: OutcomeKind
     observed_at: datetime | None = None
     evidence: dict[str, Any] | list[Any] | None = None
+    created_at: datetime | None = None
+
+
+class MeetingFact(_Row):
+    meeting_id: UUID
+    kind: MeetingFactKind
+    text: str
+    attributed_to: str | None = None
+    due_hint: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
     created_at: datetime | None = None
 
 

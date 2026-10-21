@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
-from relay.drafting.context import ContextBundle, one_line
+from relay.drafting.context import ContextBundle, MeetingContext, one_line
 from relay.models import DraftKind
 
 DRAFT_PROMPT_VERSION = "draft-v3"
@@ -200,14 +200,46 @@ def _related_block(bundle: ContextBundle) -> str:
     )
 
 
+# Fact kinds in the order they are shown to the model: what is still open comes first.
+_FACT_GROUPS: tuple[tuple[str, str], ...] = (
+    ("open_question", "Open questions"),
+    ("commitment_user", "Commitments by the user"),
+    ("commitment_them", "Commitments by others"),
+    ("next_step", "Next steps"),
+    ("decision", "Decisions"),
+    ("fact", "Other facts"),
+)
+
+
+def _meeting_fact_lines(m: MeetingContext) -> str:
+    lines: list[str] = []
+    for kind, heading in _FACT_GROUPS:
+        group = [f for f in m.facts if f.kind == kind]
+        if not group:
+            continue
+        lines.append(f"{heading}:")
+        lines += [
+            f"- {f.text}" + (f" ({f.attributed_to})" if f.attributed_to else "") for f in group
+        ]
+    return "\n".join(lines)
+
+
 def _meetings_block(bundle: ContextBundle) -> str:
     if not bundle.meetings:
         return "(none)"
-    return "\n".join(
-        f'<meeting tag="meeting-{i}" date="{_stamp(m.meeting_at)}" title="{m.title or ""}">\n'
-        f"{m.summary.strip() or '(no summary)'}\n</meeting>"
-        for i, m in enumerate(bundle.meetings, 1)
-    )
+    blocks = []
+    for i, m in enumerate(bundle.meetings, 1):
+        via = (
+            ' relation="same topic, counterpart not listed as a participant"'
+            if m.via == "topic"
+            else ""
+        )
+        body = _meeting_fact_lines(m) if m.facts else (m.summary.strip() or "(no summary)")
+        blocks.append(
+            f'<meeting tag="meeting-{i}" date="{_stamp(m.meeting_at)}" '
+            f'title="{m.title or ""}"{via}>\n{body}\n</meeting>'
+        )
+    return "\n".join(blocks)
 
 
 def _decisions_block(bundle: ContextBundle) -> str:

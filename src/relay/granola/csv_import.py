@@ -24,7 +24,6 @@ from relay.models import Meeting
 
 LOCAL_TZ_NAME = "America/New_York"
 LOCAL_TZ = ZoneInfo(LOCAL_TZ_NAME)
-MAX_TRANSCRIPT_CHARS = 50_000
 HASH_ID_PREFIX = "granola-csv:"
 
 # Field -> accepted header names, in priority order (first match wins).
@@ -193,14 +192,6 @@ def hash_source_id(title: str | None, meeting_at: datetime) -> str:
     return HASH_ID_PREFIX + hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def build_summary_md(summary: str, transcript: str) -> str:
-    body = summary.strip()
-    transcript = transcript.strip()
-    if transcript and len(transcript) < MAX_TRANSCRIPT_CHARS:
-        body += f"\n\n## Transcript\n\n{transcript}"
-    return body
-
-
 def _cell(row: dict[str, str], columns: list[str]) -> str:
     for column in columns:
         value = (row.get(column) or "").strip()
@@ -241,7 +232,7 @@ def _row_to_meeting(
     raw["_import"] = {
         "participants_without_email": names,
         "date_tz_assumed": LOCAL_TZ_NAME if tz_assumed else None,
-        "transcript_included": bool(transcript) and len(transcript) < MAX_TRANSCRIPT_CHARS,
+        "transcript_included": bool(transcript),
     }
     meeting = Meeting(
         source="granola",
@@ -249,7 +240,8 @@ def _row_to_meeting(
         title=title,
         meeting_at=meeting_at,
         participant_emails=emails,
-        summary_md=build_summary_md(summary, transcript),
+        summary_md=summary.strip(),
+        transcript_md=transcript or None,
         raw=raw,
     )
     return meeting, None, tz_assumed, used_hash

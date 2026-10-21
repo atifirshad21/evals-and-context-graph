@@ -58,3 +58,17 @@ def test_list_shows_date_title_count(wired):
     assert "Pricing review  participants=1" in out
     limited = runner.invoke(cli.app, ["list", "--limit", "1"]).output
     assert limited.count("participants=") == 1
+
+
+def test_import_mcp_prints_counts_and_dry_run_writes_nothing(wired):
+    path = str(FIXTURES / "mcp_export.xml")
+    dry = runner.invoke(cli.app, ["import-mcp", path, "--dry-run"])
+    assert dry.exit_code == 0, dry.output
+    assert "meetings=3 would import=2 skipped=1 errors=0 (dry run, nothing written)" in dry.output
+    assert wired.execute("select count(*) from meetings").fetchone()[0] == 0
+
+    result = runner.invoke(cli.app, ["import-mcp", path, path])
+    assert result.exit_code == 0, result.output
+    assert "meetings=6 imported=4 skipped=2 errors=0" in result.output
+    assert "Quick sync skipped: no summary" in result.output
+    assert wired.execute("select count(*) from meetings").fetchone()[0] == 2

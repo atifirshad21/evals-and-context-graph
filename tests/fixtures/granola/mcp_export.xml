@@ -1,0 +1,35 @@
+<meetings_data count="3" note="synthetic fixture">
+
+<meeting id="AAAAAAAA-1111-4222-8333-444444444444" title="Kickoff with Dana &amp; team" date="Oct 21, 2026" meeting_at="2026-10-21T14:00:00.000-04:00" created_at="2026-10-21T18:05:00.000Z" updated_at="2026-10-21T19:00:00.000Z" url="https://notes.granola.ai/d/aaaaaaaa-1111-4222-8333-444444444444">
+  <known_participants>
+  Pat Doe (note creator) (pat@example.test), Dana Reyes from Example Widgets (dana@example.test), Lee Park (LEE@example.test)
+  </known_participants>
+  <summary>
+# Kickoff
+
+- Dana will send the revised quote by Friday.
+- Open question: who signs the contract?
+
+Pat agreed to share the onboarding deck.
+</summary>
+</meeting>
+
+<meeting id="bbbbbbbb-1111-4222-8333-444444444444" title="Dana&apos;s &quot;pricing&quot; &lt;draft&gt; chat" date="Oct 14, 2026" meeting_at="2026-10-14T09:30:00.000-04:00" created_at="2026-10-14T13:35:00.000Z" updated_at="2026-10-14T13:35:00.000Z" url="https://notes.granola.ai/d/bbbbbbbb-1111-4222-8333-444444444444">
+  <known_participants>
+  Pat Doe (note creator) (pat@example.test), Dana Reyes (dana@example.test)
+  </known_participants>
+  <summary>
+Discussed pricing tiers & a pilot.
+</summary>
+</meeting>
+
+<meeting id="cccccccc-1111-4222-8333-444444444444" title="Quick sync" date="Oct 10, 2026" meeting_at="2026-10-10T16:00:00.000-04:00" created_at="2026-10-10T20:05:00.000Z" updated_at="2026-10-10T20:05:00.000Z" url="https://notes.granola.ai/d/cccccccc-1111-4222-8333-444444444444">
+  <known_participants>
+  Pat Doe (note creator) (pat@example.test)
+  </known_participants>
+  <summary>
+No summary
+</summary>
+</meeting>
+
+</meetings_data>

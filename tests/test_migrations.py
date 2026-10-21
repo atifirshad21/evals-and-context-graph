@@ -20,6 +20,7 @@ EXPECTED_TABLES = {
     "feedback_labels",
     "eval_runs",
     "gmail_drafts",
+    "meeting_facts",
     "schema_migrations",
 }
 

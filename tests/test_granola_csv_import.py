@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from relay import repo
 from relay.granola import csv_import
 from relay.granola.csv_import import ColumnMappingError, import_csv
 from relay.models import Meeting
@@ -143,22 +144,33 @@ def test_names_only_participants_kept_in_raw(conn):
     assert raw["_import"]["participants_without_email"] == ["Jon Nameonly", "Kim Nameonly"]
 
 
-def test_transcript_appended_and_excluded_from_raw(conn):
+def test_transcript_goes_to_its_own_column_not_the_summary(conn):
     import_csv(conn, GRANOLA)
     meeting = _get(conn, INTRO_ID)
     assert meeting.summary_md.startswith("### Overview")
-    assert meeting.summary_md.endswith("\n\n## Transcript\n\nMe: Hi Alice.\nAlice: Hi there.")
+    assert "## Transcript" not in meeting.summary_md
+    assert "Me: Hi Alice." not in meeting.summary_md
+    assert meeting.transcript_md == "Me: Hi Alice.\nAlice: Hi there."
     assert "Transcript" not in meeting.raw
     assert meeting.raw["Title"] == "Intro call with Alice"
-    # No transcript cell: nothing appended.
-    assert "## Transcript" not in _get(conn, "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeeeffff").summary_md
+    # No transcript cell: nothing stored.
+    assert _get(conn, "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeeeffff").transcript_md is None
 
 
-def test_oversized_transcript_not_appended(conn):
+def test_oversized_transcript_is_stored_but_summary_stays_short(conn):
     import_csv(conn, GRANOLA)
     huge = _get(conn, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
     assert huge.summary_md == "Short summary"
-    assert huge.raw["_import"]["transcript_included"] is False
+    assert len(huge.transcript_md) > 50_000
+    assert huge.raw["_import"]["transcript_included"] is True
+
+
+def test_reimport_without_a_transcript_keeps_the_stored_one(conn):
+    import_csv(conn, GRANOLA)
+    repo.upsert_meeting(conn, Meeting(source_id=INTRO_ID, title="again", summary_md="s"))
+    meeting = _get(conn, INTRO_ID)
+    assert meeting.title == "again"
+    assert meeting.transcript_md == "Me: Hi Alice.\nAlice: Hi there."
 
 
 def test_source_id_parsed_from_url(conn):

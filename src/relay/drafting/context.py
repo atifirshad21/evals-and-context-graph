@@ -11,9 +11,10 @@ reactions are never context: neither is mail the user actually wrote.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 import psycopg
@@ -27,6 +28,13 @@ from relay.triage.context import is_reaction_body, normalize_email, not_draft_sq
 
 RELATED_THREADS = 5
 MEETINGS = 3
+TOPIC_MEETINGS = 2  # extra meetings with no shared participant but a similar topic
+TOPIC_MIN_OVERLAP = 0.15
+RECENCY_FLOOR = 0.2
+RECENCY_DAYS = 90
+KEYWORD_WEIGHT = 2.0
+MIN_TOKEN_CHARS = 4
+TOPIC_CANDIDATES = 300  # newest meetings scanned for topic-only matches
 PRIOR_DECISIONS = 5
 STYLE_SAMPLES = 5
 SUMMARY_CHARS = 1_500
@@ -61,11 +69,20 @@ class RelatedThread:
 
 
 @dataclass
+class MeetingFactContext:
+    kind: str
+    text: str
+    attributed_to: str | None = None
+
+
+@dataclass
 class MeetingContext:
     meeting_id: UUID
     title: str | None
     meeting_at: datetime | None
-    summary: str
+    summary: str  # first SUMMARY_CHARS of the notes; empty when the meeting has facts
+    facts: list[MeetingFactContext] = field(default_factory=list)
+    via: str = "counterpart"  # "counterpart" (shared participant) or "topic" (keywords only)
 
 
 @dataclass
@@ -117,10 +134,12 @@ class ContextBundle:
     # --- ids for the trajectory -------------------------------------------
 
     def trajectory(self) -> dict[str, list[str]]:
+        """Ids read; `meeting_facts` lists "meeting id:fact count" for each meeting."""
         return {
             "messages_read": [str(m.id) for m in self.messages],
             "related_threads": [str(t.thread_id) for t in self.related_threads],
             "meetings": [str(m.meeting_id) for m in self.meetings],
+            "meeting_facts": [f"{m.meeting_id}:{len(m.facts)}" for m in self.meetings],
             "decisions": [str(d.decision_id) for d in self.decisions],
             "style_samples": [str(s.message_id) for s in self.style_samples],
             "preferences": [str(p.decision_id) for p in self.preferences],
@@ -297,31 +316,146 @@ def _related_threads(
         ]
 
 
-def _meetings(conn: psycopg.Connection, addr: str, as_of: datetime | None) -> list[MeetingContext]:
+_STOPWORDS = frozenset(
+    """
+    about above after again also another because been before being between both call could
+    does doing done down during each email from further have having here hello hope into just
+    like make more most much need only other over please same should since some such than
+    thank thanks that their them then there these they this those through under until very
+    want week well were what when where which while will with would your yours
+    """.split()
+)
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def keyword_tokens(text: str | None) -> set[str]:
+    """Lowercased alphanumeric tokens of at least MIN_TOKEN_CHARS chars, stopwords removed."""
+    return {
+        t
+        for t in _TOKEN_RE.findall((text or "").lower())
+        if len(t) >= MIN_TOKEN_CHARS and t not in _STOPWORDS
+    }
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def _recency_score(meeting_at: datetime | None, now: datetime) -> float:
+    """1.0 for today, falling linearly to RECENCY_FLOOR at RECENCY_DAYS days (and staying there)."""
+    if meeting_at is None:
+        return RECENCY_FLOOR
+    age_days = max((now - meeting_at).total_seconds() / 86_400, 0.0)
+    return max(1.0 - (1.0 - RECENCY_FLOOR) * age_days / RECENCY_DAYS, RECENCY_FLOOR)
+
+
+def relevant_meetings(
+    conn: psycopg.Connection,
+    *,
+    counterpart_emails: list[str],
+    subject: str | None,
+    latest_inbound_text: str | None,
+    as_of: datetime | None,
+    limit: int = MEETINGS,
+) -> list[MeetingContext]:
+    """The meetings most relevant to this thread, each with its extracted facts.
+
+    Candidates are meetings no later than `as_of` that include one of the counterpart's
+    addresses. Score = recency (1.0 today down to 0.2 at 90 days) + 2 x keyword overlap
+    (Jaccard of tokens in title + notes vs. subject + latest inbound); the top `limit` win.
+    Up to TOPIC_MEETINGS more meetings with no shared participant but keyword overlap of at
+    least TOPIC_MIN_OVERLAP (a prep call about the same company) follow, flagged via="topic".
+    """
+    addrs = sorted({a.strip().lower() for a in counterpart_emails if a and a.strip()})
+    now = as_of or datetime.now(UTC)
+    query_tokens = keyword_tokens(f"{subject or ''} {latest_inbound_text or ''}")
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            f"""
-            select id, title, meeting_at, left(coalesce(summary_md, ''), {SUMMARY_CHARS}) as summary
+            """
+            select id, title, meeting_at, summary_md,
+                   exists (
+                       select 1 from unnest(coalesce(participant_emails, '{}')) p
+                       where lower(trim(p)) = any(%(addrs)s)
+                   ) as with_counterpart
             from meetings
-            where exists (
-                      select 1 from unnest(coalesce(participant_emails, '{{}}')) p
-                      where lower(trim(p)) = %(addr)s
-                  )
-              and (%(as_of)s::timestamptz is null or meeting_at <= %(as_of)s::timestamptz)
+            where (%(as_of)s::timestamptz is null or meeting_at <= %(as_of)s::timestamptz)
             order by meeting_at desc nulls last, id
-            limit {MEETINGS}
             """,
-            {"addr": addr, "as_of": as_of},
+            {"addrs": addrs, "as_of": as_of},
         )
-        return [
-            MeetingContext(
-                meeting_id=r["id"],
-                title=r["title"],
-                meeting_at=r["meeting_at"],
-                summary=r["summary"],
+        rows = cur.fetchall()
+
+    scored: list[tuple[float, dict]] = []
+    topical: list[tuple[float, dict]] = []
+    scanned_topic = 0
+    for row in rows:
+        overlap = _jaccard(
+            keyword_tokens(f"{row['title'] or ''} {row['summary_md'] or ''}"), query_tokens
+        )
+        if row["with_counterpart"]:
+            score = _recency_score(row["meeting_at"], now) + KEYWORD_WEIGHT * overlap
+            scored.append((score, row))
+        elif scanned_topic < TOPIC_CANDIDATES:
+            scanned_topic += 1
+            if overlap >= TOPIC_MIN_OVERLAP:
+                topical.append((overlap, row))
+    # rows arrive newest first, so a stable sort keeps recency as the tie-break
+    scored.sort(key=lambda pair: -pair[0])
+    topical.sort(key=lambda pair: -pair[0])
+    picked = [(r, "counterpart") for _, r in scored[:limit]]
+    picked += [(r, "topic") for _, r in topical[:TOPIC_MEETINGS]]
+    facts = _meeting_facts(conn, [r["id"] for r, _ in picked])
+    return [
+        MeetingContext(
+            meeting_id=r["id"],
+            title=r["title"],
+            meeting_at=r["meeting_at"],
+            summary="" if facts.get(r["id"]) else (r["summary_md"] or "")[:SUMMARY_CHARS],
+            facts=facts.get(r["id"], []),
+            via=via,
+        )
+        for r, via in picked
+    ]
+
+
+def _meeting_facts(
+    conn: psycopg.Connection, meeting_ids: list[UUID]
+) -> dict[UUID, list[MeetingFactContext]]:
+    """Every fact of each meeting's newest extraction (a re-extraction adds a newer batch)."""
+    if not meeting_ids:
+        return {}
+    out: dict[UUID, list[MeetingFactContext]] = {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            select f.meeting_id, f.kind, f.text, f.attributed_to
+            from meeting_facts f
+            where f.meeting_id = any(%s)
+              and f.created_at = (
+                  select max(f2.created_at) from meeting_facts f2 where f2.meeting_id = f.meeting_id
+              )
+            order by f.created_at, f.ctid  -- insertion order: the table is append-only
+            """,
+            (meeting_ids,),
+        )
+        for r in cur.fetchall():
+            out.setdefault(r["meeting_id"], []).append(
+                MeetingFactContext(kind=r["kind"], text=r["text"], attributed_to=r["attributed_to"])
             )
-            for r in cur.fetchall()
-        ]
+    return out
+
+
+def _counterpart_addresses(conn: psycopg.Connection, counterpart: Counterpart) -> list[str]:
+    """The counterpart's address plus any other addresses of the same person."""
+    if not counterpart.email:
+        return []
+    addrs = {counterpart.email}
+    if counterpart.person_id is not None:
+        rows = conn.execute(
+            "select email from person_emails where person_id = %s", (counterpart.person_id,)
+        ).fetchall()
+        addrs.update(r[0] for r in rows)
+    return sorted(addrs)
 
 
 def _prior_decisions(
@@ -383,6 +517,11 @@ def _style_samples(conn: psycopg.Connection, as_of: datetime | None) -> list[Sty
         ]
 
 
+def _latest_inbound_text(messages: list[Message]) -> str:
+    last = next((m for m in reversed(messages) if m.direction == "inbound"), None)
+    return (last.body_text or last.snippet or "") if last else ""
+
+
 def gather(
     conn: psycopg.Connection, thread_id: UUID, *, as_of: datetime | None = None
 ) -> ContextBundle:
@@ -416,7 +555,15 @@ def gather(
         messages=messages,
         counterpart=counterpart,
         related_threads=_related_threads(conn, thread_id, addr, as_of) if addr else [],
-        meetings=_meetings(conn, addr, as_of) if addr else [],
+        meetings=relevant_meetings(
+            conn,
+            counterpart_emails=_counterpart_addresses(conn, counterpart),
+            subject=thread["subject"],
+            latest_inbound_text=_latest_inbound_text(messages),
+            as_of=as_of,
+        )
+        if addr
+        else [],
         decisions=_prior_decisions(conn, addr, as_of) if addr else [],
         style_samples=_style_samples(conn, as_of),
         preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),

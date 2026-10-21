@@ -7,8 +7,16 @@ from datetime import UTC, datetime
 import pytest
 
 from relay import repo
-from relay.drafting.context import SUMMARY_CHARS, ContextBundle, gather
-from relay.models import Decision, Draft, Meeting
+from relay.drafting.context import (
+    SUMMARY_CHARS,
+    ContextBundle,
+    _recency_score,
+    gather,
+    keyword_tokens,
+    relevant_meetings,
+)
+from relay.drafting.prompts import build_payload
+from relay.models import Decision, Draft, Meeting, MeetingFact
 from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
 
@@ -55,6 +63,7 @@ def test_trajectory_lists_the_ids_read(conn):
         "messages_read",
         "related_threads",
         "meetings",
+        "meeting_facts",
         "decisions",
         "style_samples",
         "preferences",
@@ -63,6 +72,7 @@ def test_trajectory_lists_the_ids_read(conn):
     assert t["messages_read"] == [str(w.m1.id), str(w.m2.id), str(w.m3.id)]
     assert t["related_threads"] == [str(w.related.id)]
     assert t["meetings"] == [str(w.meeting.id)]
+    assert t["meeting_facts"] == [f"{w.meeting.id}:0"]
     assert t["decisions"] == [str(w.past_decision.id)]
     assert t["style_samples"] == [str(w.m2.id)] + [str(s.id) for s in reversed(w.style[3:])]
 
@@ -129,7 +139,9 @@ def test_limits_and_ordering(conn):
     dates = [t.last_message_at for t in b.related_threads]
     assert dates == sorted(dates, reverse=True)
     assert len(b.meetings) == 3
-    assert [m.title for m in b.meetings] == ["M3", "M2", "M1"]  # newest first, case-insensitive
+    # case-insensitive match; the seeded "Q3 planning" shares keywords with the subject, so it
+    # outranks the newer M-meetings, which then follow newest first
+    assert [m.title for m in b.meetings] == ["Q3 planning", "M3", "M2"]
 
 
 def test_followup_counterpart_comes_from_recipients(conn):
@@ -198,3 +210,159 @@ def test_gather_carries_preferences_and_lists_their_ids_in_the_trajectory(conn):
     assert ContextBundle.from_state(b.to_state()).preferences == b.preferences
     # a later decision is invisible to a replay as of an earlier date
     assert gather(conn, w.thread.id, as_of=day(-3)).preferences == []
+
+
+# --- ranked meeting context --------------------------------------------------
+
+
+def _meet(conn, source_id, at, emails, title="Sync", summary="notes"):
+    return repo.upsert_meeting(
+        conn,
+        Meeting(source_id=source_id, title=title, meeting_at=at, participant_emails=emails,
+                summary_md=summary),
+    )  # fmt: skip
+
+
+def _facts(conn, meeting, *pairs):
+    return repo.insert_meeting_facts(
+        conn, [MeetingFact(meeting_id=meeting.id, kind=k, text=t) for k, t in pairs]
+    )
+
+
+def _rel(conn, *, emails=("alice@example.test",), subject="Planning sync", text="", as_of=None,
+         limit=3):  # fmt: skip
+    return relevant_meetings(
+        conn, counterpart_emails=list(emails), subject=subject, latest_inbound_text=text,
+        as_of=as_of or day(0), limit=limit,
+    )  # fmt: skip
+
+
+def test_keyword_tokens_and_recency_curve():
+    assert keyword_tokens("The Planning sync, with Q3 budget: ACME-42!") == {
+        "planning", "sync", "budget", "acme",
+    }  # fmt: skip
+    assert keyword_tokens(None) == set()
+    assert _recency_score(day(0), day(0)) == 1.0
+    assert _recency_score(day(-45), day(0)) == pytest.approx(0.6)
+    assert _recency_score(day(-90), day(0)) == pytest.approx(0.2)
+    assert _recency_score(day(-400), day(0)) == 0.2
+    assert _recency_score(day(5), day(0)) == 1.0  # never above 1
+    assert _recency_score(None, day(0)) == 0.2
+
+
+def test_counterpart_meetings_rank_above_topic_only_and_are_flagged(conn):
+    mine = _meet(conn, "r-1", day(-60), ["alice@example.test"], "Offsite logistics", "venue")
+    topic = _meet(conn, "r-2", day(-1), ["bob@example.test"], "Planning sync thursday", "")
+    _meet(conn, "r-3", day(-2), ["bob@example.test"], "Unrelated lunch", "sandwiches")
+    out = _rel(conn, text="How about Thursday?")
+    assert [(m.meeting_id, m.via) for m in out] == [
+        (mine.id, "counterpart"),
+        (topic.id, "topic"),
+    ]
+
+
+def test_topic_meetings_are_capped_and_best_overlap_first(conn):
+    _meet(conn, "t-1", day(-1), ["x@example.test"], "Planning sync thursday", "")
+    weaker = _meet(conn, "t-2", day(-1), ["x@example.test"], "Planning sync budget", "")
+    _meet(conn, "t-3", day(-1), ["x@example.test"], "Planning sync thursday", "")
+    out = _rel(conn, text="Thursday")
+    assert len(out) == 2 and all(m.via == "topic" for m in out)
+    assert weaker.id not in {m.meeting_id for m in out}
+
+
+def test_keyword_overlap_breaks_recency_ties_and_can_beat_recency(conn):
+    plain = _meet(conn, "k-1", day(-10), ["alice@example.test"], "Catch up", "general chat")
+    on_topic = _meet(conn, "k-2", day(-10), ["alice@example.test"], "Planning sync", "thursday")
+    out = _rel(conn, text="Thursday works", limit=1)
+    assert [m.meeting_id for m in out] == [on_topic.id]
+    # no keywords at all: a tie in score falls back to newest first
+    assert [m.meeting_id for m in _rel(conn, subject="", text="")][0] in {plain.id, on_topic.id}
+
+
+def test_strong_keyword_overlap_can_beat_recency(conn):
+    newer = _meet(conn, "k-3", day(-1), ["alice@example.test"], "Hello", "nothing relevant")
+    older = _meet(conn, "k-4", day(-30), ["alice@example.test"], "Planning sync thursday", "")
+    out = _rel(conn, text="Thursday", limit=2)
+    assert [m.meeting_id for m in out][:2] == [older.id, newer.id]
+
+
+def test_as_of_excludes_later_meetings_from_both_pools(conn):
+    early = _meet(conn, "a-1", day(-3), ["alice@example.test"], "Early")
+    _meet(conn, "a-2", day(4), ["alice@example.test"], "Later")
+    _meet(conn, "a-3", day(4), ["bob@example.test"], "Planning sync thursday", "")
+    assert [m.meeting_id for m in _rel(conn, text="Thursday", as_of=day(0))] == [early.id]
+    assert len(_rel(conn, text="Thursday", as_of=day(10))) == 3
+
+
+def test_sibling_addresses_and_case_are_matched(conn):
+    m = _meet(conn, "s-1", day(-1), ["Alice.Work@Example.test"])
+    assert [
+        x.meeting_id for x in _rel(conn, emails=["alice@example.test", "alice.work@example.test"])
+    ] == [m.id]
+    assert _rel(conn, emails=[], subject="") == []
+
+
+def test_gather_uses_sibling_person_emails(conn):
+    w = seed_world(conn)
+    person_id = conn.execute("select person_id from person_emails").fetchone()[0]
+    conn.execute(
+        "insert into person_emails (email, person_id) values ('alice.home@example.test', %s)",
+        (person_id,),
+    )
+    sibling = _meet(conn, "sib-1", day(-2), ["alice.home@example.test"], "Home call")
+    assert sibling.id in {m.meeting_id for m in gather(conn, w.thread.id).meetings}
+
+
+def test_bundle_carries_newest_extraction_and_drops_summary(conn):
+    w = seed_world(conn)
+    _facts(conn, w.meeting, ("fact", "old batch"))
+    _facts(conn, w.meeting, ("open_question", "Which room?"), ("decision", "Meet Thursday"))
+    b = gather(conn, w.thread.id)
+    m = b.meetings[0]
+    assert [(f.kind, f.text) for f in m.facts] == [
+        ("open_question", "Which room?"),
+        ("decision", "Meet Thursday"),
+    ]
+    assert m.summary == "" and m.via == "counterpart"
+    assert b.trajectory()["meeting_facts"] == [f"{w.meeting.id}:2"]
+    assert ContextBundle.from_state(b.to_state()).meetings == b.meetings
+
+
+def test_payload_renders_facts_grouped_with_open_items_first(conn):
+    w = seed_world(conn)
+    _facts(
+        conn, w.meeting,
+        ("decision", "Meet Thursday"),
+        ("fact", "Budget is 5k"),
+        ("commitment_them", "Alice sends the quote"),
+        ("commitment_user", "Pat shares the deck"),
+        ("open_question", "Which room?"),
+        ("next_step", "Book the Orion room"),
+    )  # fmt: skip
+    user = build_payload(gather(conn, w.thread.id), "reply", None).user
+    block = user[
+        user.index("<meetings_with_counterpart>") : user.index("</meetings_with_counterpart>")
+    ]
+    order = [
+        "Open questions:\n- Which room?",
+        "Commitments by the user:\n- Pat shares the deck",
+        "Commitments by others:\n- Alice sends the quote",
+        "Next steps:\n- Book the Orion room",
+        "Decisions:\n- Meet Thursday",
+        "Other facts:\n- Budget is 5k",
+    ]
+    positions = [block.index(x) for x in order]
+    assert positions == sorted(positions)
+    assert 'tag="meeting-1"' in block and "Q3 planning" in block
+    assert "Orion room." not in block.replace("Book the Orion room", "")  # raw summary is gone
+
+
+def test_payload_falls_back_to_summary_without_facts_and_flags_topic_meetings(conn):
+    w = seed_world(conn)
+    _meet(
+        conn, "tp-1", day(-6), ["bob@example.test"], "Planning sync prep", "Prep notes on the sync"
+    )
+    user = build_payload(gather(conn, w.thread.id), "reply", None).user
+    assert "Agreed to meet in the Orion room." in user  # no facts: the summary
+    assert 'tag="meeting-2"' in user and 'relation="same topic' in user
+    assert "Prep notes on the sync" in user
