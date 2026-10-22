@@ -49,6 +49,10 @@ def fresh_db(pg_server):
     conn = psycopg.connect(url, autocommit=True)
     yield conn, url
     conn.close()
+    # Drop the database afterwards: a full run creates one per test, and leaving
+    # them behind grew the throwaway server to several gigabytes.
+    with psycopg.connect(pg_server.get_uri(), autocommit=True) as admin:
+        admin.execute(f'drop database if exists "{name}" with (force)')
 
 
 @pytest.fixture
