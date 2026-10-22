@@ -317,3 +317,39 @@ stops it reaching the drafter. And the rules differed between a dry run and the 
 on the same 10 edits, so with this few edits the derivation is unstable. The job should
 run again once there are 30 or more style edits from live decisions, and rule
 derivation should see the stripped bodies rather than raw diffs.
+
+## 2026-10-22, draft-v5: check before writing, revise on violation
+
+Observed on live drafts: the model wrote a sentence and then flagged it in its own
+rationale ("I've been working on a project" as an invented user_status fact; "Hope
+things are going well" as a filler the profile forbids). Rationale came after body in
+the output schema, so noticing could not change the draft.
+
+Change: the output schema now generates `checks` first (every claim about the user
+with its source tag, and the style rules that apply), then the body. After the model
+returns, a deterministic filler check and the rubric judge run on the body; any
+unsupported claim or commitment, unresolved user claim, or banned opener triggers one
+revision call. Questions the draft turns back to the user do not trigger revision.
+Same loop in backfill and replay. The 4 GB test-server growth found the same day was
+the fixture never dropping per-test databases; fixed.
+
+Same 25 backfill cases:
+
+| | stored v1 drafts | v4 | v5 |
+|---|---|---|---|
+| similarity mean / median | 0.36 / 0.39 | 0.39 / 0.42 | 0.37 / 0.41 |
+| asked the user | 0 | 14 | 15 |
+| revised by the self-check | – | – | 7 |
+| unsupported claims | 4–6 | 4 | **0** |
+| unsupported commitments | 7–9 | 5 | **3** |
+| length failures | 3–4 | 3 | 2 |
+| rubric mean score | 0.72 | 0.72 | **0.80** |
+| sendable rate | 0.40–0.48 | 0.28 | 0.40 |
+
+Reading: the first change today that is clearly outside judge noise. Unsupported
+claims went to zero and commitments fell by two-thirds, and the sendable rate recovered
+to the v1 level even though 15 of 25 drafts ask the user something. Seven drafts needed
+the revision call, so the pre-check alone is not enough; the loop is. Cost is one extra
+Haiku call per draft and one extra Sonnet call on roughly a quarter of drafts. The
+"trajectory mismatches: 25" line is expected: v5 trajectories carry keys the stored v1
+drafts never had, and prior decisions have accumulated since.

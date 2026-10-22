@@ -90,6 +90,12 @@ third was retrievable. Both halves got a build:
   and commitments traceable to context, length in my usual band with that person, and a
   sendable-as-is verdict. Difflib similarity to what I actually sent is the tiebreaker.
 
+The last change was the one that moved the needle: the drafter now lists its claims
+about me and their sources *before* writing, and a rubric check plus one revision call
+runs on the result. Unsupported claims went from 4 to 0 and unsupported commitments from
+9 to 3 on the same 25 cases, with the sendable rate back to where it started even though
+most drafts now ask me a question when they lack a fact.
+
 Each step was replayed on the same 25 past decisions. The movement per step is inside
 the judge's noise, but the direction held: unsupported commitments fell from 8 to 5,
 unsupported claims from 6 to 4, and the drafts that had what they needed read closer to
