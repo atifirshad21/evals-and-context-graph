@@ -488,6 +488,63 @@ def test_write_json_round_trips(conn, me, tmp_path):
     assert case["candidate_body"] == "noise"
 
 
+# --- self-check ---------------------------------------------------------------------------
+
+FILLER_FINAL = "Hope things are going well. " + FINAL
+
+
+def filler_then_final():
+    """Draft stub that writes a filler first and the clean text when asked to revise."""
+    return ScriptedDraft(lambda p: FINAL if "<revise>" in p.user else FILLER_FINAL)
+
+
+def test_the_candidate_goes_through_check_and_revise(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    inbox_case(conn, me, body="Thursday works for me.", created=day(5))
+    draft = ScriptedDraft(
+        lambda p: FINAL if "<revise>" in p.user or "Hi?" not in p.user else FILLER_FINAL
+    )
+    report = run(conn, draft)
+
+    assert report.n == 2
+    revised = [c for c in report.cases if c.candidate_revised]
+    assert len(revised) == 1 and report.revised == 1
+    assert revised[0].candidate_body == FINAL  # scored after the revision
+    assert revised[0].candidate_similarity == similarity(FINAL, "Thursday works for me.")
+    assert len(draft.payloads) == 3  # two cases plus one revision call
+    assert "candidate drafts revised by the self-check: 1 of 2" in report.as_text()
+    assert report.to_dict()["summary"]["revised"] == 1
+    assert report.to_dict()["cases"][0]["candidate_revised"] in (True, False)
+
+
+def test_a_clean_candidate_is_not_revised(conn, me):
+    backfill_case(conn, me)
+    draft = fixed(FINAL)
+    report = run(conn, draft)
+    assert report.revised == 0 and not report.cases[0].candidate_revised
+    assert len(draft.payloads) == 1
+    assert "revised by the self-check: 0 of 1" in report.as_text()
+
+
+def test_the_candidate_rubric_is_the_one_on_the_revised_body(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    rubric = by_draft({FILLER_FINAL: rubric_verdict(unsupported_claims=["a room"])})
+    report = run(conn, filler_then_final(), rubric=rubric)
+
+    (case,) = report.cases
+    assert case.candidate_revised and case.candidate_body == FINAL
+    assert case.candidate_rubric["unsupported_claims"] == [] and case.candidate_rubric["sendable"]
+    assert len(rubric.calls) == 3  # draft, revision, then the stored baseline
+
+
+def test_a_candidate_revision_does_not_change_the_baseline_or_write_anything(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    before = table_counts(conn)
+    report = run(conn, filler_then_final(), rubric=StubRubric())
+    assert table_counts(conn) == before
+    assert report.cases[0].baseline_similarity == similarity("Hi Alice, sure.", FINAL)
+
+
 # --- rubric ------------------------------------------------------------------------------
 
 BAD = rubric_verdict(
@@ -506,7 +563,7 @@ def test_rubric_judges_baseline_and_candidate_with_the_same_context(conn, me):
     assert case.baseline_rubric["failed"] == ["questions", "claims"]
     assert case.candidate_rubric["sendable"] is True and case.candidate_rubric["score"] == 1.0
     assert len(rubric.calls) == 2
-    base, cand = rubric.calls
+    cand, base = rubric.calls  # the candidate is judged inside the self-check, then the baseline
     assert "Hi Alice, sure." in base.user and FINAL in cand.user
     for payload in rubric.calls:
         assert "Can we sync?" in payload.user  # the inbound that was answered

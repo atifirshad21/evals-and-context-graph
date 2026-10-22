@@ -6,8 +6,9 @@ it) and treat the user's real reply as the human's edit. The result is `drafts` 
 `decisions` rows with `source='backfill'`: day-one data for the eval harness.
 
 Each pair costs one draft-model call (Sonnet), one rubric call (Haiku, unless the rubric
-is off) and, when the draft differs from the real reply, one judge call. Nothing here
-talks to Gmail.
+is off) and, when the draft differs from the real reply, one judge call. A draft that fails
+the self-check costs a second draft call and a second rubric call. Nothing here talks to
+Gmail.
 """
 
 from __future__ import annotations
@@ -38,14 +39,12 @@ from relay.drafting.prompts import (
 from relay.drafting.quoting import strip_quoted
 from relay.drafting.rubric import (
     DIMENSIONS,
-    RubricError,
     RubricModel,
     RubricVerdict,
     band_for,
-    judge_draft,
-    rubric_record,
     trigger_text,
 )
+from relay.drafting.selfcheck import SelfCheckRecord, check_and_revise, profile_for
 from relay.models import Decision, Draft
 from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
 
@@ -96,6 +95,8 @@ class BackfillReport:
     unasked_similarities: list[float] = field(default_factory=list)
     # rubric verdicts (drafting.rubric) on the drafts; empty when the rubric is off
     rubric_verdicts: list[RubricVerdict] = field(default_factory=list)
+    # drafts the self-check sent back to the model for a revision (drafting.selfcheck)
+    revised: int = 0
     dry_run: bool = False
 
     @property
@@ -159,6 +160,7 @@ class BackfillReport:
             head,
             f"candidates: {self.candidates}",
             f"processed:  {self.processed}",
+            f"revised:    {self.revised} (draft failed the self-check and was rewritten once)",
             f"skipped:    {len(self.skipped)}",
         ]
         lines += [f"  {reason}: {n}" for reason, n in sorted(self.skipped_reasons.items())]
@@ -289,7 +291,10 @@ def backfill_drafts(
     mail. With `dry_run` the models still run (the comparison needs a draft) but no rows
     are written. `rubric_model` judges each draft on its own terms and stores the verdict in
     the draft's `trajectory["rubric"]`; `None` skips the rubric. A rubric error counts in
-    `errors` but does not block the decision row.
+    `errors` but does not block the decision row. Every draft goes through the self-check
+    (`drafting.selfcheck`): a draft with filler, an unsourced claim about the user or a
+    rubric-flagged unsupported claim is revised once, and the revised draft is the one
+    compared with the real reply. The record is stored in `trajectory["self_check"]`.
     """
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
@@ -316,8 +321,16 @@ def backfill_drafts(
             report.skipped.append(Skipped(pair.message_id, SKIP_NO_CONTEXT))
             continue
         try:
-            out = normalize_output(
-                drafter.invoke(build_payload(bundle, kind="reply", base_rates=rates))
+            payload = build_payload(bundle, kind="reply", base_rates=rates)
+            out, check = check_and_revise(
+                payload=payload,
+                output=normalize_output(drafter.invoke(payload)),
+                draft_model=drafter,
+                rubric_model=rubric_model,
+                bundle=bundle,
+                band=band_for(conn, bundle) if rubric_model is not None else None,
+                trigger_text=trigger_text(bundle, "reply"),
+                profile_md=profile_for(bundle),
             )
             score = similarity(out.body, final_body)
             label = "accept" if score >= ACCEPT_THRESHOLD else "edit"
@@ -332,41 +345,16 @@ def backfill_drafts(
             report.errors += 1
             continue
 
-        verdict, rubric = _run_rubric(conn, bundle, out.body, rubric_model, report)
+        if rubric_model is not None and check.rubric_error:
+            report.errors += 1  # counted, never blocks the decision row
         if not dry_run:
             _record(
                 conn, pair, bundle, out, final_body, label, category, diff, judged, score, drafter,
-                rates, rubric,
+                rates, check,
             )  # fmt: skip
-        _tally(report, out, score, label, category, verdict)
+        report.revised += int(check.revised)
+        _tally(report, out, score, label, category, check.verdict_after)
     return report
-
-
-def _run_rubric(
-    conn: psycopg.Connection,
-    bundle: ctx.ContextBundle,
-    body: str,
-    model: RubricModel | None,
-    report: BackfillReport,
-) -> tuple[RubricVerdict | None, dict | None]:
-    """Judge the draft; (None, None) when the rubric is off or failed (a failure is counted
-    in `report.errors` and never blocks the decision row)."""
-    if model is None:
-        return None, None
-    try:
-        band = band_for(conn, bundle)
-        verdict = judge_draft(
-            trigger_text=trigger_text(bundle, "reply"),
-            draft_body=body,
-            bundle=bundle,
-            band=band,
-            model=model,
-        )
-    except RubricError as exc:
-        log.warning("backfill: rubric error on thread %s: %s", bundle.thread_id, exc)
-        report.errors += 1
-        return None, None
-    return verdict, rubric_record(verdict, model_name(model), band)
 
 
 def _record(
@@ -382,7 +370,7 @@ def _record(
     score: float,
     drafter: DraftModel,
     rates: BaseRates,
-    rubric: dict | None = None,
+    check: SelfCheckRecord,
 ) -> None:
     with conn.transaction():
         draft = repo.insert_draft(
@@ -404,7 +392,8 @@ def _record(
                     "feedback": None,
                     "backfill": True,
                     "reply_message_id": str(pair.reply_id),
-                    **({"rubric": rubric} if rubric is not None else {}),
+                    "self_check": check.as_dict(),
+                    **({"rubric": check.rubric_after} if check.rubric_after is not None else {}),
                 },
                 predicted_decision=out.predicted_decision,
                 prediction_confidence=out.prediction_confidence,

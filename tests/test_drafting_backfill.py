@@ -27,6 +27,7 @@ from test_drafting_support import (
     add_message,
     add_thread,
     day,
+    draft_output,
     rubric_verdict,
 )
 
@@ -401,9 +402,15 @@ def test_rubric_verdict_is_stored_in_the_draft_trajectory(conn, world):
     assert stored["sendable"] is True and stored["model"] == "stub-rubric"
     assert stored["prompt_version"] == "rubric-v1" and stored["band"] is None
     assert traj["backfill"] is True and traj["messages_read"]  # the rest is untouched
-    (payload,) = rubric.calls
-    assert "Can we sync on the plan?" in payload.user  # judged against the inbound
-    assert REAL_REPLY not in payload.user  # never sees the human's reply
+    # the flagged commitment triggers one revision; the stored rubric is rubric_after
+    assert len(rubric.calls) == 2 and report.revised == 1
+    assert traj["self_check"]["revised"] is True
+    assert traj["self_check"]["rubric_before"]["unsupported_commitments"] == ["Thursday 3pm"]
+    assert traj["self_check"]["rubric_after"] == stored
+    assert traj["self_check"]["violations_after"] == ["unsupported commitment: Thursday 3pm"]
+    for payload in rubric.calls:
+        assert "Can we sync on the plan?" in payload.user  # judged against the inbound
+        assert REAL_REPLY not in payload.user  # never sees the human's reply
     assert report.processed == 1 and report.errors == 0
 
 
@@ -416,11 +423,12 @@ def test_rubric_rates_and_dimension_counts_in_the_report(conn, world):
             unsupported_claims=["a price"],
         ),
     ]  # fmt: skip
+    verdicts.append(verdicts[1])  # the second draft fails, is revised, and fails again
     queue = iter(verdicts)
     rubric = StubRubric(lambda _p: next(queue))
     report = run(conn, rubric=rubric)
 
-    assert report.processed == 2
+    assert report.processed == 2 and report.revised == 1
     assert report.sendable_rate == 0.5
     assert report.mean_rubric_score == pytest.approx((1.0 + 0.25) / 2)
     assert report.rubric_failures == {"questions": 1, "claims": 1, "commitments": 0, "length": 1}
@@ -446,7 +454,69 @@ def test_rubric_runs_on_dry_run_but_writes_nothing(conn, world):
     rubric = StubRubric()
     report = run(conn, rubric=rubric, dry_run=True)
     assert count(conn, "drafts") == drafts and len(rubric.calls) == 1
-    assert report.sendable_rate == 1.0
+    assert report.sendable_rate == 1.0 and report.revised == 0
+
+
+# --- self-check ---------------------------------------------------------------------------
+
+FILLER_BODY = "Hope things are going well. " + REAL_REPLY
+
+
+def test_revised_drafts_are_counted_stored_and_compared_after_revision(conn, world):
+    second_thread(conn, world)
+    # newest pair first: A drafts a filler then its revision; the second thread is clean
+    outputs = [
+        draft_output(FILLER_BODY),
+        draft_output(REAL_REPLY),
+        draft_output("Reviewed, see the doc."),
+    ]
+    draft = StubDraftModel(outputs)
+    report = run(conn, draft)
+
+    assert report.processed == 2 and report.revised == 1 and len(draft.calls) == 3
+    assert "revised:    1" in report.as_text()
+    body, traj = conn.execute(
+        "select body, trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    assert body == REAL_REPLY  # the stored draft is the revised one
+    assert traj["self_check"]["revised"] is True
+    assert traj["self_check"]["violations_before"] == [
+        'filler phrase the style profile forbids: "hope things are going well"'
+    ]
+    assert traj["self_check"]["violations_after"] == []
+    assert "rubric" not in traj  # no rubric model: deterministic checks only
+    assert report.similarities[0] == 1.0  # compared after revision, not the filler draft
+    _, clean = conn.execute(
+        "select body, trajectory from drafts where thread_id = (select id from threads "
+        "where provider_thread_id = 't-a2')"
+    ).fetchone()
+    assert clean["self_check"]["revised"] is False
+
+
+def test_a_rubric_failure_that_survives_revision_is_still_the_stored_verdict(conn, world):
+    rubric = StubRubric(lambda _p: rubric_verdict(unsupported_claims=["a price"], sendable=False))
+    report = run(conn, rubric=rubric)
+    assert report.revised == 1 and report.rubric_failures["claims"] == 1
+    (traj,) = conn.execute(
+        "select trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    assert traj["rubric"] == traj["self_check"]["rubric_after"]
+    assert traj["self_check"]["violations_after"] == ["unsupported claim: a price"]
+
+
+def test_revision_failure_keeps_the_pair(conn, world):
+    class FlakyRevision(StubDraftModel):
+        def invoke(self, payload):
+            if "<revise>" in payload.user:
+                raise DraftModelError("api down")
+            return super().invoke(payload)
+
+    report = run(conn, FlakyRevision([draft_output(FILLER_BODY)]))
+    assert report.processed == 1 and report.errors == 0 and report.revised == 0
+    (traj,) = conn.execute(
+        "select trajectory from drafts where thread_id = %s", (world.ta.id,)
+    ).fetchone()
+    assert traj["self_check"]["revision_error"] == "api down"
 
 
 # --- CLI --------------------------------------------------------------------------------

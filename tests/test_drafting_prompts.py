@@ -9,15 +9,18 @@ from relay.drafting.context import Exemplar, gather
 from relay.drafting.prompts import (
     DRAFT_PROMPT_VERSION,
     SYSTEM_PROMPT,
+    Checks,
     DraftOutput,
+    UserClaim,
     build_payload,
+    normalize_output,
 )
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, insert_style_profile
 from test_drafting_support import add_feedback, add_message, add_thread, day, seed_world
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v4"
+    assert DRAFT_PROMPT_VERSION == "draft-v5"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile
@@ -30,7 +33,18 @@ def test_version_and_system_prompt_rules():
         "write it: leave a bracketed placeholder and add a question. Never describe the user's "
         "own work from assumption."
     ) in " ".join(SYSTEM_PROMPT.split())
-    assert "list the context tag it rests on" in " ".join(SYSTEM_PROMPT.split())
+    flat = " ".join(SYSTEM_PROMPT.split())
+    # think before writing: checks first, null-source claims never reach the body
+    for phrase in (
+        "Fill `checks` first",
+        "must not appear in the body",
+        "bracketed placeholder that names the fact and add one specific question",
+        "obeying every rule listed in `style_rules_applied`",
+        "Problems are fixed before the body, never reported after it",
+    ):
+        assert phrase in flat, phrase
+    assert "list the context tag it rests on" not in flat  # moved from rationale into checks
+    assert "Do not use it to flag problems" in flat
 
 
 def _earlier_note_to_alice(conn, w):
@@ -97,6 +111,48 @@ def test_long_threads_are_clipped(conn):
     p = build_payload(gather(conn, w.thread.id), "reply", None)
     assert "earlier messages omitted" in p.user
     assert p.user.count("<message tag=") == 12
+
+
+def test_draft_output_generation_order_is_checks_first_rationale_last():
+    assert list(DraftOutput.model_fields) == [
+        "checks", "body", "questions", "rationale", "context_used",
+        "predicted_decision", "prediction_confidence",
+    ]  # fmt: skip
+    assert list(DraftOutput.model_json_schema()["properties"]) == list(DraftOutput.model_fields)
+    assert list(Checks.model_fields) == ["user_claims", "style_rules_applied"]
+    assert list(UserClaim.model_fields) == ["sentence", "source_tag"]
+
+
+def test_checks_default_to_empty_and_round_trip():
+    bare = DraftOutput(
+        body="b", rationale="r", context_used=[], predicted_decision="edit",
+        prediction_confidence=0.5,
+    )  # fmt: skip
+    assert bare.checks.user_claims == [] and bare.checks.style_rules_applied == []
+    full = DraftOutput(
+        checks=Checks(
+            user_claims=[
+                UserClaim(sentence="Thursday works.", source_tag="msg-3"),
+                UserClaim(sentence="I built it.", source_tag=None),
+            ],
+            style_rules_applied=["No filler openers"],
+        ),
+        body="Thursday works.", rationale="r", context_used=["msg-3"],
+        predicted_decision="edit", prediction_confidence=0.5,
+    )  # fmt: skip
+    assert DraftOutput.model_validate(full.model_dump()) == full
+    assert full.checks.user_claims[1].source_tag is None
+
+
+def test_normalize_output_keeps_checks_and_still_maps_questions_to_rewrite():
+    out = DraftOutput(
+        checks=Checks(user_claims=[UserClaim(sentence="x", source_tag=None)]),
+        body="b", questions=["Which day?", "  "], rationale="r", context_used=[],
+        predicted_decision="accept", prediction_confidence=3.0,
+    )  # fmt: skip
+    norm = normalize_output(out)
+    assert norm.questions == ["Which day?"] and norm.predicted_decision == "rewrite"
+    assert norm.prediction_confidence == 1.0 and norm.checks == out.checks
 
 
 def test_draft_output_schema():

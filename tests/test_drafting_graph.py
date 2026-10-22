@@ -21,16 +21,20 @@ from relay.drafting.graph import (
 from relay.drafting.judge import JUDGE_PROMPT_VERSION
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, DraftOutput
 from test_drafting_support import (
+    FailingRubric,
     StubDraftModel,
     StubGmail,
     StubGmailDelete,
     StubIntent,
     StubJudge,
+    StubRubric,
+    draft_output,
+    rubric_verdict,
     seed_world,
 )
 
 
-def make(conn, *, draft=None, judge=None, gmail=None, intent=None, delete=None):
+def make(conn, *, draft=None, judge=None, gmail=None, intent=None, delete=None, rubric=None):
     """Graph with stubs. Gmail ids are numbered (gmail-draft-1, -2, ...); `delete` is the
     stub for deleting Gmail drafts (pass your own to inspect it)."""
     draft = draft or StubDraftModel()
@@ -39,7 +43,7 @@ def make(conn, *, draft=None, judge=None, gmail=None, intent=None, delete=None):
     graph = build_graph(
         conn, draft, judge, gmail, checkpointer=InMemorySaver(),
         intent_model=intent or StubIntent("answer"),
-        delete_gmail_draft=delete or StubGmailDelete(),
+        delete_gmail_draft=delete or StubGmailDelete(), rubric_model=rubric,
     )  # fmt: skip
     return graph, draft, judge, gmail
 
@@ -727,3 +731,89 @@ def test_parse_response_shapes():
         "to": None,
         "subject": None,
     }
+
+
+# --- self-check -----------------------------------------------------------------------
+
+FILLER_BODY = "Hi Alice,\n\nHope things are going well. Thursday works for me.\n\nPat"
+REVISED_BODY = "Hi Alice,\n\nThursday works for me.\n\nPat"
+
+
+def stored_draft(conn, thread_id):
+    return conn.execute(
+        "select body, trajectory from drafts where thread_id = %s order by created_at",
+        (thread_id,),
+    ).fetchall()
+
+
+def test_trajectory_has_the_self_check_and_the_rubric_of_the_final_body(conn):
+    w = seed_world(conn)
+    draft = StubDraftModel([draft_output(FILLER_BODY), draft_output(REVISED_BODY)])
+    rubric = StubRubric()
+    graph, *_ = make(conn, draft=draft, rubric=rubric)
+    config, result = start(graph, w.thread.id)
+
+    ((body, traj),) = stored_draft(conn, w.thread.id)
+    assert body == REVISED_BODY  # the row holds the revised body, not the first attempt
+    assert len(draft.calls) == 2 and "<revise>" in draft.calls[1].user
+    check = traj["self_check"]
+    assert check["revised"] is True and check["prompt_version"] == DRAFT_PROMPT_VERSION
+    assert check["violations_before"] and check["violations_after"] == []
+    assert traj["rubric"] == check["rubric_after"] and traj["rubric"]["sendable"] is True
+    assert traj["rubric"]["model"] == "stub-rubric"
+    assert traj["messages_read"]  # the rest of the trajectory is untouched
+    # the card, and the Gmail draft after accept, carry the revised body too
+    payload = interrupt_payload(result)
+    assert payload["action_request"]["args"]["body"] == REVISED_BODY
+
+
+def test_a_clean_draft_is_not_revised_and_still_gets_a_rubric(conn):
+    w = seed_world(conn)
+    graph, draft, *_ = make(conn, rubric=StubRubric())
+    start(graph, w.thread.id)
+    ((_, traj),) = stored_draft(conn, w.thread.id)
+    assert len(draft.calls) == 1
+    assert traj["self_check"]["revised"] is False and traj["self_check"]["violations_before"] == []
+    assert traj["rubric"] == traj["self_check"]["rubric_before"]
+
+
+def test_without_a_rubric_model_the_self_check_is_deterministic_only(conn):
+    w = seed_world(conn)
+    draft = StubDraftModel([draft_output(FILLER_BODY), draft_output(REVISED_BODY)])
+    graph, *_ = make(conn, draft=draft)  # rubric_model defaults to None: no model call
+    start(graph, w.thread.id)
+    ((body, traj),) = stored_draft(conn, w.thread.id)
+    assert body == REVISED_BODY and traj["self_check"]["revised"] is True
+    assert "rubric" not in traj and traj["self_check"]["rubric_after"] is None
+
+
+def test_a_rubric_error_does_not_stop_the_draft(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn, rubric=FailingRubric())
+    start(graph, w.thread.id)
+    ((_, traj),) = stored_draft(conn, w.thread.id)
+    assert traj["self_check"]["rubric_error"] == "rubric down" and "rubric" not in traj
+
+
+def test_a_rubric_flagged_claim_is_revised_in_the_graph(conn):
+    w = seed_world(conn)
+    verdicts = iter([rubric_verdict(unsupported_claims=["the Orion room"]), rubric_verdict()])
+    graph, draft, *_ = make(conn, rubric=StubRubric(lambda _p: next(verdicts)))
+    start(graph, w.thread.id)
+    ((_, traj),) = stored_draft(conn, w.thread.id)
+    assert len(draft.calls) == 2
+    assert traj["self_check"]["violations_before"] == ["unsupported claim: the Orion room"]
+    assert traj["rubric"]["unsupported_claims"] == []
+
+
+def test_each_respond_round_is_checked_on_its_own(conn):
+    w = seed_world(conn)
+    draft = StubDraftModel(
+        [draft_output(FILLER_BODY), draft_output(REVISED_BODY), draft_output(REVISED_BODY)]
+    )
+    graph, *_ = make(conn, draft=draft, intent=StubIntent("answer"))
+    config, result = start(graph, w.thread.id)
+    graph.invoke(Command(resume=[{"type": "response", "args": "Offer Friday instead"}]), config)
+    rows_ = stored_draft(conn, w.thread.id)
+    assert [t["self_check"]["revised"] for _, t in rows_] == [True, False]
+    assert [b for b, _ in rows_] == [REVISED_BODY, REVISED_BODY]

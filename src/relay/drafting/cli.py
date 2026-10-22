@@ -172,7 +172,7 @@ def _answered_elsewhere(
 
 def _make_graph(conn: psycopg.Connection):
     """Build the graph with the default models. Tests replace this."""
-    return build_graph(conn, checkpointer=InMemorySaver())
+    return build_graph(conn, checkpointer=InMemorySaver(), rubric_model=AnthropicRubricModel())
 
 
 def _edit_body(text: str) -> str:

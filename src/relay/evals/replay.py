@@ -13,9 +13,9 @@ Each case also gets a rubric verdict (`drafting.rubric`) on BOTH the stored base
 and the candidate, from the same context and length band, so they are compared on whether
 they could be sent, not only on how close the wording is to the human's text.
 
-Cost: one draft-model call per case, plus one judge call for each candidate draft that is
-not already near-identical to the human's text, plus two rubric calls (Haiku) per case. Nothing here
-talks to Gmail.
+Cost: one draft-model call per case (two when the self-check revises the candidate), plus
+one judge call for each candidate draft that is not already near-identical to the human's
+text, plus two rubric calls (Haiku) per case (three when revised). Nothing here talks to Gmail.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from relay.drafting.model import (
     AnthropicJudgeModel,
     DraftModelError,
 )
-from relay.drafting.prompts import build_payload
+from relay.drafting.prompts import build_payload, normalize_output
 from relay.drafting.rubric import (
     DIMENSIONS,
     RubricError,
@@ -54,6 +54,7 @@ from relay.drafting.rubric import (
     rubric_record,
     trigger_text,
 )
+from relay.drafting.selfcheck import check_and_revise, profile_for
 from relay.triage.context import account_id_for
 
 log = logging.getLogger(__name__)
@@ -109,6 +110,8 @@ class CaseResult:
     baseline_questions: list[str] = field(default_factory=list)  # trajectory.questions, if any
     baseline_rubric: dict[str, Any] | None = None  # rubric record; None when off or errored
     candidate_rubric: dict[str, Any] | None = None
+    # the candidate draft failed the self-check and was revised once (drafting.selfcheck)
+    candidate_revised: bool = False
 
     @property
     def delta(self) -> float:
@@ -169,6 +172,11 @@ class ReplayReport:
     def asked(self) -> int:
         """Candidate drafts that came with questions for the user."""
         return sum(1 for c in self.cases if c.candidate_questions)
+
+    @property
+    def revised(self) -> int:
+        """Candidate drafts the self-check sent back for a revision."""
+        return sum(1 for c in self.cases if c.candidate_revised)
 
     @property
     def baseline_asked(self) -> int:
@@ -289,6 +297,7 @@ class ReplayReport:
                 "unchanged": self.unchanged,
                 "trajectory_mismatches": self.trajectory_mismatches,
                 "asked": self.asked,
+                "revised": self.revised,
                 "baseline_asked": self.baseline_asked,
                 "candidate_mean_asked": self.candidate_mean_asked,
                 "candidate_mean_not_asked": self.candidate_mean_not_asked,
@@ -335,6 +344,7 @@ class ReplayReport:
             "drafts that asked the user questions (asking costs similarity: the human's real "
             "text had the answers)",
             f"  asked: {self.baseline_asked} of {self.n}      {self.asked} of {self.n}",
+            f"candidate drafts revised by the self-check: {self.revised} of {self.n}",
             f"  mean, asked                    {num(self.baseline_mean_asked):>8}  "
             f"{num(self.candidate_mean_asked):>9}",
             f"  mean, not asked                {num(self.baseline_mean_not_asked):>8}  "
@@ -576,9 +586,23 @@ def replay(
         if candidate.style_profile_override is not None:
             bundle.style_profile = candidate.style_profile_override
 
+        band = band_for(conn, bundle) if rubric_model is not None else None
+        trigger = trigger_text(bundle, row["kind"])
         try:
-            out = drafter.invoke(
-                build_payload(bundle, row["kind"], system_prompt_override=candidate.system_prompt)
+            # The candidate goes through the same check-and-revise loop as a shipped draft,
+            # so the replay measures what the user would have been shown.
+            payload = build_payload(
+                bundle, row["kind"], system_prompt_override=candidate.system_prompt
+            )
+            out, check = check_and_revise(
+                payload=payload,
+                output=normalize_output(drafter.invoke(payload)),
+                draft_model=drafter,
+                rubric_model=rubric_model,
+                bundle=bundle,
+                band=band,
+                trigger_text=trigger,
+                profile_md=profile_for(bundle),
             )
             score = similarity(out.body, final_body)
             category, missing = None, []
@@ -590,17 +614,17 @@ def replay(
             report.errors.append({"decision_id": decision_id, "error": str(exc)})
             continue
 
-        baseline_rubric = candidate_rubric = None
+        baseline_rubric = None
+        candidate_rubric = check.rubric_after if rubric_model is not None else None
         if rubric_model is not None:
-            band = band_for(conn, bundle)
-            trigger = trigger_text(bundle, row["kind"])
             baseline_rubric = _rubric(
                 report, decision_id, "baseline", row["draft_body"], trigger, bundle, band,
                 rubric_model,
             )  # fmt: skip
-            candidate_rubric = _rubric(
-                report, decision_id, "candidate", out.body, trigger, bundle, band, rubric_model
-            )
+            if check.rubric_error:
+                report.rubric_errors.append(
+                    {"decision_id": decision_id, "side": "candidate", "error": check.rubric_error}
+                )
 
         stored = _stored_trajectory(row["trajectory"])
         replayed = bundle.trajectory()
@@ -626,6 +650,7 @@ def replay(
                 baseline_questions=_stored_questions(row["trajectory"]),
                 baseline_rubric=baseline_rubric,
                 candidate_rubric=candidate_rubric,
+                candidate_revised=check.revised,
             )
         )
     return report

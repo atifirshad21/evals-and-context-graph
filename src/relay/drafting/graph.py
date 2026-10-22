@@ -57,6 +57,8 @@ from relay.drafting.prompts import (
     build_payload,
     normalize_output,
 )
+from relay.drafting.rubric import RubricModel, band_for, trigger_text
+from relay.drafting.selfcheck import check_and_revise, profile_for
 from relay.models import Decision, Draft, DraftKind
 
 log = logging.getLogger(__name__)
@@ -99,6 +101,8 @@ class DraftState(TypedDict, total=False):
     bundle: dict[str, Any]
     draft: dict[str, Any]
     base_rates: dict[str, Any]  # the calibration shares the last draft was given
+    self_check: dict[str, Any]  # selfcheck.SelfCheckRecord of the last draft
+    rubric: dict[str, Any] | None  # rubric record of the final body; None when off or errored
     draft_id: UUID
     feedback: str | None  # the user's last "respond" note, fed into the next draft
     round: int  # drafts produced so far in this run
@@ -239,12 +243,16 @@ def build_graph(
     checkpointer: Any | None = None,
     intent_model: prefs_mod.IntentModel | None = None,
     delete_gmail_draft: GmailDeleteFn | None = None,
+    rubric_model: RubricModel | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
     is needed until a node calls one); `create_gmail_draft` and `delete_gmail_draft`
     (called with keyword arguments, see the nodes below) default to the Gmail helpers; a
     delete of a draft that is already gone must not raise.
-    `intent_model` classifies respond notes the prefix rules do not recognise."""
+    `intent_model` classifies respond notes the prefix rules do not recognise.
+    `rubric_model` lets the draft's self-check use the rubric judge; `None` (the default
+    here, so tests never call a model) runs the deterministic checks only. The `graph()`
+    factory and the CLI pass the real one."""
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
 
@@ -275,8 +283,20 @@ def build_graph(
             previous_questions=previous_questions,
         )
         out = normalize_output(drafter.invoke(payload))
+        out, check = check_and_revise(
+            payload=payload,
+            output=out,
+            draft_model=drafter,
+            rubric_model=rubric_model,
+            bundle=bundle,
+            band=band_for(conn, bundle) if rubric_model is not None else None,
+            trigger_text=trigger_text(bundle, state["kind"]),
+            profile_md=profile_for(bundle),
+        )
         return {
             "draft": out.model_dump(),
+            "self_check": check.as_dict(),
+            "rubric": check.rubric_after,
             "base_rates": rates.as_dict(),
             "round": state.get("round", 0) + 1,
         }
@@ -302,6 +322,8 @@ def build_graph(
                     "base_rates": state.get("base_rates"),
                     "round": state["round"],
                     "feedback": state.get("feedback"),
+                    "self_check": state.get("self_check"),
+                    **({"rubric": state["rubric"]} if state.get("rubric") else {}),
                 },
                 predicted_decision=out.predicted_decision,
                 prediction_confidence=out.prediction_confidence,
@@ -486,8 +508,9 @@ def build_graph(
 @functools.cache
 def _default_graph():
     from relay import db
+    from relay.drafting.rubric import AnthropicRubricModel
 
-    return build_graph(db.connect())
+    return build_graph(db.connect(), rubric_model=AnthropicRubricModel())
 
 
 def graph():

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from relay import repo
 from relay.drafting.judge import EditVerdict
-from relay.drafting.prompts import DraftOutput
+from relay.drafting.prompts import Checks, DraftOutput, UserClaim
 from relay.drafting.rubric import RubricError, RubricVerdict
 from relay.models import Account, Decision, Draft, Meeting, Message, Thread
 
@@ -31,12 +31,32 @@ class StubDraftModel:
             return self.outputs[min(len(self.calls), len(self.outputs)) - 1]
         n = len(self.calls)
         return DraftOutput(
+            checks=Checks(
+                user_claims=[UserClaim(sentence="Thursday works for me.", source_tag="msg-3")],
+                style_rules_applied=["Start with the answer or the ask."],
+            ),
             body=f"Hi Alice,\n\nThursday works for me. (draft {n})\n\nMe",
             rationale="Used msg-3 (Alice proposes Thursday) and style-1 for the sign-off.",
             context_used=["msg-3", "style-1"],
             predicted_decision="edit",
             prediction_confidence=0.7,
         )
+
+
+def draft_output(body="Hi Alice,\n\nThursday works for me.\n\nMe", *, claims=(), rules=(), **kw):
+    """A DraftOutput with `checks`. `claims` are (sentence, source_tag) pairs."""
+    fields = {
+        "checks": Checks(
+            user_claims=[UserClaim(sentence=s, source_tag=t) for s, t in claims],
+            style_rules_applied=list(rules),
+        ),
+        "body": body,
+        "rationale": "Used msg-3.",
+        "context_used": ["msg-3"],
+        "predicted_decision": "edit",
+        "prediction_confidence": 0.7,
+    }
+    return DraftOutput(**{**fields, **kw})
 
 
 class StubJudge:
