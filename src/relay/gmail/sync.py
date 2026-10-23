@@ -436,9 +436,28 @@ def _sync(
     return report
 
 
-def _store_thread(conn: psycopg.Connection, account: Account, payload: dict) -> tuple[int, int]:
+# Gmail categories that are never stored for inbound mail: promotions, social and forum
+# bulk mail is noise for triage (it is always ignored by rule) and was a fifth of the
+# database. The user's own replies in such threads are still stored.
+SKIP_LABELS = frozenset({"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"})
+STORE_PROMOTIONS = False
+
+
+def _store_thread(
+    conn: psycopg.Connection,
+    account: Account,
+    payload: dict,
+    *,
+    store_promotions: bool | None = None,
+) -> tuple[int, int]:
     thread_data, messages = parse_thread(payload, account.email)
-    if not messages:  # e.g. a thread that only holds drafts: nothing to store
+    if not (STORE_PROMOTIONS if store_promotions is None else store_promotions):
+        messages = [
+            m
+            for m in messages
+            if m.direction == "outbound" or not (set(m.labels or ()) & SKIP_LABELS)
+        ]
+    if not messages:  # e.g. a thread that only holds drafts or promotions: nothing to store
         return 0, 0
     with conn.transaction():
         thread = repo.upsert_thread(

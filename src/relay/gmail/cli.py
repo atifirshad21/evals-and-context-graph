@@ -9,6 +9,7 @@ from google.auth.exceptions import RefreshError
 
 from relay import db
 from relay.gmail import auth, sync
+from relay.gmail import prune as prune_mod
 
 app = typer.Typer(
     help="Gmail ingestion: authorize accounts and sync threads.", no_args_is_help=True
@@ -57,17 +58,17 @@ def accounts() -> None:
         rows = conn.execute(
             """
             select a.email, a.provider, a.display_name, count(m.id), max(m.sent_at),
-                   a.sync_watermark
+                   a.sync_watermark, a.retention_days
             from accounts a left join messages m on m.account_id = a.id
             group by a.id order by a.email
             """
         ).fetchall()
     if not rows:
         typer.echo("no accounts; run `relay gmail auth`")
-    for email, provider, name, count, newest, watermark in rows:
+    for email, provider, name, count, newest, watermark, retention in rows:
         typer.echo(
             f"{email}  {provider}  name={name or '-'}  messages={count}  newest={newest}  "
-            f"synced_through={watermark or '-'}"
+            f"synced_through={watermark or '-'}  retention_days={retention or 'all'}"
         )
 
 
@@ -125,3 +126,63 @@ def sync_all(
             failed = failed or bool(report.errors)
     if failed:
         raise typer.Exit(1)
+
+
+@app.command("prune")
+def prune_command(
+    email: Annotated[str | None, typer.Option("--email", help="One account; default all.")] = None,
+    category: Annotated[
+        list[str] | None,
+        typer.Option("--category", help="Gmail category labels to remove (repeatable)."),
+    ] = None,
+    strip_raw_days: Annotated[
+        int,
+        typer.Option(
+            "--strip-raw-days",
+            help="Blank the raw Gmail envelope on inbound mail older than this; 0 disables.",
+        ),
+    ] = prune_mod.DEFAULT_STRIP_RAW_DAYS,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Actually delete. Without it, dry run.")
+    ] = False,
+    vacuum: Annotated[
+        str | None,
+        typer.Option(
+            "--vacuum",
+            help="After --apply: 'plain' marks space reusable, 'full' returns it to the OS"
+            " (locks the tables briefly).",
+        ),
+    ] = None,
+) -> None:
+    """Remove stored mail no decision depends on: promotional categories, mail past an
+    account's retention, and old raw envelopes. Dry run unless --apply is given."""
+    cats = tuple(category) if category else prune_mod.DEFAULT_CATEGORIES
+    with db.connect() as conn:
+        report = prune_mod.prune(
+            conn,
+            account_email=email,
+            categories=cats,
+            strip_raw_days=strip_raw_days,
+            dry_run=not apply,
+        )
+        typer.echo(report.as_text())
+        if apply and vacuum:
+            conn.autocommit = True
+            prune_mod.vacuum(conn, full=vacuum == "full")
+            typer.echo(f"vacuum {vacuum} done")
+
+
+@app.command("retention")
+def retention_command(
+    email: Annotated[str, typer.Argument(help="Account email.")],
+    days: Annotated[
+        int, typer.Argument(help="Keep inbound mail this many days; 0 keeps everything.")
+    ],
+) -> None:
+    """Set how long `relay gmail prune` keeps an account's inbound mail."""
+    with db.connect() as conn:
+        try:
+            value = prune_mod.set_retention(conn, email, days)
+        except LookupError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"{email}: retention_days={value if value is not None else 'keep everything'}")
