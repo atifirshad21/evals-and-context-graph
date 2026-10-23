@@ -514,3 +514,58 @@ def gaps_cmd(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(1) from exc
     typer.echo(report.as_text())
+
+
+@style_app.command("seed")
+def style_seed(
+    email: Annotated[
+        list[str] | None,
+        typer.Option("--email", help="Mailbox to read and store a profile for (repeatable)."),
+    ] = None,
+    all_accounts: Annotated[
+        bool, typer.Option("--all-accounts", help="Use every mailbox in the database.")
+    ] = False,
+    model: Annotated[
+        str, typer.Option("--model", help="Model that derives the style (one call).")
+    ] = "claude-opus-5-5",
+    group_model: Annotated[
+        str, typer.Option("--group-model", help="Model that groups ambiguous counterparts.")
+    ] = "claude-haiku-5-5",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Make the model calls but store nothing.")
+    ] = False,
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Also write the composed profile here.")
+    ] = None,
+) -> None:
+    """Derive the style profile from the whole sent-mail corpus and store it per mailbox.
+
+    One-off. Sorts counterparts into relationship groups (a Haiku call for each ambiguous
+    counterpart), then makes one Opus call over up to ~150K characters of sent mail. The
+    result is stored as the next append-only profile version of each mailbox with the id of
+    every message it was derived from. This costs credits; --dry-run still makes the calls.
+    """
+    from relay.drafting.style_seed import AnthropicGroupModel, AnthropicStyleSeedModel, seed
+
+    if not email and not all_accounts:
+        typer.echo("Error: give --email (repeatable) or --all-accounts.", err=True)
+        raise typer.Exit(1)
+    with db.connect() as conn:
+        emails = list(email or [])
+        if all_accounts:
+            emails += [r[0] for r in conn.execute("select email from accounts order by email")]
+        try:
+            report = seed(
+                conn,
+                emails,
+                model=AnthropicStyleSeedModel(model),
+                group_model=AnthropicGroupModel(group_model),
+                store=not dry_run,
+            )
+        except (ValueError, DraftModelError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    typer.echo(report.as_text())
+    if out is not None:
+        out.write_text(report.profile_md)
+        typer.echo(f"profile written to {out}")

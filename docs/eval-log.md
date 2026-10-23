@@ -353,3 +353,53 @@ the revision call, so the pre-check alone is not enough; the loop is. Cost is on
 Haiku call per draft and one extra Sonnet call on roughly a quarter of drafts. The
 "trajectory mismatches: 25" line is expected: v5 trajectories carry keys the stored v1
 drafts never had, and prior decisions have accumulated since.
+
+## 2026-10-23, step 1 of the writing-quality plan: style profile seeded from the sent-mail corpus
+
+`style_profiles` was empty, so every draft ran on `DEFAULT_STYLE_PROFILE`, a hand-written
+guess ("short and plain" to everyone). `relay draft style seed` now derives the profile
+from the user's own mail: 255 outbound messages across both accounts (quoted history
+stripped), each counterpart assigned to a relationship group (recruiters 168, vendors and
+support 30, colleagues 5, friends and family 4, other 48; rules first, a Haiku call for
+the 35 ambiguous ones), then one Opus 5.5 call that must cite `msg-N` evidence for every
+rule and phrase. Validation dropped anything with fewer than two citations, phrases not
+found in the group's messages, "never" rules whose phrase he actually uses, and rules
+describing his typos (a drafter that reads "typos are left uncorrected" plants typos).
+Result: 46 rules, 26 phrases, stored as version 1 for both accounts with per-message
+provenance. The drafter now sees the general sections plus only the subsection for the
+counterpart's group.
+
+What the data corrected: recruiter replies are short (median 30 words, n=168), general
+and colleague mail is longer (median 60-74). He signs "Best, / Atif" in 235 of 255
+messages, opens recruiter replies with "Thanks for reaching out", nudges with "Just
+wanted to follow up", and never writes "Dear", "hope this finds you well" or "thanks in
+advance".
+
+Replay, same 25 backfill cases, Sonnet 5.5 drafter, Haiku rubric:
+
+| candidate | similarity mean / median | asked | revised | sendable | rubric mean | improved / regressed |
+|---|---|---|---|---|---|---|
+| v5 + default profile (yesterday) | 0.37 / 0.41 | 15 | 7 | 0.40 | 0.80 | 8 / 4 |
+| v5 + seeded profile | 0.35 / 0.39 | 13 | 14 | 0.32 | 0.74 | 3 / 10 |
+| v6 + default profile | 0.38 / 0.43 | 17 | 11 | 0.24 | 0.77 | 8 / 5 |
+| v6 + seeded profile | 0.37 / 0.40 | 13 | 14 | 0.36 | 0.75 | 6 / 4 |
+
+The first seeded run regressed. Reading the cases: the drafter treated the profile's
+phrases and length bands as a template, answering a scheduling ask with "Thanks so much,
+looking forward to speaking!" and returning one empty body for a booking confirmation.
+draft-v6 reframes the Voice rules (substance before style, length figures are typical
+not a cap, a profile phrase only when the same situation arises, never an empty body)
+and the self-check now treats an empty body as a violation that triggers the revision.
+With that, the seeded profile is level with the default on every metric.
+
+Judge noise, measured for the first time: the same 25 stored baseline drafts scored
+sendable 0.40, 0.44, 0.36 and 0.28 across the four runs, rubric mean 0.69-0.73. That is
+plus or minus two cases. None of the rows above differs from another by more than that.
+Two conclusions: this harness cannot see what the profile is for (voice), which is what
+step 3's voice dimension and calibration against the user's own ratings must fix; and
+replays need more than 25 cases or a stronger judge before small prompt changes can be
+ranked. Decision: keep the seeded profile (it is evidence, the default was a guess) and
+draft-v6, and treat the rubric as a correctness gate only until step 3.
+
+Also today: the Supabase database was 277 MB; the full-text index from migration 0011
+was 116 MB of that and had never been scanned, so migration 0012 drops it.

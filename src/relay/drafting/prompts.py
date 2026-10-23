@@ -12,10 +12,10 @@ from pydantic import BaseModel, Field
 from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
 from relay.drafting.context import ContextBundle, Exemplar, MeetingContext, one_line
-from relay.drafting.style import DEFAULT_STYLE_PROFILE
+from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v5"
+DRAFT_PROMPT_VERSION = "draft-v6"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -34,7 +34,13 @@ nudge that moves the thread forward. Do not repeat the whole earlier message.
 Voice:
 - Write in the voice described by <style_profile>, and follow the user's own mail in \
 <exemplars>: how they write to this person and in similar situations. Reuse the thread's \
-own greeting and sign-off.
+own greeting and sign-off. When the style profile has a relationship section, prefer its \
+register and phrasing for this counterpart over the general rules.
+- Substance before style. Answer every question and act on every ask in the message \
+first; then match the register. The profile's length figures describe typical mail, not \
+a cap: a reply that needs more words to answer gets them. Use a profile phrase only when \
+the same situation arises, and never let a thank-you or a "looking forward" line stand \
+in for the content the message asked for. Never return an empty body.
 - Exemplars are voice references only. Never reuse their content as facts about now.
 - Write the body only. No subject line, no quoted earlier messages.
 
@@ -317,8 +323,11 @@ def _decisions_block(bundle: ContextBundle) -> str:
 
 
 def _style_profile_block(bundle: ContextBundle) -> str:
-    profile = (bundle.style_profile or DEFAULT_STYLE_PROFILE).strip()
-    return f"<style_profile>\n{profile}\n</style_profile>"
+    profile = profile_for_group(
+        (bundle.style_profile or DEFAULT_STYLE_PROFILE).strip(), bundle.style_group
+    ).strip()
+    group = f' group="{bundle.style_group}"' if bundle.style_group else ""
+    return f"<style_profile{group}>\n{profile}\n</style_profile>"
 
 
 def _exemplar_xml(i: int, e: Exemplar) -> str:

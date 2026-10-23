@@ -346,3 +346,13 @@ def test_profile_for_uses_the_bundle_profile_or_the_default(world):
     assert profile_for(bundle) == DEFAULT_STYLE_PROFILE.strip()
     bundle.style_profile = '## Never\n- No "per my last email".'
     assert "per my last email" in profile_for(bundle)
+
+
+def test_an_empty_body_triggers_a_revision(world):
+    from relay.drafting.selfcheck import EMPTY_BODY
+
+    draft = StubDraftModel([draft_output(CLEAN)])
+    final, record = run(world, draft, draft_output(""))
+    assert record.revised and final.body == CLEAN
+    assert record.violations_before[0] == EMPTY_BODY
+    assert record.violations_after == []

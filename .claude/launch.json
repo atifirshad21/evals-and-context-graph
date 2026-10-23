@@ -4,8 +4,28 @@
     {
       "name": "agent-inbox-server",
       "runtimeExecutable": "uv",
-      "runtimeArgs": ["run", "langgraph", "dev", "--no-browser", "--port", "2024"],
+      "runtimeArgs": [
+        "run",
+        "langgraph",
+        "dev",
+        "--no-browser",
+        "--port",
+        "2024"
+      ],
       "port": 2024
+    },
+    {
+      "name": "eval-dashboard",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": [
+        "run",
+        "relay",
+        "dashboard",
+        "serve",
+        "--port",
+        "8765"
+      ],
+      "port": 8765
     }
   ]
 }

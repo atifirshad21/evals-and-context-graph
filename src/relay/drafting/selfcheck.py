@@ -33,9 +33,11 @@ from relay.drafting.rubric import (
     judge_draft,
     rubric_record,
 )
-from relay.drafting.style import DEFAULT_STYLE_PROFILE
+from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 
 log = logging.getLogger(__name__)
+
+EMPTY_BODY = "The body is empty. Write the reply the message calls for."
 
 OPENER_SENTENCES = 2  # an opener phrase counts when it is in the first two sentences
 
@@ -220,6 +222,10 @@ def _check(
     violations = describe_violations(
         filler_violations(output.body, profile_md), unresolved_claims(output), verdict
     )
+    if not output.body.strip():
+        # An empty body is a silent failure, not a "no reply needed" signal: the schema has
+        # no such field, and the replay cases are all messages the user did answer.
+        violations.insert(0, EMPTY_BODY)
     return _Check(violations, verdict, record, error)
 
 
@@ -234,7 +240,8 @@ def revision_payload(payload: DraftPayload, body: str, violations: list[str]) ->
 
 
 def profile_for(bundle: ContextBundle) -> str:
-    return (bundle.style_profile or DEFAULT_STYLE_PROFILE).strip()
+    profile = (bundle.style_profile or DEFAULT_STYLE_PROFILE).strip()
+    return profile_for_group(profile, bundle.style_group).strip()
 
 
 def check_and_revise(

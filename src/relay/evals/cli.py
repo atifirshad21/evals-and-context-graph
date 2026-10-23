@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Annotated
 
@@ -39,6 +40,31 @@ def summary(email: str | None = EmailOption) -> None:
     typer.echo(scoring.outcome_summary(rows))
 
 
+def _style_override(conn, choice: str, email: str | None) -> tuple[str, dict]:
+    """(profile text, eval_runs config entries) for `--style-profile`."""
+    from relay.drafting.style import DEFAULT_STYLE_PROFILE, latest_style_profile
+
+    if choice == "default":
+        return DEFAULT_STYLE_PROFILE, {"style_profile": "default"}
+    if choice == "latest":
+        if not email:
+            raise typer.BadParameter("latest needs --email", param_hint="--style-profile")
+        found = latest_style_profile(conn, email)
+        if found is None:
+            typer.echo(f"Error: no stored style profile for {email}.", err=True)
+            raise typer.Exit(1)
+        return found[1], {"style_profile": "latest", "style_profile_version": found[0]}
+    path = Path(choice)
+    if not path.is_file():
+        raise typer.BadParameter(
+            "must be default, latest or an existing file", param_hint="--style-profile"
+        )
+    text = path.read_text()
+    if not text.strip():
+        raise typer.BadParameter("file is empty", param_hint="--style-profile")
+    return text, {"style_profile": str(path)}
+
+
 @app.command("replay")
 def replay_cmd(
     prompt_version: str = typer.Option(
@@ -71,6 +97,14 @@ def replay_cmd(
         "--no-record",
         help="Do not save the aggregate result as an eval_runs row (the dashboard reads those).",
     ),
+    style_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--style-profile",
+            help="Style profile for every case: default, latest (stored, needs --email) "
+            "or a markdown file. Omitted: the profile stored as of each draft.",
+        ),
+    ] = None,
     no_rubric: bool = typer.Option(
         False,
         "--no-rubric",
@@ -98,7 +132,11 @@ def replay_cmd(
         model_name=model,
         effort=effort,
     )
+    style_config: dict = {}
     with db.connect() as conn:
+        if style_profile is not None:
+            override, style_config = _style_override(conn, style_profile, email)
+            candidate = dataclasses.replace(candidate, style_profile_override=override)
         report = replay_mod.replay(
             conn,
             candidate=candidate,
@@ -113,7 +151,13 @@ def replay_cmd(
                 "replay",
                 prompt_version,
                 email,
-                {"model": report.draft_model, "effort": effort, "source": source, "limit": limit},
+                {
+                    "model": report.draft_model,
+                    "effort": effort,
+                    "source": source,
+                    "limit": limit,
+                    **style_config,
+                },
                 {
                     "n": report.n,
                     "baseline_mean": report.baseline_mean,

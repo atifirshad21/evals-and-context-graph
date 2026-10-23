@@ -163,6 +163,7 @@ class ContextBundle:
     person_memory_version: int | None = None
     style_profile: str | None = None  # the mailbox's style profile as of `as_of`; None: default
     style_profile_version: int | None = None
+    style_group: str | None = None  # relationship group of the counterpart (None: unknown)
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -898,6 +899,9 @@ def gather(
     style_version, style_md = style_mod.latest_style_profile(
         conn, thread["email"], as_of=as_of
     ) or (None, None)
+    style_group = style_mod.counterpart_group(
+        conn, thread["email"], [addr, *(a for a in addresses if a != addr)] if addr else []
+    )
     return ContextBundle(
         thread_id=thread_id,
         provider_thread_id=thread["provider_thread_id"],
@@ -933,4 +937,5 @@ def gather(
         person_memory_version=page.version if page else None,
         style_profile=style_md,
         style_profile_version=style_version,
+        style_group=style_group,
     )

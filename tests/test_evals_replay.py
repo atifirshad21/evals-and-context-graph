@@ -727,6 +727,52 @@ def test_cli_replay_rejects_bad_options(cli_env, args):
     assert result.exit_code == 2 and cli_env == []
 
 
+def test_cli_replay_style_profile_default_latest_and_file(cli_env, fresh_db, tmp_path):
+    from relay.drafting.style import DEFAULT_STYLE_PROFILE, insert_style_profile
+
+    conn, _ = fresh_db
+    base = ["replay", "--prompt-version", "p", "--style-profile"]
+    result = runner.invoke(cli.app, [*base, "default"])
+    assert result.exit_code == 0, result.output
+    assert cli_env[-1]["candidate"].style_profile_override == DEFAULT_STYLE_PROFILE
+
+    # `latest` needs a mailbox with a stored profile
+    none = runner.invoke(cli.app, [*base, "latest", "--email", "me@example.test"])
+    assert none.exit_code == 1 and "no stored style profile" in none.output
+    no_email = runner.invoke(cli.app, [*base, "latest"])
+    assert no_email.exit_code == 2
+    assert len(cli_env) == 1  # neither reached the replay
+
+    insert_style_profile(conn, "me@example.test", "## Openers\nStored voice.")
+    result = runner.invoke(cli.app, [*base, "latest", "--email", "me@example.test"])
+    assert result.exit_code == 0, result.output
+    assert cli_env[-1]["candidate"].style_profile_override == "## Openers\nStored voice."
+    config = conn.execute(
+        "select config from eval_runs order by created_at desc limit 1"
+    ).fetchone()
+    assert config[0]["style_profile"] == "latest" and config[0]["style_profile_version"] == 1
+
+    f = tmp_path / "profile.md"
+    f.write_text("## Openers\nFrom a file.\n")
+    result = runner.invoke(cli.app, [*base, str(f)])
+    assert result.exit_code == 0, result.output
+    assert cli_env[-1]["candidate"].style_profile_override == "## Openers\nFrom a file.\n"
+    config = conn.execute(
+        "select config from eval_runs order by created_at desc limit 1"
+    ).fetchone()
+    assert config[0]["style_profile"] == str(f)
+
+    missing = runner.invoke(cli.app, [*base, str(tmp_path / "nope.md")])
+    assert missing.exit_code == 2
+
+    runner.invoke(cli.app, ["replay", "--prompt-version", "p"])
+    assert cli_env[-1]["candidate"].style_profile_override is None
+    config = conn.execute(
+        "select config from eval_runs order by created_at desc limit 1"
+    ).fetchone()
+    assert "style_profile" not in config[0]
+
+
 def test_cli_replay_rejects_empty_or_missing_prompt_file(cli_env, tmp_path):
     empty = tmp_path / "empty.txt"
     empty.write_text("  \n")

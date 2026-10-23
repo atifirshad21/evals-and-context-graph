@@ -20,7 +20,7 @@ from test_drafting_support import add_feedback, add_message, add_thread, day, se
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v5"
+    assert DRAFT_PROMPT_VERSION == "draft-v6"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile
@@ -219,3 +219,28 @@ def test_payload_renders_each_exemplar_kind(conn):
     assert "<user_sent>\nWhat I sent\n</user_sent>" in user
     bundle.style_samples = []
     assert "<exemplars" in build_payload(bundle, "reply", None).user  # block stays, says (none)
+
+
+def test_style_block_carries_only_the_counterparts_relationship_group(conn):
+    from relay.drafting.selfcheck import profile_for
+
+    w = seed_world(conn)
+    profile = (
+        "# How the user writes\n\n## Openers\n- Start plain.\n\n## By relationship\n\n"
+        "### Recruiters\n- Length: typically 20-60 words\n\n"
+        "### Friends and family\n- Length: typically 5-15 words\n"
+    )
+    groups = {"alice@example.test": {"group": "recruiters", "method": "model", "confidence": 0.9}}
+    insert_style_profile(conn, w.me.email, profile, {"source": "seed", "groups": groups})
+    bundle = gather(conn, w.thread.id)
+    assert bundle.style_group == "recruiters"
+    user = build_payload(bundle, "reply", None).user
+    assert '<style_profile group="recruiters">' in user
+    assert "20-60 words" in user and "Friends and family" not in user and "5-15" not in user
+    assert "5-15" not in profile_for(bundle)
+
+    bundle.style_profile = profile.replace("Recruiters", "Colleagues")  # a replay override
+    bundle.style_group = None
+    user = build_payload(bundle, "reply", None).user
+    assert "<style_profile>" in user and "By relationship" not in user
+    assert "relationship section" in SYSTEM_PROMPT

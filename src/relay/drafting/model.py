@@ -31,6 +31,7 @@ class _StructuredModel:
 
     output_type: ClassVar[type[pydantic.BaseModel]]
     effort: ClassVar[str] = "medium"
+    max_tokens: ClassVar[int] = MAX_TOKENS  # subclasses with long answers raise it
 
     def __init__(self, model: str, client: Any | None = None) -> None:
         self.model_name = model
@@ -51,7 +52,7 @@ class _StructuredModel:
         try:
             response = self.client.messages.parse(
                 model=self.model_name,
-                max_tokens=MAX_TOKENS,
+                max_tokens=self.max_tokens,
                 system=system,
                 messages=[{"role": "user", "content": user}],
                 output_format=self.output_type,

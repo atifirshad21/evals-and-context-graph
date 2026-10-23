@@ -11,8 +11,10 @@ from typer.testing import CliRunner
 from relay.drafting import cli
 from relay.drafting.style import (
     DEFAULT_STYLE_PROFILE,
+    counterpart_group,
     insert_style_profile,
     latest_style_profile,
+    profile_for_group,
     style_profile_or_default,
 )
 
@@ -74,6 +76,70 @@ def test_row_level_security_is_on(conn):
         "select relrowsecurity from pg_class where relname = 'style_profiles'"
     ).fetchone()
     assert enabled
+
+
+# --- relationship groups ------------------------------------------------------------------
+
+SEEDED = """\
+# How the user writes
+
+## Openers
+- Starts with the answer [msg-1, msg-2]
+
+## Never
+- Never "Dear Sir" [msg-1, msg-2]
+
+## By relationship
+
+### Recruiters
+- Length: typically 20-60 words
+- Greetings:
+  - "Hi Sam," (x4) [msg-3, msg-4]
+
+### Friends and family
+- Length: typically 5-15 words
+"""
+
+
+def test_profile_for_group_keeps_general_sections_and_only_the_matching_subsection():
+    out = profile_for_group(SEEDED, "recruiters")
+    assert "## Openers" in out and "## Never" in out and 'Never "Dear Sir"' in out
+    assert "## By relationship" in out and "### Recruiters" in out and "Hi Sam," in out
+    assert "Friends and family" not in out and "5-15" not in out
+    assert out.index("## Never") < out.index("## By relationship")
+    assert "5-15" in profile_for_group(SEEDED, "friends_family")
+    assert "Hi Sam," not in profile_for_group(SEEDED, "friends_family")
+
+
+@pytest.mark.parametrize("group", [None, "nonsense", "colleagues"])
+def test_profile_for_group_without_a_matching_group_drops_the_relationship_section(group):
+    out = profile_for_group(SEEDED, group)
+    assert "By relationship" not in out and "Recruiters" not in out
+    assert "## Openers" in out and "## Never" in out
+
+
+def test_profile_for_group_leaves_a_profile_without_the_section_alone():
+    assert profile_for_group(DEFAULT_STYLE_PROFILE, "recruiters") == DEFAULT_STYLE_PROFILE
+    assert profile_for_group("## Openers\nJust start.", None) == "## Openers\nJust start."
+
+
+def test_counterpart_group_reads_the_stored_mapping_then_falls_back_to_rules(conn):
+    assert counterpart_group(conn, ME, ["noreply@x.test"]) == "vendors_support"  # rules, no row
+    assert counterpart_group(conn, ME, ["lee@acme.test"]) is None
+    assert counterpart_group(conn, ME, []) is None
+    groups = {
+        "lee@acme.test": {"group": "colleagues", "method": "model", "confidence": 0.8},
+        "pat@gmail.com": {"group": "other", "method": "model", "confidence": 0.1},
+    }
+    insert_style_profile(conn, ME, "p1", {"source": "seed", "groups": groups})
+    assert counterpart_group(conn, ME, ["Lee@Acme.test"]) == "colleagues"
+    assert counterpart_group(conn, ME, ["x@unknown.test", "lee@acme.test"]) == "colleagues"
+    assert counterpart_group(conn, ME, ["pat@gmail.com"]) == "other"  # the mapping beats the rule
+    assert counterpart_group(conn, ME, ["sam@talentco.test"]) == "recruiters"  # unmapped: rule
+    assert counterpart_group(conn, "other@example.test", ["lee@acme.test"]) is None
+    # a later version without a mapping (learned or written by hand) keeps the mapping alive
+    insert_style_profile(conn, ME, "p2", {"source": "manual"})
+    assert counterpart_group(conn, ME, ["lee@acme.test"]) == "colleagues"
 
 
 # --- CLI ----------------------------------------------------------------------------------
