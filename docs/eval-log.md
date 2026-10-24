@@ -579,3 +579,12 @@ questions-first cards, rubric-v2 with voice advisory, and ask-first on. Open: th
 judge needs a better prompt or model before it can be trusted (the user's 11 ratings are
 its test set), and the rating set should come from the main account, which holds 79 of
 the 95 live drafts.
+
+## 2026-10-24, second voice calibration: 25 ratings, same verdict
+
+With 14 more ratings from the main account (25 in all): within-one 0.96, Spearman 0.09,
+mean absolute difference 0.72. The judge gave a 3 to every draft the user rated 2, and
+3 or 4 to everything else. The count floor is met and the gate still holds: the voice
+dimension stays advisory. The 25 ratings with notes are the test set for the next judge;
+`relay evals calibrate` scores any candidate judge prompt or model against them in one
+command, so improving the judge is now an ordinary hill-climb.
