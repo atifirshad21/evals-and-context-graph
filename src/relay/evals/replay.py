@@ -57,6 +57,7 @@ from relay.drafting.rubric import (
 )
 from relay.drafting.selfcheck import check_and_revise, profile_for
 from relay.triage.context import account_id_for
+from relay.usage import LEDGER
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +135,8 @@ class ReplayReport:
     errors: list[dict[str, str]] = field(default_factory=list)  # {decision_id, error}
     # {decision_id, side, error}: the case stays in the stats, only that rubric is missing
     rubric_errors: list[dict[str, str]] = field(default_factory=list)
+    # token usage and cost of the run (`usage_summary`); None when nothing was measured
+    usage: dict[str, Any] | None = None
 
     @property
     def n(self) -> int:
@@ -333,6 +336,18 @@ class ReplayReport:
         worst = [c for c in self.cases if c.delta < -DELTA_THRESHOLD]
         return sorted(worst, key=lambda c: (c.delta, str(c.decision_id)))[:WORST_REGRESSIONS]
 
+    def cost_metrics(self) -> dict[str, Any]:
+        """Cost numbers for eval_runs; every value is None when the run measured no usage."""
+        usage = self.usage or {}
+        return {
+            "cost_total": usage.get("cost_total"),
+            "cost_per_case": usage.get("cost_per_case"),
+            "cost_drafter": usage.get("cost_drafter"),
+            "cost_judges": usage.get("cost_judges"),
+            "drafter_tokens_in": usage.get("drafter_tokens_in"),
+            "drafter_tokens_out": usage.get("drafter_tokens_out"),
+        }
+
     def to_dict(self) -> dict[str, Any]:
         """JSON-able form. Includes each candidate draft body, so treat the file as private."""
         return {
@@ -368,6 +383,7 @@ class ReplayReport:
             "skipped": self.skipped,
             "errors": self.errors,
             "rubric_errors": self.rubric_errors,
+            "cost": self.usage,
         }
 
     def write_json(self, path: Path | str) -> Path:
@@ -443,7 +459,38 @@ class ReplayReport:
                 f"rubric error ({item['side']}) on decision {item['decision_id'][:8]}: "
                 f"{item['error']}"
             )
+        lines += self._cost_lines()
         return "\n".join(lines)
+
+    def _cost_lines(self) -> list[str]:
+        usage = self.usage
+        if not usage or not usage.get("models"):
+            return []
+
+        def usd(v: float | None) -> str:
+            return "n/a" if v is None else f"${v:.4f}"
+
+        lines = ["", "cost (token usage priced per model)"]
+        for name, row in usage["models"].items():
+            cache = row["cache_write_tokens"] + row["cache_read_tokens"]
+            lines.append(
+                f"  {name}: {row['calls']} calls, {row['input_tokens']} in, "
+                f"{row['output_tokens']} out"
+                + (f", {cache} cached" if cache else "")
+                + f", {usd(row['cost'])}"
+            )
+        calls_per_case = usage.get("drafter_calls_per_case")
+        lines.append(
+            f"  drafter ({usage['drafter_model']}): {usd(usage['cost_drafter'])}"
+            + ("" if calls_per_case is None else f", {calls_per_case:.2f} calls per case")
+        )
+        lines.append(f"  judges (everything else): {usd(usage['cost_judges'])}")
+        lines.append(
+            f"  total: {usd(usage['cost_total'])}; per case: {usd(usage['cost_per_case'])}"
+        )
+        if usage["unknown_models"]:
+            lines.append(f"  unknown pricing for {', '.join(usage['unknown_models'])}")
+        return lines
 
     def _rubric_lines(self, num: Any) -> list[str]:
         if not self._rubrics("baseline") and not self._rubrics("candidate"):
@@ -595,6 +642,32 @@ def _rubric(
 # --- the replay ---------------------------------------------------------------------------
 
 
+def usage_summary(snapshot: dict[str, Any], drafter_model: str, n_cases: int) -> dict[str, Any]:
+    """A ledger snapshot plus the drafter / judges split and cost per scored case.
+
+    The drafter is `drafter_model`; every other model in the snapshot is a judge. The split is
+    by model name, so a candidate drafting on the same model the judges use cannot be separated.
+    """
+    models = snapshot["models"]
+    drafter = models.get(drafter_model)
+    judges = [row["cost"] for name, row in models.items() if name != drafter_model]
+    total = snapshot["total_cost"]
+    return {
+        **snapshot,
+        "drafter_model": drafter_model,
+        "cases": n_cases,
+        "cost_total": total,
+        "cost_per_case": total / n_cases if n_cases else None,
+        "cost_drafter": drafter["cost"] if drafter else 0.0,
+        "cost_judges": sum(c for c in judges if c is not None),
+        "drafter_calls_per_case": (drafter["calls"] if drafter else 0) / n_cases
+        if n_cases
+        else None,
+        "drafter_tokens_in": drafter["input_tokens"] if drafter else 0,
+        "drafter_tokens_out": drafter["output_tokens"] if drafter else 0,
+    }
+
+
 def replay(
     conn: psycopg.Connection,
     *,
@@ -635,7 +708,21 @@ def replay(
     report = ReplayReport(
         candidate=candidate, draft_model=model_name(drafter), judge_model=model_name(judge)
     )
+    with LEDGER.track():
+        _replay_cases(conn, rows, report, candidate, drafter, judge, rubric_model)
+        report.usage = usage_summary(LEDGER.snapshot(), report.draft_model, report.n)
+    return report
 
+
+def _replay_cases(
+    conn: psycopg.Connection,
+    rows: list[dict[str, Any]],
+    report: ReplayReport,
+    candidate: Candidate,
+    drafter: DraftModel,
+    judge: JudgeModel,
+    rubric_model: RubricModel | None,
+) -> None:
     for row in rows:
         decision_id = str(row["decision_id"])
         final_body = row["final_body"]
@@ -728,4 +815,3 @@ def replay(
                 ),
             )
         )
-    return report

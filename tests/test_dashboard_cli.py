@@ -176,6 +176,8 @@ def test_replay_records_one_row(replay_env):
         "baseline_correctness_mean", "candidate_correctness_mean",
         "baseline_voice_mean", "candidate_voice_mean",
         "baseline_prose_ok_rate", "candidate_prose_ok_rate",
+        "cost_total", "cost_per_case", "cost_drafter", "cost_judges",
+        "drafter_tokens_in", "drafter_tokens_out",
     }  # fmt: skip
     assert stats["n"] == 3 and stats["improved"] == 1 and stats["regressed"] == 1
     assert stats["unchanged"] == 1 and stats["asked"] == 0

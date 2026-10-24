@@ -15,6 +15,7 @@ from relay.drafting.facts import ExtractedFacts, FactsPayload
 from relay.drafting.judge import EditVerdict, JudgePayload
 from relay.drafting.prompts import DraftOutput, DraftPayload
 from relay.triage.model import _api_key
+from relay.usage import LEDGER
 
 DRAFT_MODEL = "claude-sonnet-5-5"
 JUDGE_MODEL = "claude-haiku-5-5"
@@ -67,6 +68,7 @@ class _StructuredModel:
             ) from exc
         except anthropic.APIError as exc:
             raise DraftModelError(f"Anthropic API error: {type(exc).__name__}: {exc}") from exc
+        LEDGER.record(self.model_name, getattr(response, "usage", None))
         if response.parsed_output is None:
             raise DraftModelError(f"no structured output (stop_reason={response.stop_reason})")
         return response.parsed_output

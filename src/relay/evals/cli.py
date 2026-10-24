@@ -17,7 +17,7 @@ from relay.evals import replay as replay_mod
 app = typer.Typer(help="Evals: link outcomes to decisions and score drafts by results.")
 
 EmailOption = typer.Option(None, "--email", help="Limit to one account email address.")
-EFFORTS = ("low", "medium", "high")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SOURCES = ("backfill", "inbox")
 FACTS_CHOICES = ("asof", "latest")
 
@@ -87,7 +87,7 @@ def replay_cmd(
     ] = None,
     model: str | None = typer.Option(None, "--model", help="Candidate draft model name."),
     effort: str | None = typer.Option(
-        None, "--effort", help="Candidate effort: low, medium or high."
+        None, "--effort", help="Candidate effort: low, medium, high, xhigh or max."
     ),
     email: str | None = EmailOption,
     limit: int = typer.Option(50, "--limit", min=1, help="Most decisions to replay."),
@@ -194,6 +194,7 @@ def replay_cmd(
                     "asked": report.asked,
                     "asked_about_known_fact": report.asked_about_known_fact,
                     **report.rubric_metrics(),
+                    **report.cost_metrics(),
                 },
             )
     typer.echo(report.as_text())

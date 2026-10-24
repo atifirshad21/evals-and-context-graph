@@ -25,6 +25,7 @@ from relay.evals import cli
 from relay.evals import replay as replay_mod
 from relay.evals.replay import Candidate, CaseResult, ReplayReport, replay
 from relay.models import Account, Decision, Draft
+from relay.usage import LEDGER
 from test_drafting_support import (
     StubJudge,
     StubRubric,
@@ -898,3 +899,127 @@ def test_replay_voice_failures_drive_a_revision_only_when_voice_is_trusted(conn,
     monkeypatch.setenv("RELAY_VOICE_TRUST", "on")
     report = run(conn, ScriptedDraft(draft_for), rubric=by_draft({"Thursday works.": OFF_VOICE}))
     assert report.revised == 1 and report.cases[0].candidate_body == FINAL
+
+
+# --- cost ---------------------------------------------------------------------------------
+
+
+class MeteredDraft(ScriptedDraft):
+    """Draft stub that books token usage like the real model does."""
+
+    def __init__(self, body, name="claude-opus-5-5"):
+        super().__init__(lambda _p: body)
+        self.model_name = name
+
+    def invoke(self, payload):
+        LEDGER.record(self.model_name, SimpleNamespace(input_tokens=1000, output_tokens=200))
+        return super().invoke(payload)
+
+
+class MeteredJudge(StubJudge):
+    def invoke(self, payload):
+        LEDGER.record("claude-haiku-5-5", SimpleNamespace(input_tokens=500, output_tokens=50))
+        return super().invoke(payload)
+
+
+def test_report_carries_cost_split_per_case(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    inbox_case(conn, me, body="Totally unrelated words here.", created=day(5))
+    report = run(conn, MeteredDraft(FINAL), judge=MeteredJudge())
+
+    usage = report.usage
+    assert report.n == 2
+    opus = (1000 * 4 + 200 * 20) / 1e6  # per draft call
+    haiku = (500 * 0.10 + 50 * 0.50) / 1e6  # per judge call
+    draft_calls = usage["models"]["claude-opus-5-5"]["calls"]
+    judge_calls = usage["models"]["claude-haiku-5-5"]["calls"]
+    assert draft_calls >= 2 and judge_calls >= 1
+    assert usage["cost_drafter"] == pytest.approx(opus * draft_calls)
+    assert usage["cost_judges"] == pytest.approx(haiku * judge_calls)
+    assert usage["cost_total"] == pytest.approx(usage["cost_drafter"] + usage["cost_judges"])
+    assert usage["cost_per_case"] == pytest.approx(usage["cost_total"] / 2)
+    assert usage["drafter_calls_per_case"] == pytest.approx(draft_calls / 2)
+    assert usage["drafter_tokens_in"] == 1000 * draft_calls
+    assert usage["drafter_tokens_out"] == 200 * draft_calls
+    assert usage["unknown_models"] == []
+
+    assert report.to_dict()["cost"] == usage
+    json.dumps(report.to_dict(), default=str)
+    text = report.as_text()
+    assert "cost (token usage priced per model)" in text
+    assert f"claude-opus-5-5: {draft_calls} calls, {1000 * draft_calls} in" in text
+    assert "judges (everything else)" in text and "per case: $" in text
+    assert "unknown pricing" not in text
+    assert report.cost_metrics()["cost_total"] == usage["cost_total"]
+
+
+def test_cost_starts_from_zero_and_flags_unknown_models(conn, me):
+    LEDGER.record("claude-sonnet-5-5", SimpleNamespace(input_tokens=9_000_000))  # earlier run
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    report = run(conn, MeteredDraft(FINAL, name="house-model"))
+    usage = report.usage
+    assert "claude-sonnet-5-5" not in usage["models"]  # the run starts a fresh ledger
+    assert usage["cost_drafter"] is None and usage["unknown_models"] == ["house-model"]
+    assert usage["drafter_tokens_in"] == 1000 * usage["models"]["house-model"]["calls"]
+    assert "unknown pricing for house-model" in report.as_text()
+
+
+def test_stub_models_that_record_nothing_give_a_zero_cost(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    report = run(conn, fixed(FINAL))
+    assert report.usage["cost_total"] == 0 and report.usage["cost_per_case"] == 0
+    assert "cost (token usage" not in report.as_text()
+
+
+def test_empty_replay_has_no_cost_per_case(conn, me):
+    report = run(conn, fixed(FINAL))
+    assert report.usage["cost_per_case"] is None
+    assert report.usage["drafter_calls_per_case"] is None
+
+
+def test_cli_replay_records_cost_metrics_in_eval_runs(fresh_db, cli_env, monkeypatch):
+    conn, _ = fresh_db
+
+    def fake(c, **kw):
+        report = rubric_report(kw["candidate"])
+        report.usage = replay_mod.usage_summary(
+            {
+                "models": {
+                    "claude-opus-5-5": {
+                        "calls": 2, "input_tokens": 3000, "output_tokens": 400,
+                        "cache_write_tokens": 0, "cache_read_tokens": 0, "cost": 0.02,
+                    },
+                    "claude-haiku-5-5": {
+                        "calls": 2, "input_tokens": 900, "output_tokens": 90,
+                        "cache_write_tokens": 0, "cache_read_tokens": 0, "cost": 0.001,
+                    },
+                },
+                "total_cost": 0.021,
+                "calls": 4,
+                "unknown_models": [],
+                "has_unknown": False,
+            },
+            "claude-opus-5-5",
+            report.n,
+        )  # fmt: skip
+        return report
+
+    monkeypatch.setattr(replay_mod, "replay", fake)
+    result = runner.invoke(
+        cli.app, ["replay", "--prompt-version", "draft-v10", "--effort", "high", "--model", "x"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "judges (everything else)" in result.output
+    (metrics,) = conn.execute("select metrics from eval_runs where name = 'draft-v10'").fetchone()
+    assert metrics["cost_total"] == pytest.approx(0.021)
+    assert metrics["cost_per_case"] == pytest.approx(0.021)  # one case
+    assert metrics["cost_drafter"] == pytest.approx(0.02)
+    assert metrics["cost_judges"] == pytest.approx(0.001)
+    assert metrics["drafter_tokens_in"] == 3000 and metrics["drafter_tokens_out"] == 400
+
+
+@pytest.mark.parametrize("effort", ["high", "xhigh", "max"])
+def test_cli_replay_accepts_the_higher_efforts(cli_env, effort):
+    result = runner.invoke(cli.app, ["replay", "--prompt-version", "p", "--effort", effort])
+    assert result.exit_code == 0, result.output
+    assert cli_env[0]["candidate"].effort == effort
