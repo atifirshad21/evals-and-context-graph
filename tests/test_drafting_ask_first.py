@@ -109,6 +109,26 @@ def test_questions_hold_the_gmail_draft_and_lead_the_card(conn):
     assert traj["ask_first"] is True and "ask_first_exhausted" not in traj
 
 
+def test_a_held_followup_card_keeps_the_questions_first_and_the_blocks_after(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn, asking())
+    _, result = start(graph, w.thread.id, kind="followup")
+    desc = card(result)["description"]
+
+    assert desc.startswith(HELD_HEADER + f"\n1. {QUESTIONS[0]}\n2. {QUESTIONS[1]}")
+    questions, rest = split_questions(desc)
+    assert questions == QUESTIONS
+    assert (
+        desc.index(HELD_HEADER)
+        < desc.index(HELD_BODY_LABEL)
+        < desc.index("Followup draft, round 1")
+        < desc.index("Your message from ")
+        < desc.index("Nudges already sent: 0")
+        < desc.index("Used msg-3")
+    )
+    assert rest.startswith("Choose respond and answer them")
+
+
 def test_a_draft_without_questions_is_created_at_once(conn):
     w = seed_world(conn)
     graph, _, gmail, _ = make(conn, clean())

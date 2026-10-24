@@ -208,6 +208,15 @@ def test_no_band_tells_the_judge_to_use_the_thread(conn):
     assert "judge loosely against the thread" in model.calls[0].user
 
 
+def test_rubric_prompt_fails_a_followup_that_answers_the_users_own_message():
+    from relay.drafting.rubric import SYSTEM_PROMPT as RUBRIC_SYSTEM
+
+    flat = " ".join(RUBRIC_SYSTEM.split())
+    assert (
+        "a follow-up that answers or restates the user's own message fails questions_addressed"
+    ) in flat
+
+
 def test_trigger_text_is_the_inbound_for_replies_and_users_last_for_followups(conn):
     w = seed_world(conn)
     bundle = ctx.gather(conn, w.thread.id, as_of=day(2))

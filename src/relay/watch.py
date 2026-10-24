@@ -122,6 +122,8 @@ class WatchReport:
     auth_failed: list[str] = field(default_factory=list)  # accounts needing `relay gmail auth`
     triaged: dict[str, int] = field(default_factory=dict)  # label -> count
     followups: int = 0
+    followups_closed: int = 0  # silent threads skipped because the counterpart closed them
+    followups_capped: int = 0  # silent threads skipped because the user already nudged twice
     misses: int = 0
     submitted: list[Submission] = field(default_factory=list)
     already_submitted: int = 0
@@ -145,7 +147,10 @@ class WatchReport:
         total = sum(self.triaged.values())
         labels = " ".join(f"{k}={v}" for k, v in sorted(self.triaged.items()))
         lines.append(f"  triage: {total} new" + (f" ({labels})" if labels else ""))
-        lines.append(f"  followups: {self.followups} new; misses: {self.misses} new")
+        lines.append(
+            f"  followups: {self.followups} new (closed {self.followups_closed}, "
+            f"capped {self.followups_capped}); misses: {self.misses} new"
+        )
         if self.resolved_subjects:
             subjects = "; ".join(f'"{s}"' for s in self.resolved_subjects)
             lines.append(
@@ -334,7 +339,14 @@ def run_once(
                     find_followup_candidates(c, email, silence_days=silence_days)
                 ),
             )
-            report.followups += sum(1 for c in found if not getattr(c, "already_recorded", False))
+            skipped = [c for c in found if getattr(c, "skip_reason", None)]
+            report.followups += sum(
+                1
+                for c in found
+                if not getattr(c, "skip_reason", None) and not getattr(c, "already_recorded", False)
+            )
+            report.followups_closed += sum(c.skip_reason == "closed" for c in skipped)
+            report.followups_capped += sum(c.skip_reason == "capped" for c in skipped)
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"followups {email}", exc))
         try:

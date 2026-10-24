@@ -42,8 +42,18 @@ def followups_cmd(
         help="Skip threads silent longer than this (treated as closed).",
     ),
     dry_run: bool = typer.Option(False, "--dry-run"),
+    audit: bool = typer.Option(
+        False,
+        "--audit",
+        help="Do not look for new candidates: check every existing follow-up draft against "
+        "today's rules (closed thread, two nudges already sent) as of its creation.",
+    ),
 ) -> None:
     """Find threads where the user spoke last and nobody has answered."""
+    if audit:
+        with db.connect() as conn:
+            typer.echo(followups.audit_text(followups.audit_followup_drafts(conn, email)))
+        return
     with db.connect() as conn:
         found = followups.find_followup_candidates(
             conn,
@@ -52,10 +62,19 @@ def followups_cmd(
             max_silence_days=max_silence_days,
             dry_run=dry_run,
         )
-    for c in found:
+    candidates = [c for c in found if not c.skipped]
+    skipped = [c for c in found if c.skipped]
+    for c in candidates:
         state = "already logged" if c.already_recorded else ("dry run" if dry_run else "logged")
         typer.echo(f"{c.days_silent:>3}d silent  {c.subject or '(no subject)'}  [{state}]")
-    typer.echo(f"{len(found)} follow-up candidate(s)")
+    for c in skipped:
+        typer.echo(
+            f"{c.days_silent:>3}d silent  {c.subject or '(no subject)'}  "
+            f"[skipped, {c.skip_reason}: {c.skip_detail}]"
+        )
+    closed = sum(c.skip_reason == followups.SKIP_CLOSED for c in skipped)
+    capped = sum(c.skip_reason == followups.SKIP_CAPPED for c in skipped)
+    typer.echo(f"{len(candidates)} follow-up candidate(s) (closed {closed}, capped {capped})")
 
 
 @app.command("eval")

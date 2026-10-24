@@ -6,6 +6,11 @@ written in it, and nothing has arrived for `silence_days` (but not for longer th
 last inbound message was triaged `ignore` is a loop the user chose to drop, so it is
 skipped. Candidates are logged as `draft_followup` triage decisions keyed to the
 user's last outbound message.
+
+Two policies keep the agent from nudging a thread that is over. A thread holding a
+rejection from the counterpart is `closed`; a thread where the user has already nudged
+twice (or the agent already drafted two follow-ups since the last inbound) is `capped`.
+Skipped threads are returned with the reason but get no decision row.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import psycopg.errors
 
 from relay import repo
 from relay.models import TriageDecision
+from relay.triage.closed import MAX_NUDGES, closure, nudge_count, nudges_sent
 from relay.triage.context import (
     account_id_for,
     is_known_sender,
@@ -27,7 +33,11 @@ from relay.triage.context import (
 )
 
 SILENCE_RULE_ID = "rule:silence"
-SILENCE_VERSION = "triage-silence-v1"
+SILENCE_VERSION = "triage-silence-v2"
+
+SKIP_CLOSED = "closed"
+SKIP_CAPPED = "capped"
+AGENT_FOLLOWUP_CAP = 2
 
 
 @dataclass
@@ -40,6 +50,12 @@ class FollowupCandidate:
     days_silent: int
     already_recorded: bool = False
     decision: TriageDecision | None = None  # set only when this call inserted one
+    skip_reason: str | None = None  # "closed" or "capped": no decision is written
+    skip_detail: str | None = None  # the matched phrase, or how many nudges / drafts
+
+    @property
+    def skipped(self) -> bool:
+        return self.skip_reason is not None
 
 
 def _last_inbound_ignored(conn: psycopg.Connection, thread_id: UUID) -> bool:
@@ -66,6 +82,44 @@ def _last_inbound_ignored(conn: psycopg.Connection, thread_id: UUID) -> bool:
     return row is not None and row[0] == "ignore"
 
 
+def agent_followups_since_last_inbound(conn: psycopg.Connection, thread_id: UUID) -> int:
+    """Follow-up drafts the agent made on the thread since its last inbound message that
+    the user has decided on (any label)."""
+    row = conn.execute(
+        f"""
+        select count(*)
+        from drafts d
+        where d.thread_id = %s
+          and d.kind = 'followup'
+          and exists (select 1 from decisions dc where dc.draft_id = d.id)
+          and d.created_at > coalesce((
+              select max(m.sent_at)
+              from messages m
+              where m.thread_id = d.thread_id
+                and m.direction = 'inbound'
+                and {not_draft_sql("m")}
+                and {not_reaction_sql("m")}
+          ), '-infinity'::timestamptz)
+        """,
+        (thread_id,),
+    ).fetchone()
+    return int(row[0])
+
+
+def skip_reason(conn: psycopg.Connection, thread_id: UUID) -> tuple[str, str] | None:
+    """(reason, detail) when the thread must not be nudged, else None."""
+    found = closure(conn, thread_id)
+    if found is not None:
+        return SKIP_CLOSED, found.matched
+    sent = nudges_sent(nudge_count(conn, thread_id))
+    if sent >= MAX_NUDGES:
+        return SKIP_CAPPED, f"{sent} nudges already sent"
+    drafted = agent_followups_since_last_inbound(conn, thread_id)
+    if drafted >= AGENT_FOLLOWUP_CAP:
+        return SKIP_CAPPED, f"{drafted} follow-up drafts since their last message"
+    return None
+
+
 def find_followup_candidates(
     conn: psycopg.Connection,
     account_email: str,
@@ -78,7 +132,8 @@ def find_followup_candidates(
 
     A candidate that already has a `draft_followup` decision for the same last
     outbound message is returned with `already_recorded=True` and not duplicated.
-    Threads silent for more than `max_silence_days` are not candidates.
+    Threads silent for more than `max_silence_days` are not candidates. A closed or
+    capped thread comes back with `skip_reason` set and no decision is written for it.
     """
     account_id = account_id_for(conn, account_email)
     now = now or datetime.now(UTC)
@@ -129,6 +184,22 @@ def find_followup_candidates(
             continue
 
         days = (now - sent_at).days
+        skip = skip_reason(conn, thread_id)
+        if skip is not None:
+            candidates.append(
+                FollowupCandidate(
+                    thread_id=thread_id,
+                    message_id=message_id,
+                    account_id=account_id,
+                    subject=subject,
+                    last_sent_at=sent_at,
+                    days_silent=days,
+                    already_recorded=recorded,
+                    skip_reason=skip[0],
+                    skip_detail=skip[1],
+                )
+            )
+            continue
         cand = FollowupCandidate(
             thread_id=thread_id,
             message_id=message_id,
@@ -161,7 +232,12 @@ def find_followup_candidates(
                 trajectory={
                     "messages_read": thread_message_ids,
                     "rule": SILENCE_RULE_ID,
-                    "ctx": {"silence_days": silence_days, "days_silent": days},
+                    "ctx": {
+                        "silence_days": silence_days,
+                        "days_silent": days,
+                        "nudges_sent": nudges_sent(nudge_count(conn, thread_id)),
+                        "closure": None,  # a closed thread is skipped before this point
+                    },
                 },
             )
             try:
@@ -173,3 +249,59 @@ def find_followup_candidates(
                 cand.already_recorded = True
         candidates.append(cand)
     return candidates
+
+
+@dataclass
+class AuditRow:
+    draft_id: UUID
+    thread_id: UUID
+    subject: str | None
+    created_at: datetime
+    verdict: str  # "closed", "capped" or "allowed"
+    detail: str | None = None
+
+
+def audit_followup_drafts(conn: psycopg.Connection, account_email: str) -> list[AuditRow]:
+    """For every existing follow-up draft on the account: would today's rules have blocked
+    it at the moment it was created? Closure and nudge count are both read as of the
+    draft's `created_at`, so mail that arrived or was sent later does not count."""
+    account_id = account_id_for(conn, account_email)
+    drafts = conn.execute(
+        """
+        select d.id, d.thread_id, t.subject, d.created_at
+        from drafts d join threads t on t.id = d.thread_id
+        where d.kind = 'followup' and t.account_id = %s
+        order by d.created_at, d.id
+        """,
+        (account_id,),
+    ).fetchall()
+    out: list[AuditRow] = []
+    for draft_id, thread_id, subject, created_at in drafts:
+        found = closure(conn, thread_id, as_of=created_at)
+        sent = nudges_sent(nudge_count(conn, thread_id, as_of=created_at))
+        if found is not None:
+            row = AuditRow(draft_id, thread_id, subject, created_at, SKIP_CLOSED, found.matched)
+        elif sent >= MAX_NUDGES:
+            detail = f"{sent} nudges already sent"
+            row = AuditRow(draft_id, thread_id, subject, created_at, SKIP_CAPPED, detail)
+        else:
+            row = AuditRow(draft_id, thread_id, subject, created_at, "allowed")
+        out.append(row)
+    return out
+
+
+def audit_text(rows: list[AuditRow]) -> str:
+    """One line per draft (subject and verdict, no bodies) and the totals."""
+    lines = [
+        f"{r.created_at:%Y-%m-%d}  {r.verdict:<7}  {r.subject or '(no subject)'}"
+        + (f"  [{r.detail}]" if r.detail else "")
+        for r in rows
+    ]
+    closed = sum(r.verdict == SKIP_CLOSED for r in rows)
+    capped = sum(r.verdict == SKIP_CAPPED for r in rows)
+    allowed = len(rows) - closed - capped
+    lines.append(
+        f"{len(rows)} follow-up draft(s): {closed} closed, {capped} capped, {allowed} allowed"
+        " under today's rules"
+    )
+    return "\n".join(lines)

@@ -29,6 +29,7 @@ from relay.drafting.facts import Fact, current_facts
 from relay.drafting.quoting import strip_quoted
 from relay.models import DraftKind, Message
 from relay.people.resolve import person_addresses, resolve_person
+from relay.triage.closed import Closure, closure_in, mail_of, nudges_sent, tail_outbound_in
 from relay.triage.context import is_reaction_body, normalize_email, not_draft_sql, not_reaction_sql
 
 RELATED_THREADS = 5
@@ -157,6 +158,20 @@ class AlreadySaid:
 
 
 @dataclass
+class FollowupContext:
+    """What a follow-up nudge needs to know about the silence: the user's own message that
+    nobody answered, how long ago it was sent, how many nudges already went out after the
+    original, and the counterpart's rejection when the thread holds one."""
+
+    unanswered_tag: str  # msg-K, K the message's 1-based position in the bundle's messages
+    unanswered_id: UUID | None
+    unanswered_at: datetime | None
+    days_silent: int
+    nudges_sent: int
+    closure: Closure | None = None
+
+
+@dataclass
 class ContextBundle:
     thread_id: UUID
     provider_thread_id: str
@@ -182,6 +197,8 @@ class ContextBundle:
     user_facts: list[Fact] = field(default_factory=list)
     # the user's own earlier messages in this thread, newest first (see `already_said_from`)
     already_said: list[AlreadySaid] = field(default_factory=list)
+    # only for kind followup: the unanswered message and the nudges already sent
+    followup: FollowupContext | None = None
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -350,6 +367,27 @@ def already_said_from(messages: list[Message]) -> list[AlreadySaid]:
         if len(found) == ALREADY_SAID_MAX:
             break
     return found
+
+
+def followup_context(messages: list[Message], now: datetime) -> FollowupContext | None:
+    """The nudge framing for a thread whose last word is the user's own: None when the user
+    wrote nothing. Days silent are counted from the unanswered message to `now`."""
+    index = next(
+        (i for i in range(len(messages), 0, -1) if messages[i - 1].direction == "outbound"), None
+    )
+    if index is None:
+        return None
+    last = messages[index - 1]
+    mail = mail_of(messages)
+    days = max(0, (now - last.sent_at).days) if last.sent_at else 0
+    return FollowupContext(
+        unanswered_tag=f"msg-{index}",
+        unanswered_id=last.id,
+        unanswered_at=last.sent_at,
+        days_silent=days,
+        nudges_sent=nudges_sent(tail_outbound_in(mail)),
+        closure=closure_in(mail),
+    )
 
 
 def _pick_counterpart(messages: list[Message], user_emails: set[str]) -> str | None:
@@ -926,7 +964,11 @@ def _latest_inbound_text(messages: list[Message]) -> str:
 
 
 def gather(
-    conn: psycopg.Connection, thread_id: UUID, *, as_of: datetime | None = None
+    conn: psycopg.Connection,
+    thread_id: UUID,
+    *,
+    as_of: datetime | None = None,
+    kind: DraftKind = "reply",
 ) -> ContextBundle:
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -1001,4 +1043,7 @@ def gather(
         style_group=style_group,
         user_facts=current_facts(conn, thread["email"], as_of=as_of),
         already_said=already_said_from(messages),
+        followup=followup_context(messages, as_of or datetime.now(UTC))
+        if kind == "followup"
+        else None,
     )

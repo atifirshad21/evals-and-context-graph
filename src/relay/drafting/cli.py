@@ -34,6 +34,7 @@ from relay.drafting.graph import build_graph, split_questions
 from relay.drafting.model import DraftModelError
 from relay.drafting.rubric import AnthropicRubricModel
 from relay.triage.context import account_id_for, not_draft_sql, not_reaction_sql
+from relay.triage.followups import skip_reason as followup_skip_reason
 
 app = typer.Typer(help="Drafting: write a reply or follow-up and log the human decision.")
 
@@ -71,7 +72,9 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
         inbound message arrived after it (the user told the agent to drop the thread; a
         new inbound makes it eligible again);
       - the user mailed its counterpart after the triggering message from any account or
-        thread (see `user_replied_after`).
+        thread (see `user_replied_after`);
+      - for a followup, the thread now holds a rejection from the counterpart or the user has
+        already nudged it twice (see `triage.followups.skip_reason`).
     """
     account_id_for(conn, account_email)  # unknown account -> ValueError
     with conn.cursor(row_factory=dict_row) as cur:
@@ -143,6 +146,13 @@ def pending_candidates(conn: psycopg.Connection, account_email: str) -> list[Can
             cur.fetchall(), key=lambda r: (r["created_at"], r["message_id"]), reverse=True
         )
         rows = [r for r in rows if not _answered_elsewhere(conn, r["thread_id"], r["sent_at"])]
+        # a follow-up on a thread the counterpart closed, or one already nudged to the cap,
+        # is dropped here too (the detector skips them, but a decision may predate the rule)
+        rows = [
+            r
+            for r in rows
+            if r["label"] != "draft_followup" or followup_skip_reason(conn, r["thread_id"]) is None
+        ]
         return [
             Candidate(
                 message_id=r["message_id"],

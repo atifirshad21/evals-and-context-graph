@@ -212,7 +212,8 @@ only against that context.
 Fill in each field:
 - questions_addressed: true when the draft responds to every question or request in the \
 message being answered (or, for a follow-up, moves the thread forward as the user's last \
-message asked). A bracketed placeholder such as [your availability] does NOT answer a \
+message asked; a follow-up that answers or restates the user's own message fails \
+questions_addressed). A bracketed placeholder such as [your availability] does NOT answer a \
 question. unanswered_questions lists each one left open, in a few words.
 - unsupported_claims: facts stated in the draft that do not trace to the context: names, \
 numbers, prices, attachments, events, decisions. Politeness and restating what the message \

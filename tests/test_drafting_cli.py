@@ -215,6 +215,31 @@ def test_pending_returns_both_kinds_one_per_thread(conn):
         cli.pending_candidates(conn, "nobody@example.test")
 
 
+def test_pending_drops_a_followup_on_a_closed_thread(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-closed", "Role at Acme")
+    add_message(conn, w.me, t, "c1", "inbound", day(0), "We regret to inform you the role is gone.")
+    c2 = add_message(
+        conn, w.me, t, "c2", "outbound", day(1), "Understood, thanks for letting me know."
+    )
+    _triage(conn, w, c2, "draft_followup", day(9), "silent for a week")
+    assert cli.pending_candidates(conn, "me@example.test") == []
+
+
+def test_pending_drops_a_followup_on_a_capped_thread_but_keeps_one_nudge(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-nudged", "Proposal")
+    add_message(conn, w.me, t, "n1", "inbound", day(0), "Send me the proposal.")
+    add_message(conn, w.me, t, "n2", "outbound", day(1), "Here is the proposal.")
+    n3 = add_message(conn, w.me, t, "n3", "outbound", day(8), "Any thoughts on the proposal?")
+    _triage(conn, w, n3, "draft_followup", day(15))
+    assert [c.message_id for c in cli.pending_candidates(conn, "me@example.test")] == [n3.id]
+
+    n4 = add_message(conn, w.me, t, "n4", "outbound", day(15), "Following up once more.")
+    _triage(conn, w, n4, "draft_followup", day(22))
+    assert cli.pending_candidates(conn, "me@example.test") == []
+
+
 def test_pending_keeps_the_latest_decision_per_thread(conn):
     w = seed_world(conn)
     # m1 is buried by the user's own reply m2, so only m3 (newer decision) qualifies anyway

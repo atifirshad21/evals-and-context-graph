@@ -304,6 +304,23 @@ def test_report_counts_and_text(conn, monkeypatch):
     assert "submitted 2" in text and "misses: 2 new" in text
 
 
+def test_report_counts_skipped_followups_by_reason(conn, monkeypatch):
+    world_with_two_candidates(conn)
+    monkeypatch.setattr(
+        watch,
+        "find_followup_candidates",
+        lambda c, email, **kw: [
+            SimpleNamespace(already_recorded=False, skip_reason=None),
+            SimpleNamespace(already_recorded=False, skip_reason="closed"),
+            SimpleNamespace(already_recorded=False, skip_reason="closed"),
+            SimpleNamespace(already_recorded=True, skip_reason="capped"),
+        ],
+    )
+    report = watch.run_once(conn, accounts=["me@example.test"], http=FakeHttp(), now=NOW)
+    assert (report.followups, report.followups_closed, report.followups_capped) == (1, 2, 1)
+    assert "followups: 1 new (closed 2, capped 1); misses: 0 new" in report.as_text()
+
+
 def test_stub_arguments_are_passed_through(conn, monkeypatch):
     seen = {}
     monkeypatch.setattr(

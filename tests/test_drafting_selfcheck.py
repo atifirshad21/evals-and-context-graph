@@ -27,6 +27,7 @@ from test_drafting_support import (
     StubDraftModel,
     StubRubric,
     add_message,
+    add_thread,
     day,
     draft_output,
     rubric_verdict,
@@ -360,6 +361,30 @@ def test_an_empty_body_triggers_a_revision(world):
     assert record.revised and final.body == CLEAN
     assert record.violations_before[0] == EMPTY_BODY
     assert record.violations_after == []
+
+
+def test_an_empty_body_is_accepted_only_when_the_thread_is_closed(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-closed", "Role")
+    add_message(conn, w.me, t, "cl1", "inbound", day(0), "Unfortunately the role is filled.")
+    add_message(conn, w.me, t, "cl2", "outbound", day(1), "Understood, thank you.")
+    closed = gather(conn, t.id, kind="followup")
+    assert closed.followup.closure is not None
+    asking = draft_output("", questions=["The thread was closed by them. Do you still want one?"])
+
+    draft = StubDraftModel([draft_output(CLEAN)])
+    final, record = run(
+        (closed, build_payload(closed, "followup")), draft, asking
+    )  # fmt: skip
+    assert final.body == "" and not record.revised and draft.calls == []
+    assert record.violations_before == []
+
+    # the same empty body on a thread that is open still triggers the revision
+    open_bundle = gather(conn, w.thread.id, kind="followup")
+    assert open_bundle.followup.closure is None
+    draft = StubDraftModel([draft_output(CLEAN)])
+    final, record = run((open_bundle, build_payload(open_bundle, "followup")), draft, asking)
+    assert record.revised and final.body == CLEAN
 
 
 # --- prose and voice ---------------------------------------------------------------------

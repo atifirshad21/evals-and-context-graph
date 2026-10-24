@@ -780,7 +780,7 @@ def _replay_cases(
         if as_of is None:
             report.skipped.append({"decision_id": decision_id, "reason": SKIP_NO_CUTOFF})
             continue
-        bundle = ctx.gather(conn, row["thread_id"], as_of=as_of)
+        bundle = ctx.gather(conn, row["thread_id"], as_of=as_of, kind=row["kind"])
         if not bundle.messages:
             report.skipped.append({"decision_id": decision_id, "reason": SKIP_NO_CONTEXT})
             continue

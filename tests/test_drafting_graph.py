@@ -5,6 +5,8 @@ No test calls a real model or Gmail: models and `create_reply_draft` are stubs.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -28,6 +30,8 @@ from test_drafting_support import (
     StubIntent,
     StubJudge,
     StubRubric,
+    add_message,
+    add_thread,
     draft_output,
     rubric_verdict,
     seed_world,
@@ -673,6 +677,61 @@ def test_followup_drafts_against_the_users_last_message(conn):
     assert (kind, trigger) == ("followup", w.m2.id)
     graph.invoke(Command(resume=accept_response(payload)), config)
     assert gmail.calls[0]["in_reply_to_provider_message_id"] == "m2"
+
+
+def _silent_followup_thread(conn, w):
+    """Alice asked (12 days ago), the user answered and nudged once (9 and 4 days ago)."""
+    now = datetime.now(UTC)
+    t = add_thread(conn, w.me, "t-card-fu", "Proposal")
+    add_message(conn, w.me, t, "cf1", "inbound", now - timedelta(days=12), "Send it over?")
+    add_message(conn, w.me, t, "cf2", "outbound", now - timedelta(days=9), "Here is the proposal.")
+    add_message(
+        conn, w.me, t, "cf3", "outbound", now - timedelta(days=4),
+        "Any thoughts on the proposal?\n\nOn Mon, Alice wrote:\n> Send it over?",
+    )  # fmt: skip
+    return t
+
+
+def test_followup_card_shows_the_unanswered_message_and_the_nudge_count(conn):
+    w = seed_world(conn)
+    t = _silent_followup_thread(conn, w)
+    graph, *_ = make(conn)
+    _, result = start(graph, t.id, kind="followup")
+    desc = interrupt_payload(result)["description"]
+
+    header = "**Followup draft, round 1 of 3**"
+    assert header in desc
+    after = desc.split(header, 1)[1]
+    assert after.startswith("\n\nYour message from ")
+    assert ", unanswered for 4 days:\n\n> Any thoughts on the proposal?\n\n" in after
+    assert "Send it over?" not in after.split("Nudges already sent")[0]  # quotes stripped
+    assert "Nudges already sent: 1" in after
+    assert after.index("Nudges already sent") < after.index("Used msg-3")
+
+
+def test_followup_card_cuts_the_unanswered_message_at_400_characters(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-long-fu", "Long")
+    now = datetime.now(UTC)
+    add_message(conn, w.me, t, "lf1", "inbound", now - timedelta(days=10), "Hello?")
+    add_message(conn, w.me, t, "lf2", "outbound", now - timedelta(days=8), "word " * 200)
+    graph, *_ = make(conn)
+    _, result = start(graph, t.id, kind="followup")
+    desc = interrupt_payload(result)["description"]
+    quoted = desc.split("unanswered for 8 days:\n\n", 1)[1].split("\n\nNudges already", 1)[0]
+    assert quoted.startswith("> word word") and quoted.endswith("...")
+    assert len(quoted) <= len("> ") + 400 + len("...")
+
+
+def test_reply_card_shows_who_and_what_it_replies_to(conn):
+    w = seed_world(conn)
+    graph, *_ = make(conn)
+    _, result = start(graph, w.thread.id)
+    desc = interrupt_payload(result)["description"]
+
+    after = desc.split("**Reply draft, round 1 of 3**", 1)[1]
+    assert after.startswith("\n\nReplying to alice@example.test, 2026-09-04:\n\n> ")
+    assert "Nudges already sent" not in desc
 
 
 # --- robustness -----------------------------------------------------------------------

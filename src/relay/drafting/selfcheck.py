@@ -376,9 +376,12 @@ def _check(
         voice_gate=voice_gate,
         repetition=repetition,
     )
-    if not output.body.strip():
+    closed = bundle.followup is not None and bundle.followup.closure is not None
+    if not output.body.strip() and not closed:
         # An empty body is a silent failure, not a "no reply needed" signal: the schema has
-        # no such field, and the replay cases are all messages the user did answer.
+        # no such field, and the replay cases are all messages the user did answer. The one
+        # exception is a follow-up on a thread the counterpart closed: the prompt tells the
+        # model to return an empty body and a question saying why.
         violations.insert(0, EMPTY_BODY)
     return _Check(violations, verdict, record, error, len(repetition))
 

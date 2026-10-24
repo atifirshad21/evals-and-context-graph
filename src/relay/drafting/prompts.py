@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
-from relay.drafting.context import ContextBundle, Exemplar, MeetingContext, _date, one_line
+from relay.drafting.context import (
+    ContextBundle,
+    Exemplar,
+    FollowupContext,
+    MeetingContext,
+    _date,
+    followup_context,
+    one_line,
+)
 from relay.drafting.facts import render_fact
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v8"
+DRAFT_PROMPT_VERSION = "draft-v9"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -29,8 +37,12 @@ edits it, answers with a note, or throws it away. It is never sent automatically
 
 Task:
 - kind "reply": answer the latest inbound message in the thread.
-- kind "followup": the user wrote last and nobody has answered. Write a short, polite \
-nudge that moves the thread forward. Do not repeat the whole earlier message.
+- kind "followup": the user wrote last and nobody has answered for N days (N is in the \
+<task> block). The unanswered message is the user's own: do not answer it and do not restate \
+it. Write a nudge of one to three sentences: acknowledge the silence lightly, say what you \
+are waiting for and, if it helps, offer the next step or a deadline. If nudges_already_sent \
+is 1, make it the last nudge: shorter, and give them an easy out. Do not repeat the whole \
+earlier message.
 
 Voice:
 - Write in the voice described by <style_profile>, and follow the user's own mail in \
@@ -85,7 +97,7 @@ gave, no re-sending the same pitch in new words.
 - Reply to what is new. If the counterpart answered your last message, respond to their \
 answer, not to the thread's opening. Refer back in half a sentence at most ("as I mentioned, \
 ...") only when it helps.
-- A follow-up nudge is one or two sentences: what you are waiting for and by when, nothing \
+- A follow-up nudge is one to three sentences: what you are waiting for and by when, nothing \
 from the earlier message repeated.
 - If there is nothing new to say, keep the body to the one new point and say in `rationale` \
 that the rest was already sent.
@@ -222,7 +234,9 @@ def _clip(text: str | None, limit: int) -> str:
     return body if len(body) <= limit else body[:limit] + "\n[truncated]"
 
 
-def _thread_block(bundle: ContextBundle) -> str:
+def _thread_block(bundle: ContextBundle, followup: FollowupContext | None = None) -> str:
+    """The thread, oldest first. For a follow-up the user's own messages are `from="you"` and
+    the unanswered one carries `unanswered="true"`."""
     total = len(bundle.messages)
     shown = bundle.messages[-THREAD_MESSAGES:]
     first_index = total - len(shown) + 1
@@ -233,15 +247,39 @@ def _thread_block(bundle: ContextBundle) -> str:
         index = first_index + offset
         is_latest = index == total
         who = "user" if m.direction == "outbound" else (m.from_email or "unknown")
+        if followup is not None and m.direction == "outbound":
+            who = "you"
+        flag = (
+            ' unanswered="true"' if followup and f"msg-{index}" == followup.unanswered_tag else ""
+        )
         to = ", ".join(m.to_emails or []) or "unknown"
         body = _clip(
             m.body_text or m.snippet, LATEST_BODY_CHARS if is_latest else EARLIER_BODY_CHARS
         )
         parts.append(
             f'<message tag="msg-{index}" direction="{m.direction}" from="{who}" to="{to}" '
-            f'date="{_stamp(m.sent_at)}">\n{body or "(empty body)"}\n</message>'
+            f'date="{_stamp(m.sent_at)}"{flag}>\n{body or "(empty body)"}\n</message>'
         )
     return "\n".join(parts) if parts else "(no messages)"
+
+
+CLOSED_INSTRUCTION = (
+    "This thread was closed by the counterpart ({phrase}). Do not write a follow-up; "
+    "return an empty body with a question explaining why."
+)
+
+
+def _followup_task_lines(followup: FollowupContext) -> str:
+    """The extra `<task>` lines for a follow-up: the unanswered message, the nudges already
+    sent, and (manual runs only) the closed-thread instruction."""
+    lines = (
+        f"unanswered_message: {followup.unanswered_tag} (yours, sent "
+        f"{_date(followup.unanswered_at)}, no reply for {followup.days_silent} days)\n"
+        f"nudges_already_sent: {followup.nudges_sent}\n"
+    )
+    if followup.closure is not None:
+        lines += CLOSED_INSTRUCTION.format(phrase=followup.closure.matched) + "\n"
+    return lines
 
 
 def _already_said_block(bundle: ContextBundle) -> str:
@@ -447,6 +485,13 @@ def build_payload(
     base = system_prompt() if system_prompt_override is None else system_prompt_override
     system = f"{base}\nYou are writing as {bundle.user_name} <{bundle.account_email}>."
     to = ", ".join(bundle.reply_to(kind)) or "unknown"
+    followup = None
+    task_extra = ""
+    if kind == "followup":
+        followup = bundle.followup or followup_context(
+            bundle.messages, bundle.as_of or datetime.now(UTC)
+        )
+        task_extra = _followup_task_lines(followup) if followup else ""
 
     revision = ""
     if feedback:
@@ -473,7 +518,7 @@ def build_payload(
     user = f"""\
 <task>
 kind: {kind}
-thread subject: {bundle.subject or "(no subject)"}
+{task_extra}thread subject: {bundle.subject or "(no subject)"}
 to: {to}
 </task>
 
@@ -482,7 +527,7 @@ to: {to}
 </counterpart>
 {_person_block(bundle)}{_facts_block(bundle)}
 <thread oldest_first="true">
-{_thread_block(bundle)}
+{_thread_block(bundle, followup)}
 </thread>
 {_already_said_block(bundle)}
 <other_threads_with_counterpart>

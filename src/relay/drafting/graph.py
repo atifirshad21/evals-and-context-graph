@@ -31,6 +31,7 @@ import functools
 import logging
 import os
 from collections.abc import Callable
+from datetime import UTC, datetime
 from email.utils import getaddresses
 from typing import Any, Protocol, TypedDict
 from uuid import UUID
@@ -64,9 +65,11 @@ from relay.drafting.prompts import (
     build_payload,
     normalize_output,
 )
+from relay.drafting.quoting import strip_quoted
 from relay.drafting.rubric import RubricModel, band_for, trigger_text
 from relay.drafting.selfcheck import check_and_revise, profile_for
 from relay.models import Decision, Draft, DraftKind
+from relay.triage.context import normalize_email
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +167,49 @@ def split_questions(description: str, body: str | None = None) -> tuple[list[str
     return [line.removeprefix("- ") for line in lines[1:]], rest
 
 
+CARD_QUOTE_CHARS = 400
+
+
+def _blockquote(text: str | None, limit: int = CARD_QUOTE_CHARS) -> list[str]:
+    """`text` without quoted history, cut to `limit` characters, as markdown blockquote lines."""
+    body = strip_quoted(text or "").strip()
+    if len(body) > limit:
+        body = body[:limit].rstrip() + "..."
+    return [f"> {line}".rstrip() for line in (body or "(empty body)").splitlines()]
+
+
+def _message_blocks(bundle: ctx.ContextBundle, kind: str) -> list[str]:
+    """The card lines showing the message the draft is about. A follow-up shows the user's
+    own unanswered message and the nudges already sent; a reply shows the inbound message it
+    answers. Empty when the thread has no such message."""
+    if kind == "followup":
+        info = bundle.followup or ctx.followup_context(
+            bundle.messages, bundle.as_of or datetime.now(UTC)
+        )
+        if info is None:
+            return []
+        sent = next((m for m in bundle.messages if m.id == info.unanswered_id), None)
+        return [
+            f"Your message from {ctx._date(info.unanswered_at)}, "
+            f"unanswered for {info.days_silent} days:",
+            "",
+            *_blockquote(sent.body_text or sent.snippet if sent else None),
+            "",
+            f"Nudges already sent: {info.nudges_sent}",
+            "",
+        ]
+    latest = bundle.last_inbound()
+    if latest is None:
+        return []
+    sender = normalize_email(latest.from_email) or bundle.counterpart.email or "unknown"
+    return [
+        f"Replying to {sender}, {ctx._date(latest.sent_at)}:",
+        "",
+        *_blockquote(latest.body_text or latest.snippet),
+        "",
+    ]
+
+
 def build_interrupt(state: DraftState) -> dict[str, Any]:
     """The HumanInterrupt: action_request, config, description."""
     bundle = ctx.ContextBundle.from_state(state["bundle"])
@@ -202,6 +248,7 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
     lines += [
         f"**{kind.capitalize()} draft, round {round_} of {MAX_ROUNDS}**",
         "",
+        *_message_blocks(bundle, kind),
         draft.rationale.strip(),
         "",
         f"Prediction: **{draft.predicted_decision}** "
@@ -311,7 +358,7 @@ def build_graph(
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
 
     def gather(state: DraftState) -> DraftState:
-        bundle = ctx.gather(conn, state["thread_id"])
+        bundle = ctx.gather(conn, state["thread_id"], kind=state["kind"])
         if not bundle.messages:
             raise ValueError(f"thread {state['thread_id']} has no readable messages")
         return {

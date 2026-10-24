@@ -20,7 +20,7 @@ from test_drafting_support import add_feedback, add_message, add_thread, day, se
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v8"
+    assert DRAFT_PROMPT_VERSION == "draft-v9"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile
@@ -279,16 +279,100 @@ def test_already_said_block_is_omitted_when_the_user_wrote_nothing(conn):
 
 
 def test_system_prompt_teaches_not_to_restate_the_earlier_mail():
-    assert DRAFT_PROMPT_VERSION == "draft-v8"
+    assert DRAFT_PROMPT_VERSION == "draft-v9"
     flat = " ".join(SYSTEM_PROMPT.split())
     for phrase in (
         "Already said:",
         "Everything in <already_said> has reached the counterpart. Do not restate it",
         "respond to their answer, not to the thread's opening",
-        "A follow-up nudge is one or two sentences",
+        "A follow-up nudge is one to three sentences",
         "say in `rationale` that the rest was already sent",
         "`already_said_avoided`",
     ):
         assert phrase in flat, phrase
     # the checks come before the body in the output schema
     assert list(DraftOutput.model_fields)[:2] == ["checks", "body"]
+
+
+# --- nudge framing ---------------------------------------------------------------------
+
+
+def _nudged_thread(conn, w, *, rejection=False, key="t-nudge"):
+    """Alice wrote (day 0), the user answered (day 1) and nudged once (day 5)."""
+    t = add_thread(conn, w.me2, key, "Proposal")
+    add_message(conn, w.me2, t, f"{key}-1", "inbound", day(0),
+                "We regret to inform you the role is gone." if rejection else "Send it over?",
+                to_emails=["me2@example.test"])  # fmt: skip
+    add_message(conn, w.me2, t, f"{key}-2", "outbound", day(1), "Here is the proposal.")
+    add_message(conn, w.me2, t, f"{key}-3", "outbound", day(5), "Any thoughts on the proposal?")
+    return t
+
+
+def test_followup_task_names_the_unanswered_message_and_the_nudges_sent(conn):
+    w = seed_world(conn)
+    t = _nudged_thread(conn, w)
+    p = build_payload(gather(conn, t.id, as_of=day(12), kind="followup"), "followup", None)
+
+    task = p.user.split("</task>")[0]
+    assert "kind: followup\n" in task
+    assert "unanswered_message: msg-3 (yours, sent 2026-09-06, no reply for 7 days)" in task
+    assert "nudges_already_sent: 1" in task
+    assert "closed by the counterpart" not in p.user
+
+
+def test_followup_marks_the_users_messages_and_the_unanswered_one(conn):
+    w = seed_world(conn)
+    t = _nudged_thread(conn, w)
+    p = build_payload(gather(conn, t.id, as_of=day(12), kind="followup"), "followup", None)
+
+    thread = p.user.split("<thread")[1].split("</thread>")[0]
+    msgs = thread.split("<message ")[1:]
+    assert len(msgs) == 3
+    assert 'from="alice@example.test"' in msgs[0] and "unanswered" not in msgs[0]
+    assert 'from="you"' in msgs[1] and "unanswered" not in msgs[1]
+    assert 'from="you"' in msgs[2] and 'unanswered="true"' in msgs[2]
+    assert p.user.count('unanswered="true"') == 1
+
+
+def test_a_reply_has_no_nudge_fields(conn):
+    w = seed_world(conn)
+    p = build_payload(gather(conn, w.thread.id), "reply", None)
+    assert "unanswered" not in p.user and "nudges_already_sent" not in p.user
+    assert 'from="you"' not in p.user
+
+
+def test_followup_without_a_prepared_bundle_gets_the_same_framing(conn):
+    w = seed_world(conn)
+    t = _nudged_thread(conn, w)
+    bundle = gather(conn, t.id, as_of=day(12))  # no kind: no followup context stored
+    assert bundle.followup is None
+    p = build_payload(bundle, "followup", None)
+    assert "unanswered_message: msg-3" in p.user and "nudges_already_sent: 1" in p.user
+
+
+def test_system_prompt_teaches_the_nudge():
+    assert DRAFT_PROMPT_VERSION == "draft-v9"
+    flat = " ".join(SYSTEM_PROMPT.split())
+    for phrase in (
+        "the user wrote last and nobody has answered for N days",
+        "The unanswered message is the user's own: do not answer it and do not restate it",
+        "Write a nudge of one to three sentences: acknowledge the silence lightly, say what "
+        "you are waiting for and, if it helps, offer the next step or a deadline",
+        "If nudges_already_sent is 1, make it the last nudge: shorter, and give them an easy out",
+        "nothing from the earlier message repeated",
+    ):
+        assert phrase in flat, phrase
+
+
+def test_a_closed_thread_gets_the_closed_instruction(conn):
+    w = seed_world(conn)
+    t = _nudged_thread(conn, w, rejection=True, key="t-closed")
+    bundle = gather(conn, t.id, as_of=day(12), kind="followup")
+    assert bundle.followup.closure.matched == "regret to inform"
+
+    p = build_payload(bundle, "followup", None)
+
+    assert (
+        "This thread was closed by the counterpart (regret to inform). Do not write a "
+        "follow-up; return an empty body with a question explaining why."
+    ) in p.user.split("</task>")[0]

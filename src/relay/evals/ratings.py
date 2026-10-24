@@ -309,7 +309,7 @@ def calibration(
     user: list[int] = []
     judged: list[int] = []
     for row in rows:
-        bundle = ctx.gather(conn, row["thread_id"], as_of=_as_of(row))
+        bundle = ctx.gather(conn, row["thread_id"], as_of=_as_of(row), kind=row["kind"])
         if not bundle.messages:
             report.errors += 1
             continue
