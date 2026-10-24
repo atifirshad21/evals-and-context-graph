@@ -370,7 +370,7 @@ def style_learn(
     """Learn voice rules from style_tone edits and store them as the next profile version.
 
     Calls Haiku once to derive rules, then (unless --no-verify) runs two replays of up to
-    20 past decisions, current profile against proposed (a Sonnet draft plus Haiku rubric
+    20 past decisions, current profile against proposed (a Sonnet draft plus Sonnet rubric
     calls per case), and stores the proposal only if it does not make drafts worse. This
     costs credits; --dry-run costs one Haiku call.
     """
@@ -469,7 +469,7 @@ def backfill_cmd(
     ] = False,
     no_rubric: Annotated[
         bool,
-        typer.Option("--no-rubric", help="Skip the rubric judge (one extra Haiku call per pair)."),
+        typer.Option("--no-rubric", help="Skip the rubric judge (one extra Sonnet call per pair)."),
     ] = False,
 ) -> None:
     """Label past sent mail: draft what the agent would have written for each inbound

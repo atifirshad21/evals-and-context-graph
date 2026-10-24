@@ -92,7 +92,7 @@ def test_rubric_record_is_json_ready():
     assert record["correctness_score"] == 0.75 and record["voice_match"] == 5
     assert record["prose_ok"] is True
     assert record["band"] == [10.0, 40.0] and record["model"] == "stub-rubric"
-    assert record["prompt_version"] == RUBRIC_PROMPT_VERSION == "rubric-v2"
+    assert record["prompt_version"] == RUBRIC_PROMPT_VERSION == "rubric-v3"
     assert rubric_record(rubric_verdict(), "m")["band"] is None
 
 
@@ -189,7 +189,7 @@ def test_judge_draft_prompt_carries_trigger_draft_context_and_band(conn):
     )
     assert verdict.sendable
     (payload,) = model.calls
-    assert isinstance(payload, RubricPayload) and payload.prompt_version == "rubric-v2"
+    assert isinstance(payload, RubricPayload) and payload.prompt_version == "rubric-v3"
     user = payload.user
     assert "How about Thursday at 3pm for the sync?" in user  # the inbound being answered
     assert "Thursday at 3pm works for me." in user
@@ -248,7 +248,7 @@ def test_anthropic_rubric_model_sends_a_low_effort_haiku_structured_request():
     client = client_with(result=SimpleNamespace(parsed_output=verdict, stop_reason="end_turn"))
     assert AnthropicRubricModel(client=client).invoke(PAYLOAD) == verdict
     (call,) = client.messages.calls
-    assert call["model"] == RUBRIC_MODEL == "claude-haiku-5-5"
+    assert call["model"] == RUBRIC_MODEL == "claude-sonnet-5-5"
     assert call["output_format"] is RubricVerdict
     assert call["output_config"] == {"effort": "low"}
     assert call["messages"] == [{"role": "user", "content": "usr"}]
@@ -377,3 +377,76 @@ def test_prose_violations_flags_a_sentence_over_forty_words_only():
 def test_prose_violations_passes_a_clean_body():
     assert prose_violations("Hi Alice,\n\nThursday at 3pm works. See you then.\n\nPat") == []
     assert prose_violations("") == []
+
+
+# --- voice signs (rubric-v3) ------------------------------------------------------------------
+
+
+def test_system_prompt_names_the_voice_signs_and_the_deductions():
+    for needle in (
+        "voice_signs",
+        "repeats himself",
+        "NOT (a), never listed",
+        "form-like",
+        "stiff",
+        "<already_said>",
+        "<overlap_check>",
+        "Deduct 1 for (a)",
+        "never write a line saying a sign was not found",
+    ):
+        assert needle in SYSTEM_PROMPT, needle
+    assert RUBRIC_PROMPT_VERSION == "rubric-v3"
+
+
+def test_voice_signs_default_to_empty_and_are_recorded():
+    assert rubric_verdict().voice_signs == []
+    v = rubric_verdict(voice_match=2, voice_signs=["(a) repeats himself: 'I have attached'"])
+    assert v.failed() == ["voice"]
+    assert rubric_record(v, "m")["voice_signs"] == ["(a) repeats himself: 'I have attached'"]
+
+
+def test_build_payload_marks_a_followup_trigger_as_the_users_own(conn):
+    w = seed_world(conn)
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    reply = build_payload(
+        trigger_text=trigger_text(bundle, "reply"), draft_body="ok", bundle=bundle, band=None
+    ).user
+    assert '<message_being_answered from="the counterpart">' in reply
+    followup = build_payload(
+        trigger_text=trigger_text(bundle, "followup"), draft_body="ok", bundle=bundle, band=None
+    ).user
+    assert '<message_being_answered from="the user: this draft is a follow-up' in followup
+    assert "Sure, when are you free?" in followup.split("</message_being_answered>")[0]
+    # the user's own earlier messages ride along as already_said, in both cases
+    block = reply.split("<already_said", 1)[1].split("</already_said>", 1)[0]
+    assert 'tag="said-1"' in block and "Sure, when are you free?" in block
+    assert reply.index("</already_said>") < reply.index("<exemplars")
+
+
+def test_build_payload_says_when_the_user_has_not_written_yet(conn):
+    w = seed_world(conn)
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    bundle.already_said = []
+    user = build_payload(trigger_text="x", draft_body="y", bundle=bundle, band=None).user
+    assert "<already_said>(none: the user has not written in this thread yet)</already_said>" in (
+        user
+    )
+    assert "none found" in user.split("<overlap_check", 1)[1].split("</overlap_check>", 1)[0]
+
+
+def test_build_payload_reports_the_deterministic_overlap_with_the_users_earlier_mail(conn):
+    w = seed_world(conn)
+    add_message(
+        conn, w.me, w.thread, "m-said", "outbound", day(3.2),
+        "I have attached the plan and the budget sheet for your review.",
+    )  # fmt: skip
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    assert bundle.already_said and bundle.already_said[0].text.startswith("I have attached")
+    body = "Hi Alice,\n\nI have attached the plan and the budget sheet for your review.\n\nBest"
+    restating = build_payload(trigger_text="thanks", draft_body=body, bundle=bundle, band=None).user
+    overlap = restating.split("<overlap_check", 1)[1].split("</overlap_check>", 1)[0]
+    assert "repeats what the user already sent" in overlap and "budget sheet" in overlap
+    fresh = build_payload(
+        trigger_text="thanks", draft_body="Thursday works, see you then.", bundle=bundle, band=None
+    ).user
+    assert "none found" in fresh.split("<overlap_check", 1)[1].split("</overlap_check>", 1)[0]

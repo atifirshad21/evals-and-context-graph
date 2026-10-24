@@ -121,7 +121,7 @@ def replay_cmd(
     no_rubric: bool = typer.Option(
         False,
         "--no-rubric",
-        help="Skip the rubric judge (two Haiku calls per case on baseline and candidate).",
+        help="Skip the rubric judge (two Sonnet calls per case on baseline and candidate).",
     ),
 ) -> None:
     """Redraft past decisions with a candidate prompt/model and compare to the human's text.
@@ -284,7 +284,7 @@ def ratings_cmd(email: str | None = EmailOption) -> None:
 def calibrate_cmd(email: str | None = EmailOption) -> None:
     """Compare the rubric's voice score with your ratings and store the result.
 
-    Calls the rubric judge (Haiku) once per rated draft, so it costs credits. The voice
+    Calls the rubric judge (Sonnet 5.5) once per rated draft, so it costs credits. The voice
     dimension drives self-check revisions only after this passes.
     """
     from relay.evals import ratings

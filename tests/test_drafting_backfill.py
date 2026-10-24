@@ -401,7 +401,7 @@ def test_rubric_verdict_is_stored_in_the_draft_trajectory(conn, world):
     assert stored["failed"] == ["commitments"] and stored["score"] == pytest.approx(5 / 6)
     assert stored["correctness_score"] == 0.75 and stored["voice_match"] == 5
     assert stored["sendable"] is True and stored["model"] == "stub-rubric"
-    assert stored["prompt_version"] == "rubric-v2" and stored["band"] is None
+    assert stored["prompt_version"] == "rubric-v3" and stored["band"] is None
     assert traj["backfill"] is True and traj["messages_read"]  # the rest is untouched
     # the flagged commitment triggers one revision; the stored rubric is rubric_after
     assert len(rubric.calls) == 2 and report.revised == 1

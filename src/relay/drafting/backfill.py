@@ -5,7 +5,7 @@ written at that moment (`context.gather(as_of=...)` hides the reply and everythi
 it) and treat the user's real reply as the human's edit. The result is `drafts` plus
 `decisions` rows with `source='backfill'`: day-one data for the eval harness.
 
-Each pair costs one draft-model call (Sonnet), one rubric call (Haiku, unless the rubric
+Each pair costs one draft-model call (Sonnet), one rubric call (Sonnet, unless the rubric
 is off) and, when the draft differs from the real reply, one judge call. A draft that fails
 the self-check costs a second draft call and a second rubric call. Nothing here talks to
 Gmail.
