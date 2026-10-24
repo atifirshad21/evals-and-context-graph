@@ -588,3 +588,16 @@ mean absolute difference 0.72. The judge gave a 3 to every draft the user rated 
 dimension stays advisory. The 25 ratings with notes are the test set for the next judge;
 `relay evals calibrate` scores any candidate judge prompt or model against them in one
 command, so improving the judge is now an ordinary hill-climb.
+
+What the main-account notes added (14 ratings, 9 with notes): the defect behind most low
+ratings is in follow-up drafts, not replies. When the agent drafts a follow-up, the
+message it "replies to" is the user's own last sent email, so the draft answers the user
+("their message is my last message and the draft is just me replying to myself", five
+times in different words). The already-said check now stops the restating, but the
+framing is wrong at the source: a follow-up is a nudge about silence since the user's
+last message, and the card should show that message as unanswered, not as something to
+answer. Two policy gaps beside it: the agent proposed a follow-up after a rejection
+("another guy from the team gave me the rejection"), and after several earlier nudges
+("after multiple follow-ups it doesn't make sense"). Next change, in the follow-up
+workflow: no follow-up once a thread holds a rejection, a cap of two nudges per thread,
+and the follow-up draft framed as a nudge with the unanswered message shown as such.
