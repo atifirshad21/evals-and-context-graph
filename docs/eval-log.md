@@ -543,3 +543,39 @@ the repetition accumulated. One was called "robotic". This is a thread-awareness
 not a voice one: the drafter treats its own earlier content and the user's own prior
 replies as things to say again. Next change: the user's own outbound messages in the
 thread become "already said", with a self-check that flags a draft overlapping them.
+
+## 2026-10-24, draft-v8: already said
+
+From the rating notes. The drafter now receives the user's own earlier replies in the
+thread as `<already_said>` (newest three, quoted history stripped, with whether the
+counterpart has replied since), with the rule that everything there has reached the
+counterpart and is not restated: reply to what is new, a nudge is one or two sentences,
+refer back in half a sentence at most. `checks.already_said_avoided` makes the model
+list what it is deliberately not repeating before it writes. A deterministic overlap
+check (sentence similarity or token overlap against the user's earlier mail, plus a
+whole-body near-duplicate test) runs in the self-check and triggers the one revision.
+Replays now report a repetition rate for the stored drafts and the candidate.
+
+Same 25 backfill cases and the two live inbox cases, seeded profile, facts, rubric-v2:
+
+| | stored drafts | draft-v8 |
+|---|---|---|
+| cases repeating the user's earlier mail (25) | 0.08 | 0.00 |
+| similarity mean / median | 0.36 / 0.39 | 0.38 / 0.42 |
+| asked | - | 11 |
+| sendable | 0.44 | 0.52 |
+| correctness mean | 0.71 | 0.78 |
+| voice_match (advisory) | 3.24 | 3.32 |
+| cost per case | - | $0.049 |
+
+Two of the twenty-five stored drafts repeated the user's own earlier message; v8 repeats
+none and broke none, and every other number moved the right way, though each by less
+than the judge's noise. The live cases the user flagged were follow-ups restating a
+follow-up, which this check covers once the earlier follow-up is in the thread as sent
+mail. draft-v8 is live.
+
+Where the day ends: the loop runs draft-v8 with the seeded style, the facts memory,
+questions-first cards, rubric-v2 with voice advisory, and ask-first on. Open: the voice
+judge needs a better prompt or model before it can be trusted (the user's 11 ratings are
+its test set), and the rating set should come from the main account, which holds 79 of
+the 95 live drafts.
