@@ -485,3 +485,34 @@ prose ok 0.44 vs 0.36 (the candidate asks in 14 of 25 cases and a bracket fails 
 correctness mean 0.78 vs 0.72; sendable 0.40 both. Either the drafts really do sound
 alike to this judge or the judge cannot tell; the calibration decides which, and that is
 why nothing acts on the number yet.
+
+## 2026-10-24, step 5: Opus 5.5 at effort high against Sonnet 5.5 at medium
+
+The last drafter comparison (Haiku vs Sonnet) ran when context was the ceiling. This one
+runs with the seeded profile, the user facts and the voice dimension, and prices every
+call (`src/relay/usage.py`; the replay report now carries a cost block, split drafter vs
+judges). Same 25 backfill cases plus the two live inbox decisions, Haiku rubric-v2.
+
+| | Sonnet 5.5, medium | Opus 5.5, high |
+|---|---|---|
+| similarity mean / median (25) | 0.36 / 0.40 | 0.36 / 0.38 |
+| asked | 14 | 12 |
+| revised by the self-check | 14 | 15 |
+| sendable | 0.40 | 0.44 |
+| correctness mean (4 dims) | 0.74 | 0.78 |
+| voice_match mean (uncalibrated) | 3.24 | 3.44 |
+| prose ok | 0.36 | 0.36 |
+| improved / regressed | 6 / 6 | 7 / 9 |
+| live inbox (2 cases) similarity | 0.62 | 0.38 |
+| drafter calls per case | 1.56 | 1.60 |
+| cost per case, drafter + self-check + judges | $0.046 | $0.107 |
+
+Reading: every difference is inside the plus-or-minus-two-case noise measured yesterday,
+and the one number that leans Opus (voice 3.44 vs 3.24) comes from a judge that has not
+been calibrated against the user. On the two live cases Opus did worse. At 2.3x the cost
+per draft there is no evidence yet that the stronger drafter buys anything this harness
+can see. Decision: Sonnet 5.5 at medium stays the live drafter. Revisit once the voice
+judge is trusted and the case set is larger; the comparison itself is now one command.
+
+Cost of a live draft today, for the record: roughly 5 cents all in (one or two Sonnet
+calls plus five Haiku calls for the rubric, judge, facts and revision checks).
