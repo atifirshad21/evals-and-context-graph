@@ -440,3 +440,48 @@ fact within the same loop cycle.
 Also today: `relay gmail prune --apply --vacuum full` removed 6,763 promotional and
 second-account messages and 6,544 empty threads; database 277 MB to 72 MB, every draft,
 decision and outcome intact.
+
+## 2026-10-24, step 4: ask first, draft second
+
+Until now a draft with open questions went to Gmail full of brackets and the questions
+rode along on the card. Now, when the drafter has questions, the Gmail draft is held
+(`gmail_drafts` action `held`, migration 0015), the Agent Inbox card leads with
+"Questions first: answer these and the draft is written to Gmail", and the draft is
+written only when a redraft after the answers has no questions left, when the user
+accepts or edits the held draft anyway, or at the round limit with the placeholders
+still in. `RELAY_ASK_FIRST=off` restores the old flow; every draft records its mode in
+the trajectory and `relay evals summary` reports live accept rates per mode, so the two
+can be compared on real decisions. Cards answered by hand in Gmail cannot be matched to a
+held draft, so those stay open until used. Nothing to measure yet: the comparison needs
+live decisions under both modes.
+
+Also found today: the similar-mail search behind every draft vectorised every stored
+body per call, 15 s each and three per draft, which is what was dropping the pooler
+connections in the loop and the replays. Gathering the candidate rows first cut a gather
+from 30-45 s to under 4 s.
+
+## 2026-10-24, step 3: a voice dimension, gated behind calibration
+
+The rubric scored only correctness (questions, claims, commitments, length), so no replay
+could see what the seeded profile is for. rubric-v2 adds two judgments made against the
+user's own mail to this counterpart (up to six exemplars plus the relationship section
+of the profile): `voice_match` 1-5 with the specific mismatch named, and `prose_ok` with
+the issues listed (a bracket left in, hedging such as "I wanted to", filler, two ideas in
+one sentence, generic nouns). Six dimensions now; `score` is 1 - failed/6, and
+`correctness_score` keeps the old four-dimension number so earlier runs stay comparable.
+A deterministic prose pre-check (brackets, four hedging phrases, sentences over 40 words)
+runs in the self-check regardless of the model.
+
+The judge's voice and prose findings drive revisions and style learning only once
+`relay evals calibrate` passes: `relay evals rate` shows the user recent drafts one at a
+time for a 1-5 "does this read like you wrote it", and calibration compares the judge's
+`voice_match` to those ratings (needs n >= 15, within-one agreement >= 0.7, Spearman
+>= 0.4, against the current rubric prompt version). Until then voice is reported, not
+enforced. Rating is the user's next action.
+
+First live reading, same 25 backfill cases, draft-v7 + seeded profile + facts, Haiku
+judge: mean `voice_match` 3.24 for the stored v1 drafts and 3.24 for the candidate;
+prose ok 0.44 vs 0.36 (the candidate asks in 14 of 25 cases and a bracket fails prose);
+correctness mean 0.78 vs 0.72; sendable 0.40 both. Either the drafts really do sound
+alike to this judge or the judge cannot tell; the calibration decides which, and that is
+why nothing acts on the number yet.
