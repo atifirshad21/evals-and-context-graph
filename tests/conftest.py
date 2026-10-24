@@ -98,3 +98,9 @@ def no_real_intent_model(monkeypatch):
             return preferences.IntentVerdict(intent="answer", reason="test default")
 
     monkeypatch.setattr(preferences, "default_intent_model", lambda: _AlwaysAnswer())
+
+
+@pytest.fixture(autouse=True)
+def no_voice_trust_override(monkeypatch):
+    """A RELAY_VOICE_TRUST left in the shell must not decide what a test sees."""
+    monkeypatch.delenv("RELAY_VOICE_TRUST", raising=False)

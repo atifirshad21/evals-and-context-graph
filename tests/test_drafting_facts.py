@@ -690,7 +690,9 @@ def test_cli_add_list_forget(cli_db):
 
     gone = facts_cli("forget", "notice_period", "--email", ME)
     assert gone.exit_code == 1 and "no current fact" in gone.output
-    assert "availability_next_week" in facts_cli("list", "--email", "nobody@example.test").output  # facts span mailboxes
+    assert (
+        "availability_next_week" in facts_cli("list", "--email", "nobody@example.test").output
+    )  # facts span mailboxes
 
 
 def test_cli_add_validates(cli_db):

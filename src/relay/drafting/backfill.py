@@ -331,6 +331,7 @@ def backfill_drafts(
                 band=band_for(conn, bundle) if rubric_model is not None else None,
                 trigger_text=trigger_text(bundle, "reply"),
                 profile_md=profile_for(bundle),
+                conn=conn,
             )
             score = similarity(out.body, final_body)
             label = "accept" if score >= ACCEPT_THRESHOLD else "edit"

@@ -559,7 +559,10 @@ def test_rubric_judges_baseline_and_candidate_with_the_same_context(conn, me):
     report = run(conn, fixed(FINAL), rubric=rubric)
 
     (case,) = report.cases
-    assert case.baseline_rubric["sendable"] is False and case.baseline_rubric["score"] == 0.5
+    assert case.baseline_rubric["sendable"] is False and case.baseline_rubric[
+        "score"
+    ] == pytest.approx(4 / 6)
+    assert case.baseline_rubric["correctness_score"] == 0.5
     assert case.baseline_rubric["failed"] == ["questions", "claims"]
     assert case.candidate_rubric["sendable"] is True and case.candidate_rubric["score"] == 1.0
     assert len(rubric.calls) == 2
@@ -572,7 +575,8 @@ def test_rubric_judges_baseline_and_candidate_with_the_same_context(conn, me):
     assert strip(base) == strip(cand)  # same trigger, band and bundle
 
     assert report.baseline_sendable_rate == 0.0 and report.candidate_sendable_rate == 1.0
-    assert report.baseline_rubric_mean == 0.5 and report.candidate_rubric_mean == 1.0
+    assert report.baseline_rubric_mean == pytest.approx(4 / 6)
+    assert report.baseline_correctness_mean == 0.5 and report.candidate_rubric_mean == 1.0
     shifts = report.rubric_shifts
     assert shifts["questions"] == {
         "baseline_failed": 1, "candidate_failed": 0, "fixed": 1, "broke": 0,
@@ -641,7 +645,10 @@ def test_rubric_numbers_reach_the_json_report(conn, me, tmp_path):
     data = json.loads(report.write_json(tmp_path / "r.json").read_text())
     summary = data["summary"]
     assert summary["baseline_sendable_rate"] == 0.0 and summary["candidate_sendable_rate"] == 1.0
-    assert summary["baseline_rubric_mean"] == 0.5 and summary["candidate_rubric_mean"] == 1.0
+    assert (
+        summary["baseline_rubric_mean"] == pytest.approx(4 / 6)
+        and summary["candidate_rubric_mean"] == 1.0
+    )
     assert summary["rubric_shifts"]["claims"]["fixed"] == 1
     case = data["cases"][0]
     assert case["baseline_rubric"]["unsupported_claims"] == ["a room"]
@@ -821,7 +828,10 @@ def test_cli_replay_records_rubric_numbers_in_eval_runs(fresh_db, cli_env, monke
     assert "sendable rate" in result.output
     (metrics,) = conn.execute("select metrics from eval_runs where name = 'draft-v9'").fetchone()
     assert metrics["baseline_sendable_rate"] == 0.0 and metrics["candidate_sendable_rate"] == 1.0
-    assert metrics["baseline_rubric_mean"] == 0.5 and metrics["candidate_rubric_mean"] == 1.0
+    assert (
+        metrics["baseline_rubric_mean"] == pytest.approx(4 / 6)
+        and metrics["candidate_rubric_mean"] == 1.0
+    )
     assert metrics["n"] == 1  # the old metrics are still recorded
 
 
@@ -829,3 +839,62 @@ def test_cli_replay_no_rubric_passes_no_model(cli_env):
     result = runner.invoke(cli.app, ["replay", "--prompt-version", "p", "--no-rubric"])
     assert result.exit_code == 0, result.output
     assert cli_env[0]["rubric_model"] is None
+
+
+# --- voice and prose ---------------------------------------------------------------------
+
+OFF_VOICE = rubric_verdict(
+    voice_match=2, voice_mismatch="far too formal", prose_ok=False, prose_issues=["filler"]
+)
+
+
+def test_report_carries_voice_means_prose_rates_and_the_correctness_mean(conn, me, tmp_path):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    rubric = by_draft({"Hi Alice, sure.": OFF_VOICE}, default=rubric_verdict(voice_match=4))
+    report = run(conn, fixed(FINAL), rubric=rubric)
+
+    assert report.baseline_voice_mean == 2 and report.candidate_voice_mean == 4
+    assert report.baseline_prose_ok_rate == 0.0 and report.candidate_prose_ok_rate == 1.0
+    assert report.baseline_rubric_mean == pytest.approx(4 / 6)  # voice and prose failed
+    assert report.baseline_correctness_mean == 1.0 and report.candidate_correctness_mean == 1.0
+    shifts = report.rubric_shifts
+    assert shifts["voice"] == {"baseline_failed": 1, "candidate_failed": 0, "fixed": 1, "broke": 0}
+    assert shifts["prose"]["fixed"] == 1 and shifts["questions"]["fixed"] == 0
+
+    metrics = report.rubric_metrics()
+    assert metrics["baseline_voice_mean"] == 2 and metrics["candidate_voice_mean"] == 4
+    assert metrics["candidate_prose_ok_rate"] == 1.0 and metrics["baseline_correctness_mean"] == 1.0
+    text = report.as_text()
+    assert "voice (1-5 against your own mail" in text
+    assert "mean voice_match" in text and "prose ok rate" in text
+    assert "voice " in text.split("failures by dimension", 1)[1]
+    data = json.loads(report.write_json(tmp_path / "r.json").read_text())
+    assert data["summary"]["candidate_voice_mean"] == 4
+    assert data["cases"][0]["baseline_rubric"]["voice_match"] == 2
+
+
+def test_voice_means_are_none_without_a_rubric_or_for_old_records(conn, me):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+    report = run(conn, fixed(FINAL))
+    assert report.candidate_voice_mean is None and report.baseline_prose_ok_rate is None
+    assert "mean voice_match" not in report.as_text()
+    old = {"score": 0.75, "sendable": True, "failed": ["length"]}  # a rubric-v1 record
+    report.cases[0].candidate_rubric = old
+    assert report.candidate_voice_mean is None and report.candidate_prose_ok_rate is None
+    assert report.candidate_correctness_mean == 0.75
+
+
+def test_replay_voice_failures_drive_a_revision_only_when_voice_is_trusted(conn, me, monkeypatch):
+    backfill_case(conn, me, draft_body="Hi Alice, sure.")
+
+    def draft_for(payload):
+        return FINAL if "<revise>" in payload.user else "Thursday works."
+
+    rubric = by_draft({"Thursday works.": OFF_VOICE})
+    report = run(conn, ScriptedDraft(draft_for), rubric=rubric)
+    assert report.revised == 0  # no calibration, no trust
+    assert report.candidate_voice_mean == 2  # but replay always reports it
+
+    monkeypatch.setenv("RELAY_VOICE_TRUST", "on")
+    report = run(conn, ScriptedDraft(draft_for), rubric=by_draft({"Thursday works.": OFF_VOICE}))
+    assert report.revised == 1 and report.cases[0].candidate_body == FINAL

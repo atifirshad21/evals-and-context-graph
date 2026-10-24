@@ -297,6 +297,7 @@ def build_graph(
             band=band_for(conn, bundle) if rubric_model is not None else None,
             trigger_text=trigger_text(bundle, state["kind"]),
             profile_md=profile_for(bundle),
+            conn=conn,
         )
         return {
             "draft": out.model_dump(),

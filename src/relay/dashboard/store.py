@@ -8,7 +8,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-KINDS = ("triage_eval", "replay")
+KINDS = ("triage_eval", "replay", "calibration")
 
 
 def insert_eval_run(

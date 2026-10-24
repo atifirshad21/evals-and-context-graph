@@ -45,6 +45,7 @@ MIN_RULE_WORDS = 3
 MAX_RULE_CHARS = 200
 REPLAY_LIMIT = 20
 MAX_SIMILARITY_DROP = 0.02
+MAX_VOICE_DROP = 0.3  # mean voice_match (1-5); applied whenever both replays carry it
 EPS = 1e-9
 
 SYSTEM_PROMPT = """\
@@ -314,6 +315,7 @@ def replay_metrics(report: ReplayReport) -> dict[str, Any]:
         "errors": len(report.errors),
         "similarity_mean": report.candidate_mean,
         "rubric_mean": report.candidate_rubric_mean,
+        "voice_mean": report.candidate_voice_mean,
         "sendable_rate": report.candidate_sendable_rate,
         "unsendable": sum(
             1
@@ -342,6 +344,9 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> str | None:
             return f"rubric mean score fell from {b_rub:.3f} to {a_rub:.3f}"
         if after["unsendable"] > before["unsendable"]:
             return f"unsendable drafts rose from {before['unsendable']} to {after['unsendable']}"
+    b_voice, a_voice = before.get("voice_mean"), after.get("voice_mean")
+    if b_voice is not None and a_voice is not None and b_voice - a_voice > MAX_VOICE_DROP + EPS:
+        return f"voice mean fell from {b_voice:.2f} to {a_voice:.2f} (limit {MAX_VOICE_DROP})"
     return None
 
 
@@ -386,9 +391,10 @@ class LearnReport:
                 ("cases", "n"),
                 ("similarity mean", "similarity_mean"),
                 ("rubric mean", "rubric_mean"),
+                ("voice mean", "voice_mean"),
                 ("unsendable", "unsendable"),
             ):
-                b, a = self.before[key], self.after[key]
+                b, a = self.before.get(key), self.after.get(key)
                 fmt = (lambda v: str(v)) if key in ("n", "unsendable") else num
                 lines.append(f"  {label:<22} {fmt(b):>8} {fmt(a):>9}")
         lines.append("")

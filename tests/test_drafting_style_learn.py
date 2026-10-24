@@ -62,8 +62,12 @@ def seed_edits(conn, me, n=5, judge=STYLE):
     ]  # fmt: skip
 
 
-def case_result(sim: float, score: float | None, sendable: bool = True) -> CaseResult:
+def case_result(
+    sim: float, score: float | None, sendable: bool = True, voice: int | None = None
+) -> CaseResult:
     rubric = None if score is None else {"score": score, "sendable": sendable, "failed": []}
+    if rubric is not None and voice is not None:
+        rubric["voice_match"] = voice
     return CaseResult(
         decision_id=None, draft_id=None, thread_id=None, subject=None, label="edit",  # type: ignore[arg-type]
         source="backfill", baseline_similarity=0.5, candidate_similarity=sim,
@@ -73,8 +77,8 @@ def case_result(sim: float, score: float | None, sendable: bool = True) -> CaseR
     )  # fmt: skip
 
 
-def report_of(sim, score=0.8, unsendable=0, n=4) -> ReplayReport:
-    cases = [case_result(sim, score, sendable=i >= unsendable) for i in range(n)]
+def report_of(sim, score=0.8, unsendable=0, n=4, voice=None) -> ReplayReport:
+    cases = [case_result(sim, score, sendable=i >= unsendable, voice=voice) for i in range(n)]
     return ReplayReport(candidate=sl.Candidate(prompt_version="x"), cases=cases)
 
 
@@ -235,6 +239,25 @@ def test_a_proposal_that_makes_drafts_worse_is_rejected(conn, me, after, reason)
     assert report.status == "rejected" and reason in report.reason
     assert report.stored_version is None and latest_style_profile(conn, ME) is None
     assert report.before and report.after and "rejected:" in report.as_text()
+
+
+def test_a_voice_drop_beyond_the_limit_is_rejected(conn, me):
+    report, *_ = learned(conn, me, report_of(0.50, voice=4), report_of(0.50, voice=3))
+    assert report.status == "rejected" and "voice mean fell from 4.00 to 3.00" in report.reason
+    assert latest_style_profile(conn, ME) is None
+
+
+def test_a_small_voice_drop_or_missing_voice_is_not_a_reason_to_reject(conn, me):
+    report, *_ = learned(conn, me, report_of(0.50, voice=4.0), report_of(0.50, voice=3.8))
+    assert report.status == "stored"
+    assert report.after["voice_mean"] == pytest.approx(3.8)
+    assert "voice mean" in report.as_text()
+    assert sl.compare(report_of_metrics(voice=4), report_of_metrics(voice=None)) is None
+    assert sl.compare(report_of_metrics(voice=3), report_of_metrics(voice=4.5)) is None
+
+
+def report_of_metrics(voice):
+    return sl.replay_metrics(report_of(0.5, voice=voice))
 
 
 def test_a_small_similarity_drop_within_the_limit_is_kept(conn, me):

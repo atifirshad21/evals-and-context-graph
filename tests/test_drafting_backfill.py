@@ -398,9 +398,10 @@ def test_rubric_verdict_is_stored_in_the_draft_trajectory(conn, world):
     ).fetchone()
     stored = traj["rubric"]
     assert stored["unsupported_commitments"] == ["Thursday 3pm"]
-    assert stored["failed"] == ["commitments"] and stored["score"] == 0.75
+    assert stored["failed"] == ["commitments"] and stored["score"] == pytest.approx(5 / 6)
+    assert stored["correctness_score"] == 0.75 and stored["voice_match"] == 5
     assert stored["sendable"] is True and stored["model"] == "stub-rubric"
-    assert stored["prompt_version"] == "rubric-v1" and stored["band"] is None
+    assert stored["prompt_version"] == "rubric-v2" and stored["band"] is None
     assert traj["backfill"] is True and traj["messages_read"]  # the rest is untouched
     # the flagged commitment triggers one revision; the stored rubric is rubric_after
     assert len(rubric.calls) == 2 and report.revised == 1
@@ -430,10 +431,12 @@ def test_rubric_rates_and_dimension_counts_in_the_report(conn, world):
 
     assert report.processed == 2 and report.revised == 1
     assert report.sendable_rate == 0.5
-    assert report.mean_rubric_score == pytest.approx((1.0 + 0.25) / 2)
-    assert report.rubric_failures == {"questions": 1, "claims": 1, "commitments": 0, "length": 1}
+    assert report.mean_rubric_score == pytest.approx((1.0 + 0.5) / 2)
+    assert report.rubric_failures == {
+        "questions": 1, "claims": 1, "commitments": 0, "length": 1, "voice": 0, "prose": 0,
+    }  # fmt: skip
     text = report.as_text()
-    assert "sendable 0.50, mean score 0.62" in text or "sendable 0.50, mean score 0.63" in text
+    assert "sendable 0.50, mean score 0.75" in text
     assert "questions 1, claims 1, commitments 0, length 1" in text
     assert "similarity mean" in text  # the difflib numbers are still there
 

@@ -214,7 +214,7 @@ def test_record_serialises_without_the_verdict_object(world):
     assert "verdict_after" not in data
     assert set(data) == {
         "prompt_version", "violations_before", "revised", "violations_after",
-        "rubric_before", "rubric_after", "rubric_error", "revision_error",
+        "rubric_before", "rubric_after", "rubric_error", "revision_error", "voice_gate",
     }  # fmt: skip
     assert record.verdict_after is not None and record.verdict_after.sendable
 
@@ -356,3 +356,87 @@ def test_an_empty_body_triggers_a_revision(world):
     assert record.revised and final.body == CLEAN
     assert record.violations_before[0] == EMPTY_BODY
     assert record.violations_after == []
+
+
+# --- prose and voice ---------------------------------------------------------------------
+
+HEDGED = "Hi Alice,\n\nJust checking in on Thursday at 3pm. It works for me.\n\nPat"
+PLACEHOLDER = "Hi Alice,\n\nI can do [your availability].\n\nPat"
+VOICE_OFF = rubric_verdict(voice_match=2, voice_mismatch="far too formal for a friend")
+
+
+def test_a_deterministic_prose_violation_triggers_a_revision(world):
+    draft = StubDraftModel([draft_output(CLEAN)])
+    long_sentence = "Hi Alice,\n\n" + " ".join(["word"] * 45) + ".\n\nPat"
+    final, record = run(world, draft, draft_output(long_sentence))
+    assert final.body == CLEAN and record.revised is True
+    (line,) = record.violations_before
+    assert line.startswith("prose: sentence of 45 words")
+    assert "prose: sentence" in draft.calls[0].user  # the revision prompt lists it
+
+
+def test_a_hedging_phrase_the_profile_already_bans_is_listed_once(world):
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output(HEDGED))
+    assert record.violations_before == [
+        'filler phrase the style profile forbids: "just checking in"'
+    ]
+
+
+def test_hedging_the_profile_does_not_ban_is_a_prose_violation(world):
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output("Hi Alice,\n\nI wanted to confirm Thursday.\n\nPat"))
+    assert record.violations_before == ['prose: hedging phrase: "i wanted to"']
+
+
+def test_a_placeholder_with_a_question_is_left_for_the_user(world):
+    draft = StubDraftModel()
+    asked = draft_output(PLACEHOLDER, questions=["When are you free?"])
+    final, record = run(world, draft, asked)
+    assert final is asked and record.violations_before == [] and draft.calls == []
+    # without a question the placeholder is a violation
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output(PLACEHOLDER))
+    assert record.violations_before == ["prose: placeholder left in the body: [your availability]"]
+
+
+def test_rubric_voice_drives_a_revision_only_when_trusted(world):
+    off_voice = StubRubric(lambda _p: VOICE_OFF)
+    draft = StubDraftModel()
+    final, record = run(world, draft, draft_output(CLEAN), off_voice)
+    assert draft.calls == [] and record.revised is False and record.voice_gate is False
+    assert record.rubric_before["voice_match"] == 2  # still recorded
+
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output(CLEAN), StubRubric(lambda _p: VOICE_OFF),
+                    voice_trusted=True)  # fmt: skip
+    assert record.voice_gate is True and record.revised is True
+    assert record.violations_before == ["voice: far too formal for a friend"]
+    assert "voice: far too formal for a friend" in draft.calls[0].user
+
+
+def test_rubric_prose_issues_drive_a_revision_only_when_trusted(world):
+    wordy = rubric_verdict(prose_ok=False, prose_issues=["vague filler: 'as discussed'"])
+    draft = StubDraftModel()
+    _, record = run(world, draft, draft_output(CLEAN), StubRubric(lambda _p: wordy))
+    assert record.violations_before == [] and draft.calls == []
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output(CLEAN), StubRubric(lambda _p: wordy),
+                    voice_trusted=True)  # fmt: skip
+    assert record.violations_before == ["prose: vague filler: 'as discussed'"]
+
+
+def test_voice_trust_is_looked_up_once_through_the_connection(world, conn, monkeypatch):
+    monkeypatch.delenv("RELAY_VOICE_TRUST", raising=False)
+    rubric = StubRubric(lambda _p: VOICE_OFF)
+    _, record = run(world, StubDraftModel(), draft_output(CLEAN), rubric, conn=conn)
+    assert record.voice_gate is False  # no calibration yet
+    monkeypatch.setenv("RELAY_VOICE_TRUST", "on")
+    draft = StubDraftModel([draft_output(CLEAN)])
+    _, record = run(world, draft, draft_output(CLEAN), StubRubric(lambda _p: VOICE_OFF),
+                    conn=conn)  # fmt: skip
+    assert record.voice_gate is True and record.revised is True
+    # an explicit flag wins over the lookup
+    _, record = run(world, StubDraftModel(), draft_output(CLEAN), StubRubric(lambda _p: VOICE_OFF),
+                    conn=conn, voice_trusted=False)  # fmt: skip
+    assert record.voice_gate is False and record.revised is False

@@ -4,7 +4,10 @@ Two live drafts wrote a sentence and then said in their own rationale that it wa
 ("I've been working on a project", "Hope things are going well"). The prompt now makes the
 model think first (`DraftOutput.checks`), and this module is the safety net behind it:
 deterministic checks for filler phrases and for user claims the model itself marked as
-unsourced, plus the rubric judge's unsupported claims and commitments. If anything is
+unsourced, deterministic prose checks (placeholders, hedging, over-long sentences), plus
+the rubric judge's unsupported claims and commitments. The judge's voice and prose findings
+count only once the voice score has been calibrated against the user's own ratings
+(`evals.ratings.voice_trusted`). If anything is
 found the same draft model gets one revision call with the violations listed, and the
 checks run again on the result.
 
@@ -22,15 +25,19 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import psycopg
+
 from relay.drafting.context import ContextBundle
 from relay.drafting.model import DraftModelError
 from relay.drafting.prompts import DraftOutput, DraftPayload, normalize_output
 from relay.drafting.rubric import (
+    VOICE_FAIL_AT,
     Band,
     RubricError,
     RubricModel,
     RubricVerdict,
     judge_draft,
+    prose_violations,
     rubric_record,
 )
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
@@ -157,13 +164,26 @@ def describe_violations(
     fillers: list[str],
     claims: list[str],
     verdict: RubricVerdict | None,
+    *,
+    prose: list[str] | None = None,
+    voice_gate: bool = False,
 ) -> list[str]:
-    """One line per violation, in the form the revision prompt lists them."""
+    """One line per violation, in the form the revision prompt lists them.
+
+    `prose` are the deterministic prose findings. The judge's voice and prose findings are
+    listed only with `voice_gate` (the voice score is calibrated)."""
     lines = [f'filler phrase the style profile forbids: "{p}"' for p in fillers]
     lines += [f'claim about the user with no source in the context: "{c}"' for c in claims]
+    lines += [f"prose: {v}" for v in prose or []]
     if verdict is not None:
         lines += [f"unsupported claim: {c}" for c in verdict.unsupported_claims]
         lines += [f"unsupported commitment: {c}" for c in verdict.unsupported_commitments]
+        if voice_gate:
+            if verdict.voice_match <= VOICE_FAIL_AT:
+                mismatch = verdict.voice_mismatch.strip() or "does not read like the user"
+                lines.append(f"voice: {mismatch}")
+            if not verdict.prose_ok:
+                lines += [f"prose: {issue}" for issue in verdict.prose_issues]
     return lines
 
 
@@ -179,6 +199,8 @@ class SelfCheckRecord:
     rubric_after: dict[str, Any] | None = None
     rubric_error: str | None = None
     revision_error: str | None = None
+    # the judge's voice and prose findings were allowed to drive revisions (calibrated)
+    voice_gate: bool = False
     # the final verdict as an object, for callers that tally it (not stored)
     verdict_after: RubricVerdict | None = None
 
@@ -204,6 +226,7 @@ def _check(
     band: Band | None,
     trigger: str,
     profile_md: str,
+    voice_gate: bool = False,
 ) -> _Check:
     verdict, record, error = None, None, None
     if rubric_model is not None:
@@ -219,8 +242,18 @@ def _check(
         except RubricError as exc:
             log.warning("self-check: rubric error on thread %s: %s", bundle.thread_id, exc)
             error = str(exc)
+    fillers = filler_violations(output.body, profile_md)
+    prose = [
+        v
+        for v in prose_violations(output.body)
+        # a placeholder with a question beside it is the sanctioned way to ask for a fact
+        # only the user has; a revision cannot fill it in
+        if not (v.startswith("placeholder") and output.questions)
+        # already listed as a filler phrase
+        and not any(f in v for f in fillers)
+    ]
     violations = describe_violations(
-        filler_violations(output.body, profile_md), unresolved_claims(output), verdict
+        fillers, unresolved_claims(output), verdict, prose=prose, voice_gate=voice_gate
     )
     if not output.body.strip():
         # An empty body is a silent failure, not a "no reply needed" signal: the schema has
@@ -255,21 +288,33 @@ def check_and_revise(
     trigger_text: str,
     profile_md: str,
     max_revisions: int = 1,
+    voice_trusted: bool | None = None,
+    conn: psycopg.Connection | None = None,
 ) -> tuple[DraftOutput, SelfCheckRecord]:
     """Check `output`; when it has violations, ask `draft_model` to revise it (at most
     `max_revisions` times) and check the result again.
 
-    Violations: filler phrases, user claims the model left unsourced but still wrote, and
-    (with a rubric) the judge's unsupported claims and commitments. A rubric error is
+    Violations: filler phrases, deterministic prose findings, user claims the model left
+    unsourced but still wrote, and (with a rubric) the judge's unsupported claims and
+    commitments. With `voice_trusted` the judge's voice and prose findings count too;
+    None looks the calibration up once through `conn`, and without a `conn` is False.
+    A rubric error is
     recorded and the deterministic checks carry on. A model error during a revision keeps
     the draft that was already there and is recorded in `revision_error`.
     """
+    if voice_trusted is None:
+        voice_trusted = False
+        if conn is not None:
+            from relay.evals.ratings import voice_trusted as lookup  # evals imports drafting
+
+            voice_trusted = lookup(conn)
     kwargs: dict[str, Any] = {
         "rubric_model": rubric_model,
         "bundle": bundle,
         "band": band,
         "trigger": trigger_text,
         "profile_md": profile_md,
+        "voice_gate": voice_trusted,
     }
     first = _check(output, **kwargs)
     record = SelfCheckRecord(
@@ -279,6 +324,7 @@ def check_and_revise(
         rubric_before=first.rubric,
         rubric_after=first.rubric,
         rubric_error=first.rubric_error,
+        voice_gate=voice_trusted,
         verdict_after=first.verdict,
     )
     current, state = output, first

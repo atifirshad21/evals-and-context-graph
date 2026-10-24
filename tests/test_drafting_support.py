@@ -85,6 +85,8 @@ def rubric_verdict(**kw) -> RubricVerdict:
         "length_ok": True,
         "sendable": True,
         "reason": "Fine to send.",
+        "voice_match": 5,
+        "prose_ok": True,
     }
     return RubricVerdict(**{**base, **kw})
 

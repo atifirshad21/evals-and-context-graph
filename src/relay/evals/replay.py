@@ -223,6 +223,42 @@ class ReplayReport:
     def _rubric_mean(self, side: str) -> float | None:
         return self._mean([r["score"] for r in self._rubrics(side)])
 
+    def _correctness_mean(self, side: str) -> float | None:
+        # records from before rubric-v2 have only `score`, which was the correctness score
+        return self._mean([r.get("correctness_score", r["score"]) for r in self._rubrics(side)])
+
+    def _voice_mean(self, side: str) -> float | None:
+        return self._mean([r["voice_match"] for r in self._rubrics(side) if "voice_match" in r])
+
+    def _prose_ok_rate(self, side: str) -> float | None:
+        flags = [r["prose_ok"] for r in self._rubrics(side) if "prose_ok" in r]
+        return sum(1 for f in flags if f) / len(flags) if flags else None
+
+    @property
+    def baseline_correctness_mean(self) -> float | None:
+        return self._correctness_mean("baseline")
+
+    @property
+    def candidate_correctness_mean(self) -> float | None:
+        return self._correctness_mean("candidate")
+
+    @property
+    def baseline_voice_mean(self) -> float | None:
+        """Mean 1-5 voice_match the rubric gave the stored drafts."""
+        return self._voice_mean("baseline")
+
+    @property
+    def candidate_voice_mean(self) -> float | None:
+        return self._voice_mean("candidate")
+
+    @property
+    def baseline_prose_ok_rate(self) -> float | None:
+        return self._prose_ok_rate("baseline")
+
+    @property
+    def candidate_prose_ok_rate(self) -> float | None:
+        return self._prose_ok_rate("candidate")
+
     @property
     def baseline_sendable_rate(self) -> float | None:
         return self._sendable_rate("baseline")
@@ -271,6 +307,12 @@ class ReplayReport:
             "candidate_sendable_rate": self.candidate_sendable_rate,
             "baseline_rubric_mean": self.baseline_rubric_mean,
             "candidate_rubric_mean": self.candidate_rubric_mean,
+            "baseline_correctness_mean": self.baseline_correctness_mean,
+            "candidate_correctness_mean": self.candidate_correctness_mean,
+            "baseline_voice_mean": self.baseline_voice_mean,
+            "candidate_voice_mean": self.candidate_voice_mean,
+            "baseline_prose_ok_rate": self.baseline_prose_ok_rate,
+            "candidate_prose_ok_rate": self.candidate_prose_ok_rate,
         }
 
     @property
@@ -411,8 +453,16 @@ class ReplayReport:
             "rubric (judged on its own terms)  baseline  candidate",
             f"  sendable rate                  {num(self.baseline_sendable_rate):>8}  "
             f"{num(self.candidate_sendable_rate):>9}",
-            f"  mean score                     {num(self.baseline_rubric_mean):>8}  "
+            f"  mean score (6 dimensions)      {num(self.baseline_rubric_mean):>8}  "
             f"{num(self.candidate_rubric_mean):>9}",
+            f"  mean correctness score (4)     {num(self.baseline_correctness_mean):>8}  "
+            f"{num(self.candidate_correctness_mean):>9}",
+            "",
+            "voice (1-5 against your own mail; not trusted until `relay evals calibrate` passes)",
+            f"  mean voice_match               {num(self.baseline_voice_mean):>8}  "
+            f"{num(self.candidate_voice_mean):>9}",
+            f"  prose ok rate                  {num(self.baseline_prose_ok_rate):>8}  "
+            f"{num(self.candidate_prose_ok_rate):>9}",
         ]
         shifts = self.rubric_shifts
         if shifts:
@@ -624,6 +674,7 @@ def replay(
                 band=band,
                 trigger_text=trigger,
                 profile_md=profile_for(bundle),
+                conn=conn,
             )
             score = similarity(out.body, final_body)
             category, missing = None, []

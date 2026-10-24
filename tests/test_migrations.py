@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "person_memory",
     "style_profiles",
     "user_facts",
+    "draft_ratings",
     "schema_migrations",
 }
 

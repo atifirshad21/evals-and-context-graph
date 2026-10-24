@@ -195,3 +195,94 @@ def replay_cmd(
     typer.echo(report.as_text())
     if out is not None:
         typer.echo(f"report written to {report.write_json(out)}")
+
+
+# --- voice ratings and calibration --------------------------------------------------------
+
+RATE_PROMPT = "Does this read like you wrote it? 1-5 (s to skip, q to quit)"
+TRUSTED_LINE = "voice dimension TRUSTED"
+NOT_TRUSTED_LINE = "voice dimension NOT trusted (needs n>=15, within-one>=0.7, spearman>=0.4)"
+
+
+def _ask_rating() -> str:
+    """One of '1'..'5', 's' or 'q'; asks again on anything else."""
+    while True:
+        answer = typer.prompt(RATE_PROMPT).strip().lower()
+        if answer in ("1", "2", "3", "4", "5", "s", "q"):
+            return answer
+        typer.echo("Please answer 1, 2, 3, 4, 5, s or q.")
+
+
+@app.command("rate")
+def rate_cmd(
+    email: str = typer.Option(..., "--email", help="The account whose drafts to rate."),
+    n: int = typer.Option(20, "--n", min=1, help="Most drafts to show."),
+    include_backfill: bool = typer.Option(
+        False,
+        "--include-backfill",
+        help="Also show backfill drafts (the agent redrafting mail you already answered) "
+        "after the live ones.",
+    ),
+) -> None:
+    """Rate how much drafts read like you wrote them, 1 to 5 (stored as you go).
+
+    Live inbox drafts come first, newest first. Your ratings are what the rubric judge's
+    voice score is checked against (`relay evals calibrate`).
+    """
+    from relay.evals import ratings
+
+    with db.connect() as conn:
+        todo = ratings.unrated_drafts(conn, email, n, include_backfill=include_backfill)
+        if not todo:
+            typer.echo("No unrated drafts.")
+            return
+        saved = 0
+        for k, item in enumerate(todo, 1):
+            typer.echo(f"\n=== {k} of {len(todo)} ({item.source}) ===")
+            typer.echo(f"Subject: {item.subject or '(no subject)'}")
+            typer.echo(f"Counterpart: {item.counterpart or 'unknown'}")
+            typer.echo(f"\n--- their message ---\n{item.trigger or '(empty)'}")
+            typer.echo(f"\n--- the draft ---\n{item.draft_body}")
+            if item.final_body is not None:
+                typer.echo(f"\n--- what you actually sent ---\n{item.final_body}")
+            typer.echo("")
+            answer = _ask_rating()
+            if answer == "q":
+                break
+            if answer == "s":
+                continue
+            note = typer.prompt("Note (optional, Enter for none)", default="", show_default=False)
+            ratings.insert_rating(conn, item.draft_id, int(answer), note)
+            saved += 1
+    typer.echo(f"\nSaved {saved} rating{'' if saved == 1 else 's'}.")
+
+
+@app.command("ratings")
+def ratings_cmd(email: str | None = EmailOption) -> None:
+    """List your draft ratings, newest first."""
+    from relay.evals import ratings
+
+    with db.connect() as conn:
+        rows = ratings.list_ratings(conn, email)
+    if not rows:
+        typer.echo("No ratings yet. Run `relay evals rate --email YOU`.")
+        return
+    for r in rows:
+        when = r["created_at"].strftime("%Y-%m-%d") if r["created_at"] else "?"
+        note = f"  {r['note']}" if r["note"] else ""
+        typer.echo(f"{when}  {r['rating']}  {r['subject'] or '(no subject)'}{note}")
+    typer.echo(f"{len(rows)} rating{'' if len(rows) == 1 else 's'}")
+
+
+@app.command("calibrate")
+def calibrate_cmd(email: str | None = EmailOption) -> None:
+    """Compare the rubric's voice score with your ratings and store the result.
+
+    Calls the rubric judge (Haiku) once per rated draft, so it costs credits. The voice
+    dimension drives self-check revisions only after this passes.
+    """
+    from relay.evals import ratings
+
+    with db.connect() as conn:
+        report = ratings.calibration(conn, rubric_model=AnthropicRubricModel(), account_email=email)
+    typer.echo(report.as_text())

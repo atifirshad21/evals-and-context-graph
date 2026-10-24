@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from uuid import UUID
 
 import anthropic
 import pytest
@@ -13,13 +14,16 @@ from relay.drafting.model import DraftModelError
 from relay.drafting.rubric import (
     RUBRIC_MODEL,
     RUBRIC_PROMPT_VERSION,
+    SYSTEM_PROMPT,
     AnthropicRubricModel,
     RubricError,
     RubricPayload,
     RubricVerdict,
     band_for,
+    build_payload,
     judge_draft,
     length_band,
+    prose_violations,
     rubric_record,
     trigger_text,
 )
@@ -49,6 +53,8 @@ def test_verdict_parses_and_scores_one_when_clean():
             "length_ok": True,
             "sendable": True,
             "reason": "ok",
+            "voice_match": 5,
+            "prose_ok": True,
         }
     )
     assert v.unanswered_questions == [] and v.failed() == []
@@ -57,9 +63,11 @@ def test_verdict_parses_and_scores_one_when_clean():
 
 def test_score_takes_a_quarter_per_failed_dimension():
     v = rubric_verdict(questions_addressed=False, unanswered_questions=["when?"])
-    assert v.failed() == ["questions"] and v.score() == 0.75
+    assert v.failed() == ["questions"] and v.score() == pytest.approx(5 / 6)
+    assert v.correctness_score() == 0.75
     v = rubric_verdict(unsupported_claims=["price is $5"], unsupported_commitments=["Friday 2pm"])
-    assert v.failed() == ["claims", "commitments"] and v.score() == 0.5
+    assert v.failed() == ["claims", "commitments"] and v.score() == pytest.approx(4 / 6)
+    assert v.correctness_score() == 0.5
     worst = rubric_verdict(
         questions_addressed=False,
         unsupported_claims=["x"],
@@ -68,21 +76,23 @@ def test_score_takes_a_quarter_per_failed_dimension():
         sendable=False,
     )
     assert worst.failed() == ["questions", "claims", "commitments", "length"]
-    assert worst.score() == 0.0
+    assert worst.score() == pytest.approx(2 / 6) and worst.correctness_score() == 0.0
 
 
 def test_sendable_is_reported_separately_from_the_score():
     v = rubric_verdict(length_ok=False, sendable=True)
-    assert v.score() == 0.75 and v.sendable is True
+    assert v.score() == pytest.approx(5 / 6) and v.sendable is True
     clean_but_unsendable = rubric_verdict(sendable=False)
     assert clean_but_unsendable.score() == 1.0 and clean_but_unsendable.sendable is False
 
 
 def test_rubric_record_is_json_ready():
     record = rubric_record(rubric_verdict(length_ok=False), "stub-rubric", (10.0, 40.0))
-    assert record["score"] == 0.75 and record["failed"] == ["length"]
+    assert record["score"] == pytest.approx(5 / 6) and record["failed"] == ["length"]
+    assert record["correctness_score"] == 0.75 and record["voice_match"] == 5
+    assert record["prose_ok"] is True
     assert record["band"] == [10.0, 40.0] and record["model"] == "stub-rubric"
-    assert record["prompt_version"] == RUBRIC_PROMPT_VERSION == "rubric-v1"
+    assert record["prompt_version"] == RUBRIC_PROMPT_VERSION == "rubric-v2"
     assert rubric_record(rubric_verdict(), "m")["band"] is None
 
 
@@ -179,7 +189,7 @@ def test_judge_draft_prompt_carries_trigger_draft_context_and_band(conn):
     )
     assert verdict.sendable
     (payload,) = model.calls
-    assert isinstance(payload, RubricPayload) and payload.prompt_version == "rubric-v1"
+    assert isinstance(payload, RubricPayload) and payload.prompt_version == "rubric-v2"
     user = payload.user
     assert "How about Thursday at 3pm for the sync?" in user  # the inbound being answered
     assert "Thursday at 3pm works for me." in user
@@ -248,3 +258,113 @@ def test_constructing_the_model_builds_no_client(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     model = AnthropicRubricModel()
     assert model._client is None
+
+
+# --- voice and prose (rubric-v2) ----------------------------------------------------------------
+
+
+def test_voice_and_prose_failures_join_the_failed_list_in_dimension_order():
+    v = rubric_verdict(voice_match=2, voice_mismatch="too formal", prose_ok=False,
+                       prose_issues=["hedging"])  # fmt: skip
+    assert v.failed() == ["voice", "prose"]
+    assert v.score() == pytest.approx(4 / 6)
+    assert v.correctness_score() == 1.0  # the old four-dimension score ignores both
+    assert rubric_verdict(voice_match=3).failed() == []  # 3 is plausible but generic
+    both = rubric_verdict(questions_addressed=False, length_ok=False, voice_match=1,
+                          prose_ok=False)  # fmt: skip
+    assert both.failed() == ["questions", "length", "voice", "prose"]
+    assert both.score() == pytest.approx(2 / 6)
+    assert both.correctness_score() == 0.5
+
+
+def test_voice_does_not_change_sendable_and_a_wild_score_is_clamped():
+    v = rubric_verdict(voice_match=1, sendable=True)
+    assert v.sendable is True and v.failed() == ["voice"]
+    assert rubric_verdict(voice_match=9).voice_match == 5
+    assert rubric_verdict(voice_match=0).voice_match == 1
+
+
+def test_rubric_record_carries_both_scores_and_the_voice_fields():
+    v = rubric_verdict(voice_match=2, voice_mismatch="too formal", length_ok=False)
+    record = rubric_record(v, "stub-rubric")
+    assert record["score"] == pytest.approx(4 / 6)
+    assert record["correctness_score"] == 0.75
+    assert record["voice_match"] == 2 and record["prose_ok"] is True
+    assert record["voice_mismatch"] == "too formal"
+    assert record["failed"] == ["length", "voice"]
+
+
+def test_system_prompt_asks_for_the_voice_and_prose_judgments():
+    assert "voice_match" in SYSTEM_PROMPT and "exemplars" in SYSTEM_PROMPT
+    assert "voice_mismatch" in SYSTEM_PROMPT and "prose_issues" in SYSTEM_PROMPT
+    assert "just checking in" in SYSTEM_PROMPT and "circling back" in SYSTEM_PROMPT
+    assert "voice references only" in SYSTEM_PROMPT
+
+
+def _exemplar(n: int, text: str, days: float):
+    return ctx.Exemplar(
+        kind="to_counterpart", text=text, counterpart=ALICE, sent_at=day(days),
+        source_id=UUID(int=n),
+    )  # fmt: skip
+
+
+def test_build_payload_renders_exemplars_newest_first_and_the_groups_profile(conn):
+    w = seed_world(conn)
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    bundle.style_samples = [_exemplar(i, f"Sample {i}. " + "z" * 700, i) for i in range(1, 9)]
+    bundle.style_group = "colleagues"
+    bundle.style_profile = (
+        "# How the user writes\n\n## Openers\n- Start with the answer.\n\n"
+        "## By relationship\n### Colleagues\n- Casual, lowercase hi.\n"
+        "### Recruiters\n- Formal and brief.\n"
+    )
+    user = build_payload(
+        trigger_text="Can we meet?", draft_body="Sure.", bundle=bundle, band=None
+    ).user
+    block = user.split("<exemplars", 1)[1].split("</exemplars>", 1)[0]
+    assert block.count("<exemplar ") == 6  # capped
+    assert block.index('tag="style-8"') < block.index('tag="style-7"')  # newest first
+    assert 'tag="style-1"' not in block and 'tag="style-2"' not in block
+    assert "Sample 8." in block and "z" * 601 not in block  # cut to 600 characters
+    profile = user.split("<style_profile>", 1)[1].split("</style_profile>", 1)[0]
+    assert "Casual, lowercase hi." in profile and "Start with the answer." in profile
+    assert "Formal and brief." not in profile  # only this counterpart's group
+
+
+def test_build_payload_says_none_when_there_are_no_exemplars(conn):
+    w = seed_world(conn)
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    bundle.style_samples = []
+    user = build_payload(trigger_text="x", draft_body="y", bundle=bundle, band=None).user
+    assert "(none)" in user.split("<exemplars", 1)[1].split("</exemplars>", 1)[0]
+    assert "<style_profile>" in user  # the built-in default stands in
+
+
+# --- prose_violations ---------------------------------------------------------------------------
+
+
+def test_prose_violations_finds_a_bracketed_placeholder():
+    found = prose_violations("Hi Alice,\n\nI can start on [your start date].\n\nPat")
+    assert found == ["placeholder left in the body: [your start date]"]
+
+
+@pytest.mark.parametrize(
+    "phrase", ["I wanted to ask", "Just checking in", "I hope this finds you", "Circling back"]
+)
+def test_prose_violations_finds_hedging(phrase):
+    (found,) = prose_violations(f"Hi Alice,\n\n{phrase} about Thursday.\n\nPat")
+    assert found.startswith("hedging phrase")
+
+
+def test_prose_violations_flags_a_sentence_over_forty_words_only():
+    forty = " ".join(["word"] * 40) + "."
+    assert prose_violations(forty) == []
+    (found,) = prose_violations(" ".join(["word"] * 41) + ".")
+    assert found.startswith("sentence of 41 words")
+    # a line break ends a sentence, so a signature block does not run on
+    assert prose_violations("Thanks\n" + forty) == []
+
+
+def test_prose_violations_passes_a_clean_body():
+    assert prose_violations("Hi Alice,\n\nThursday at 3pm works. See you then.\n\nPat") == []
+    assert prose_violations("") == []
