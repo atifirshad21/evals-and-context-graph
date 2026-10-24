@@ -618,17 +618,31 @@ def _similar_cases(
     """Rows from the query ranked by similarity to `query`: Postgres full-text search over
     subject + body first; when nothing matches, ILIKE on the top three keywords of `query`
     (rows containing the most of them first). `order_sql` breaks ties, newest first."""
-    doc = "to_tsvector('english', coalesce(t.subject, '') || ' ' || coalesce({body}, ''))"
     body = params["_body"]
     params = {k: v for k, v in params.items() if k != "_body"}
+    # The candidates are gathered first, by their cheap joins and filters, and only then
+    # vectorised: without the materialised CTE the planner computed to_tsvector over every
+    # stored body (up to 20K chars each) before applying the join, 15 s per call on a
+    # 7K-message table and a dropped pooler connection under load.
+    cand = f"""
+        with cand as materialized (
+            select {select_sql},
+                   coalesce(t.subject, '') as _subj, coalesce({body}, '') as _body,
+                   row_number() over (order by {order_sql}) as _ord
+            {from_sql}
+            where {where_sql}
+        )
+    """
+    doc = "to_tsvector('english', cand._subj || ' ' || cand._body)"
     with conn.cursor(row_factory=dict_row) as cur:
         if query.strip():
             cur.execute(
                 f"""
-                select {select_sql}, ts_rank({doc.format(body=body)}, q.q) as score
-                {from_sql}, plainto_tsquery('english', %(query)s) as q(q)
-                where {where_sql} and {doc.format(body=body)} @@ q.q
-                order by score desc, {order_sql}
+                {cand}
+                select cand.*, ts_rank({doc}, q.q) as score
+                from cand, plainto_tsquery('english', %(query)s) as q(q)
+                where {doc} @@ q.q
+                order by score desc, cand._ord
                 limit {SIMILAR_CANDIDATES}
                 """,
                 {**params, "query": query},
