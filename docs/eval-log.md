@@ -516,3 +516,30 @@ judge is trusted and the case set is larger; the comparison itself is now one co
 
 Cost of a live draft today, for the record: roughly 5 cents all in (one or two Sonnet
 calls plus five Haiku calls for the rubric, judge, facts and revision checks).
+
+## 2026-10-24, first voice calibration: the judge is safe and uninformative
+
+The user rated 11 drafts (1-5, "does this read like you wrote it") and the Haiku judge
+rated the same drafts on `voice_match`:
+
+| | |
+|---|---|
+| within-one agreement | 1.00 |
+| Spearman rank correlation | -0.14 |
+| mean absolute difference | 0.73 |
+
+Every judge score sat within one point of the user's, because the judge gives almost
+everything a 3 or a 4; it ranks nothing. The user's own range was 2 to 4. So the gate did
+its job: the voice dimension stays advisory, and no revision or style-learning run will
+act on it. Four more ratings are needed to reach the n=15 floor, but the rank agreement
+will not get there with this judge; the judge prompt or model is the next thing to
+change, with these ratings as the test set.
+
+What the user's notes said, which the rubric cannot see at all: five of eleven drafts
+restated things he had already sent earlier in the same thread ("she already responded,
+it doesn't make sense to repeat", "I have already followed up", "repeating again and
+again the same"). Three successive redrafts on the recruiter thread were rated 4, 3, 2 as
+the repetition accumulated. One was called "robotic". This is a thread-awareness defect,
+not a voice one: the drafter treats its own earlier content and the user's own prior
+replies as things to say again. Next change: the user's own outbound messages in the
+thread become "already said", with a self-check that flags a draft overlapping them.
