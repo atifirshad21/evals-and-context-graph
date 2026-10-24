@@ -8,6 +8,8 @@ import pytest
 
 from relay import repo
 from relay.drafting.context import (
+    ALREADY_SAID_CHARS,
+    ALREADY_SAID_MAX,
     EXEMPLAR_CHARS,
     EXEMPLAR_PAIR_CHARS,
     EXEMPLAR_SNIPPET_CHARS,
@@ -72,6 +74,7 @@ def test_trajectory_lists_the_ids_read(conn):
         "person_memory_version",
         "style_profile_version",
         "user_facts",
+        "already_said",
     }
     assert t["person_memory_version"] is None
     assert t["preferences"] == []
@@ -717,3 +720,49 @@ def test_gather_carries_the_stored_style_profile_as_of(conn):
     assert (b.style_profile_version, b.style_profile) == (1, "## Openers\nBe brief.")
     assert b.trajectory()["style_profile_version"] == 1
     assert gather(conn, w.thread.id, as_of=day(0)).style_profile is None  # written after day 0
+
+
+# --- already said: the user's own earlier messages in the thread ---------------------------
+
+
+def test_already_said_is_newest_first_stripped_capped_and_skips_reactions(conn):
+    w = seed_world(conn)  # m2 (day 1) is the user's, plus a draft and a reaction
+    quoted = "\n\nOn Mon, Alice <alice@example.test> wrote:\n> How about Thursday?"
+    add_message(conn, w.me, w.thread, "o4", "outbound", day(4), "Thursday works for me." + quoted)
+    add_message(conn, w.me, w.thread, "o5", "outbound", day(5), "z" * 1_200)
+    add_message(conn, w.me, w.thread, "o6", "outbound", day(6), "> only a quote")
+    o7 = add_message(conn, w.me, w.thread, "o7", "outbound", day(7), "See you then.")
+    b = gather(conn, w.thread.id)
+
+    assert ALREADY_SAID_MAX == 3 and ALREADY_SAID_CHARS == 900
+    assert [a.tag for a in b.already_said] == ["said-1", "said-2", "said-3"]
+    assert [a.text[:12] for a in b.already_said] == ["See you then", "z" * 12, "Thursday wor"]
+    assert b.already_said[0].message_id == o7.id and b.already_said[0].sent_at == day(7)
+    assert len(b.already_said[1].text) == ALREADY_SAID_CHARS
+    assert b.already_said[2].text == "Thursday works for me."  # quoted history stripped
+    # the day 1 reply fell off the cap; the draft and the reaction never count
+    assert "half-written draft" not in "".join(a.text for a in b.already_said)
+    assert "Sure, when are you free?" not in "".join(a.text for a in b.already_said)
+
+    items = dict(b.items())
+    assert items["said-1"].endswith("user (already sent): See you then.")
+    assert [k for k in items if k.startswith("said-")] == ["said-1", "said-2", "said-3"]
+    assert b.trajectory()["already_said"] == [str(a.message_id) for a in b.already_said]
+
+
+def test_already_said_respects_as_of_and_survives_the_state_round_trip(conn):
+    w = seed_world(conn)
+    add_message(conn, w.me, w.thread, "o4", "outbound", day(4), "Thursday works for me.")
+    early = gather(conn, w.thread.id, as_of=day(2))
+    assert [a.text for a in early.already_said] == ["Sure, when are you free?"]
+    full = gather(conn, w.thread.id)
+    again = ContextBundle.from_state(full.to_state())
+    assert again.already_said == full.already_said and len(again.already_said) == 2
+
+
+def test_inbound_only_thread_has_nothing_already_said(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-only-in", "Only inbound")
+    add_message(conn, w.me, t, "only-in", "inbound", day(1), "Hello there?")
+    b = gather(conn, t.id)
+    assert b.already_said == [] and b.trajectory()["already_said"] == []

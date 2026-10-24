@@ -842,6 +842,66 @@ def test_cli_replay_no_rubric_passes_no_model(cli_env):
     assert cli_env[0]["rubric_model"] is None
 
 
+# --- repetition ---------------------------------------------------------------------------
+
+SAID = "I am very interested in the platform engineer role and I am available next week."
+REPEATING = f"Hi Alice,\n\n{SAID} Thursday works."
+
+
+def test_replay_measures_repetition_of_the_users_earlier_mail_on_both_sides(conn, me, tmp_path):
+    for _ in range(2):
+        case = backfill_case(conn, me, draft_body=REPEATING)
+        add_message(conn, me, case.thread, f"said-{next(_keys)}", "outbound", day(0.5), SAID)
+    backfill_case(conn, me, draft_body="Thursday works for me.")  # nothing earlier to repeat
+    clean = backfill_case(conn, me, draft_body="Thursday works for me.")  # clean draft, but
+    add_message(conn, me, clean.thread, f"said-{next(_keys)}", "outbound", day(0.5), SAID)
+
+    report = run(conn, fixed(FINAL))  # the candidate never repeats
+    assert sorted(bool(c.baseline_repetition) for c in report.cases) == [False, False, True, True]
+    assert all(c.candidate_repetition == 0 for c in report.cases)
+    assert report.baseline_repetition_rate == 0.5
+    assert report.candidate_repetition_rate == 0.0
+    assert (report.repetition_fixed, report.repetition_broke) == (2, 0)
+
+    # a candidate that repeats the earlier mail (the revision stub repeats it again)
+    broke = run(conn, fixed(REPEATING))
+    assert broke.candidate_repetition_rate == 0.75
+    assert (broke.repetition_fixed, broke.repetition_broke) == (0, 1)  # the clean draft broke
+    assert broke.revised == 3
+
+    text = report.as_text()
+    assert "repetition (deterministic, against the user's own earlier mail in the thread)" in text
+    assert "fixed by the candidate: 2, broken by it: 0" in text
+    data = json.loads(report.write_json(tmp_path / "r.json").read_text())
+    assert data["summary"]["baseline_repetition_rate"] == 0.5
+    assert data["summary"]["candidate_repetition_rate"] == 0.0
+    assert data["summary"]["repetition_fixed"] == 2 and data["summary"]["repetition_broke"] == 0
+    assert {c["baseline_repetition"] > 0 for c in data["cases"]} == {True, False}
+    assert report.repetition_metrics() == {
+        "baseline_repetition_rate": 0.5,
+        "repetition_rate": 0.0,
+    }
+
+
+def test_replay_does_not_count_the_real_reply_as_already_said(conn, me):
+    # the user's real reply is the answer, so a draft equal to it must not look like a repeat
+    backfill_case(conn, me, draft_body=FINAL)
+    report = run(conn, fixed(FINAL))
+    assert report.baseline_repetition_rate == 0.0 and report.candidate_repetition_rate == 0.0
+
+
+def test_repetition_rates_are_none_without_cases(conn, me):
+    report = run(conn, fixed(FINAL))
+    assert report.baseline_repetition_rate is None and report.candidate_repetition_rate is None
+    assert report.repetition_fixed == 0 and report.repetition_broke == 0
+
+
+def test_the_cli_records_the_repetition_metrics(cli_env):
+    result = runner.invoke(cli.app, ["replay", "--prompt-version", "draft-v9"])
+    assert result.exit_code == 0, result.output
+    assert "repetition (deterministic" in result.output
+
+
 # --- voice and prose ---------------------------------------------------------------------
 
 OFF_VOICE = rubric_verdict(

@@ -194,6 +194,7 @@ def replay_cmd(
                     "asked": report.asked,
                     "asked_about_known_fact": report.asked_about_known_fact,
                     **report.rubric_metrics(),
+                    **report.repetition_metrics(),
                     **report.cost_metrics(),
                 },
             )

@@ -55,7 +55,7 @@ from relay.drafting.rubric import (
     rubric_record,
     trigger_text,
 )
-from relay.drafting.selfcheck import check_and_revise, profile_for
+from relay.drafting.selfcheck import check_and_revise, profile_for, repetition_violations
 from relay.triage.context import account_id_for
 from relay.usage import LEDGER
 
@@ -119,6 +119,10 @@ class CaseResult:
     candidate_revised: bool = False
     # the candidate's questions name a key or value of a user fact it was given
     candidate_asked_known_fact: bool = False
+    # repetition findings (`selfcheck.repetition_violations`) of each draft against the user's
+    # own earlier mail in the thread at the case's as-of time
+    baseline_repetition: int = 0
+    candidate_repetition: int = 0
 
     @property
     def delta(self) -> float:
@@ -191,6 +195,37 @@ class ReplayReport:
     def revised(self) -> int:
         """Candidate drafts the self-check sent back for a revision."""
         return sum(1 for c in self.cases if c.candidate_revised)
+
+    # --- repetition (deterministic) ------------------------------------------------------
+
+    @property
+    def baseline_repetition_rate(self) -> float | None:
+        """Fraction of cases whose stored draft restates the user's earlier mail in the thread."""
+        if not self.cases:
+            return None
+        return sum(1 for c in self.cases if c.baseline_repetition) / self.n
+
+    @property
+    def candidate_repetition_rate(self) -> float | None:
+        if not self.cases:
+            return None
+        return sum(1 for c in self.cases if c.candidate_repetition) / self.n
+
+    @property
+    def repetition_fixed(self) -> int:
+        """Cases where the stored draft repeated and the candidate does not."""
+        return sum(1 for c in self.cases if c.baseline_repetition and not c.candidate_repetition)
+
+    @property
+    def repetition_broke(self) -> int:
+        """Cases where the candidate repeats and the stored draft did not."""
+        return sum(1 for c in self.cases if c.candidate_repetition and not c.baseline_repetition)
+
+    def repetition_metrics(self) -> dict[str, float | None]:
+        return {
+            "baseline_repetition_rate": self.baseline_repetition_rate,
+            "repetition_rate": self.candidate_repetition_rate,
+        }
 
     @property
     def baseline_asked(self) -> int:
@@ -376,6 +411,10 @@ class ReplayReport:
                 "errors": len(self.errors),
                 "rubric_errors": len(self.rubric_errors),
                 **self.rubric_metrics(),
+                "baseline_repetition_rate": self.baseline_repetition_rate,
+                "candidate_repetition_rate": self.candidate_repetition_rate,
+                "repetition_fixed": self.repetition_fixed,
+                "repetition_broke": self.repetition_broke,
                 "rubric_shifts": self.rubric_shifts,
                 "category_shifts": self.category_shifts,
             },
@@ -427,6 +466,12 @@ class ReplayReport:
             f"  mean, not asked                {num(self.baseline_mean_not_asked):>8}  "
             f"{num(self.candidate_mean_not_asked):>9}",
             *self._rubric_lines(num),
+            "",
+            "repetition (deterministic, against the user's own earlier mail in the thread)",
+            f"  cases repeating it             {num(self.baseline_repetition_rate):>8}  "
+            f"{num(self.candidate_repetition_rate):>9}",
+            f"  fixed by the candidate: {self.repetition_fixed}, broken by it: "
+            f"{self.repetition_broke}",
             "",
             f"improved (delta > +{DELTA_THRESHOLD}): {self.improved}",
             f"regressed (delta < -{DELTA_THRESHOLD}): {self.regressed}",
@@ -785,6 +830,7 @@ def _replay_cases(
                     {"decision_id": decision_id, "side": "candidate", "error": check.rubric_error}
                 )
 
+        said = [a.text for a in bundle.already_said]
         stored = _stored_trajectory(row["trajectory"])
         replayed = bundle.trajectory()
         report.cases.append(
@@ -810,6 +856,8 @@ def _replay_cases(
                 baseline_rubric=baseline_rubric,
                 candidate_rubric=candidate_rubric,
                 candidate_revised=check.revised,
+                baseline_repetition=len(repetition_violations(row["draft_body"], said)),
+                candidate_repetition=len(repetition_violations(out.body, said)),
                 candidate_asked_known_fact=asked_about_known_fact(
                     list(out.questions), bundle.user_facts
                 ),

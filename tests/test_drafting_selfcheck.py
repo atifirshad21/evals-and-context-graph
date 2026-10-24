@@ -18,6 +18,7 @@ from relay.drafting.selfcheck import (
     check_and_revise,
     filler_violations,
     profile_for,
+    repetition_violations,
     unresolved_claims,
 )
 from relay.drafting.style import DEFAULT_STYLE_PROFILE
@@ -25,6 +26,8 @@ from test_drafting_support import (
     FailingRubric,
     StubDraftModel,
     StubRubric,
+    add_message,
+    day,
     draft_output,
     rubric_verdict,
     seed_world,
@@ -215,6 +218,7 @@ def test_record_serialises_without_the_verdict_object(world):
     assert set(data) == {
         "prompt_version", "violations_before", "revised", "violations_after",
         "rubric_before", "rubric_after", "rubric_error", "revision_error", "voice_gate",
+        "repetition_before", "repetition_after",
     }  # fmt: skip
     assert record.verdict_after is not None and record.verdict_after.sendable
 
@@ -440,3 +444,121 @@ def test_voice_trust_is_looked_up_once_through_the_connection(world, conn, monke
     _, record = run(world, StubDraftModel(), draft_output(CLEAN), StubRubric(lambda _p: VOICE_OFF),
                     conn=conn, voice_trusted=False)  # fmt: skip
     assert record.voice_gate is False and record.revised is False
+
+
+# --- repetition_violations ---------------------------------------------------------------
+
+SENT = (
+    "Hi Alice,\n\nThanks for the intro. I am very interested in the platform engineer role "
+    "and I am available next week for a call. I have five years of experience with Kubernetes "
+    "and Terraform in production.\n\nBest,\nPat"
+)
+
+
+def test_a_near_identical_sentence_is_flagged():
+    body = (
+        "Hi Alice,\n\nI am very interested in the platform engineer role and I am available "
+        "next week for a call!\n\nBest,\nPat"
+    )
+    assert repetition_violations(body, [SENT]) == [
+        "the draft largely repeats the user's earlier message",  # most of the body is the same
+        'repeats what the user already sent: "I am very interested in the platform engineer '
+        'role and I am available next week for a call"',
+    ]
+    long_new = body + " Could you also send the calendar invite to my work address today? " * 3
+    assert repetition_violations(long_new, [SENT]) == [
+        'repeats what the user already sent: "I am very interested in the platform engineer '
+        'role and I am available next week for a call"'
+    ]
+
+
+def test_a_paraphrase_with_high_token_overlap_is_flagged():
+    body = (
+        "Kubernetes and Terraform in production are what I have five years of experience "
+        "with, in the platform engineer role."
+    )
+    (line,) = repetition_violations(body, [SENT])
+    assert line.startswith('repeats what the user already sent: "Kubernetes and Terraform')
+
+
+def test_greeting_and_sign_off_lines_are_not_repetition():
+    body = "Hi Alice,\n\nBest,\nPat"
+    assert repetition_violations(body, [SENT]) == []
+    assert repetition_violations("Hi Alice, thanks.\n\nThanks,\nPat", [SENT]) == []
+    # the same sentence behind a greeting on its own line is still the same sentence
+    said = ["Hi Alice,\n\nHi Alice, I am free on Thursday afternoon for the call.\n\nBest,\nPat"]
+    assert repetition_violations("Hi Alice,\n\nBest,\nPat", said) == []
+
+
+def test_a_genuinely_new_reply_is_clean():
+    body = (
+        "Hi Alice,\n\nThursday at 3pm works. Could you send the calendar invite to my "
+        "work address? I will bring the architecture notes.\n\nBest,\nPat"
+    )
+    assert repetition_violations(body, [SENT]) == []
+    assert repetition_violations(body, []) == []
+    assert repetition_violations("", [SENT]) == []
+
+
+def test_a_near_duplicate_body_is_flagged_as_a_whole():
+    said = "I wanted to follow up on the role. Are you still hiring for the platform team?"
+    body = "I wanted to follow up on this role. Are you still hiring for the platform team?"
+    lines = repetition_violations(body, [said])
+    assert lines[0] == "the draft largely repeats the user's earlier message"
+    assert len(lines) == 3  # and each of its two sentences
+    short = "Still keen. Free next week. Call Thursday? Happy to talk. Let me know."
+    assert repetition_violations(short, [short + " Pat"]) == [
+        "the draft largely repeats the user's earlier message"
+    ]  # no sentence is long enough to count alone
+
+
+def test_repetition_lines_are_capped_at_five():
+    said = ". ".join(f"I can offer you option number {w} for our meeting" for w in "abcdefgh")
+    lines = repetition_violations(said, [said])
+    assert len(lines) == 5 and lines[0].startswith("the draft largely repeats")
+
+
+@pytest.fixture
+def repeating_world(conn):
+    w = seed_world(conn)
+    add_message(conn, w.me, w.thread, "o4", "outbound", day(3.5), SENT)
+    bundle = gather(conn, w.thread.id)
+    return bundle, build_payload(bundle, "reply")
+
+
+REPEAT_BODY = (
+    "Hi Alice,\n\nI am very interested in the platform engineer role and I am available "
+    "next week for a call. Thursday at 3pm works.\n\nPat"
+)
+NEW_BODY = "Hi Alice,\n\nThursday at 3pm works for me. See you then.\n\nPat"
+
+
+def test_a_repeating_draft_triggers_one_revision_and_the_record_counts_it(repeating_world):
+    draft = StubDraftModel([draft_output(NEW_BODY)])
+    final, record = run(repeating_world, draft, draft_output(REPEAT_BODY))
+
+    assert final.body == NEW_BODY and record.revised is True
+    assert len(draft.calls) == 1
+    assert record.repetition_before == 2 and record.repetition_after == 0
+    assert record.violations_before[0].startswith("the draft largely repeats")
+    assert record.violations_before[1].startswith("repeats what the user already sent")
+    assert record.violations_after == []
+    block = draft.calls[0].user.split("<revise>", 1)[1]
+    assert "already sent" in block
+    assert "I am very interested in the platform engineer role" in block
+    assert "Drop each one or replace it with what is new" in block
+    assert block.count(REVISE_INSTRUCTION) == 1
+
+
+def test_a_revision_that_still_repeats_is_recorded_not_looped(repeating_world):
+    draft = StubDraftModel([draft_output(REPEAT_BODY)])
+    _, record = run(repeating_world, draft, draft_output(REPEAT_BODY))
+    assert len(draft.calls) == 1
+    assert record.repetition_before == record.repetition_after == 2
+
+
+def test_a_new_reply_in_a_thread_with_earlier_mail_is_not_revised(repeating_world):
+    draft = StubDraftModel()
+    final, record = run(repeating_world, draft, draft_output(NEW_BODY))
+    assert draft.calls == [] and record.revised is False
+    assert record.repetition_before == record.repetition_after == 0

@@ -55,6 +55,8 @@ TRIGGER_TEXT_CHARS = 300
 RELATED_MESSAGES = 3  # messages shown per related thread
 RELATED_MESSAGE_CHARS = 600
 SNIPPET_CHARS = 160
+ALREADY_SAID_MAX = 3  # the user's own earlier messages in the thread shown as "already said"
+ALREADY_SAID_CHARS = 900
 
 
 def one_line(text: str | None, limit: int = SNIPPET_CHARS) -> str:
@@ -144,6 +146,17 @@ class Exemplar:
 
 
 @dataclass
+class AlreadySaid:
+    """One of the user's own earlier messages in this thread: it has reached the counterpart,
+    so the draft must not restate it. `tag` is `said-1` for the newest."""
+
+    tag: str
+    message_id: UUID | None
+    sent_at: datetime | None
+    text: str  # the user's own words (quoted history stripped), ALREADY_SAID_CHARS at most
+
+
+@dataclass
 class ContextBundle:
     thread_id: UUID
     provider_thread_id: str
@@ -167,6 +180,8 @@ class ContextBundle:
     style_group: str | None = None  # relationship group of the counterpart (None: unknown)
     # what the user has told us about themselves, in force as of `as_of` (drafting.facts)
     user_facts: list[Fact] = field(default_factory=list)
+    # the user's own earlier messages in this thread, newest first (see `already_said_from`)
+    already_said: list[AlreadySaid] = field(default_factory=list)
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -195,6 +210,7 @@ class ContextBundle:
             "person_memory_version": self.person_memory_version,
             "style_profile_version": self.style_profile_version,
             "user_facts": [str(f.id) for f in self.user_facts],
+            "already_said": [str(a.message_id) for a in self.already_said if a.message_id],
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -242,6 +258,8 @@ class ContextBundle:
             who = "user" if m.direction == "outbound" else (m.from_email or "unknown")
             text = one_line(m.snippet or m.body_text, 80)
             out.append((f"msg-{i}", f"{_date(m.sent_at)} {who}: {text}"))
+        for a in self.already_said:
+            out.append((a.tag, f"{_date(a.sent_at)} user (already sent): {one_line(a.text, 80)}"))
         for i, t in enumerate(self.related_threads, 1):
             out.append((f"thread-{i}", f"{_date(t.last_message_at)} {t.subject or '(no subject)'}"))
         for i, mt in enumerate(self.meetings, 1):
@@ -309,6 +327,29 @@ def _thread_messages(
         # `raw` (the Gmail payload) is large and never used for drafting.
         out.append(m.model_copy(update={"raw": None}))
     return out
+
+
+def already_said_from(messages: list[Message]) -> list[AlreadySaid]:
+    """The user's own outbound messages in `messages` (reactions already excluded), quoted
+    history stripped, empty ones skipped: newest first, at most ALREADY_SAID_MAX, tagged
+    `said-1` (newest) onward."""
+    found: list[AlreadySaid] = []
+    for m in sorted(
+        (m for m in messages if m.direction == "outbound"),
+        key=lambda m: m.sent_at or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    ):
+        if is_reaction_body(m.body_text):
+            continue
+        text = strip_quoted(m.body_text or "")[:ALREADY_SAID_CHARS].strip()
+        if not text:
+            continue
+        found.append(
+            AlreadySaid(tag=f"said-{len(found) + 1}", message_id=m.id, sent_at=m.sent_at, text=text)
+        )
+        if len(found) == ALREADY_SAID_MAX:
+            break
+    return found
 
 
 def _pick_counterpart(messages: list[Message], user_emails: set[str]) -> str | None:
@@ -959,4 +1000,5 @@ def gather(
         style_profile_version=style_version,
         style_group=style_group,
         user_facts=current_facts(conn, thread["email"], as_of=as_of),
+        already_said=already_said_from(messages),
     )

@@ -20,7 +20,7 @@ from test_drafting_support import add_feedback, add_message, add_thread, day, se
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v7"
+    assert DRAFT_PROMPT_VERSION == "draft-v8"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile
@@ -119,7 +119,9 @@ def test_draft_output_generation_order_is_checks_first_rationale_last():
         "predicted_decision", "prediction_confidence",
     ]  # fmt: skip
     assert list(DraftOutput.model_json_schema()["properties"]) == list(DraftOutput.model_fields)
-    assert list(Checks.model_fields) == ["user_claims", "style_rules_applied"]
+    assert list(Checks.model_fields) == [
+        "user_claims", "style_rules_applied", "already_said_avoided",
+    ]  # fmt: skip
     assert list(UserClaim.model_fields) == ["sentence", "source_tag"]
 
 
@@ -244,3 +246,49 @@ def test_style_block_carries_only_the_counterparts_relationship_group(conn):
     user = build_payload(bundle, "reply", None).user
     assert "<style_profile>" in user and "By relationship" not in user
     assert "relationship section" in SYSTEM_PROMPT
+
+
+# --- already said -------------------------------------------------------------------------
+
+
+def test_already_said_block_follows_the_thread_and_flags_a_counterpart_reply(conn):
+    w = seed_world(conn)  # Alice (day 3) wrote after the user's day 1 reply
+    p = build_payload(gather(conn, w.thread.id), "reply", None)
+    assert 'counterpart_replied_after="true"' in p.user
+    assert '<said tag="said-1" sent="' in p.user
+    assert (
+        p.user.index("</thread>")
+        < p.user.index("<already_said")
+        < p.user.index("<other_threads_with_counterpart>")
+    )
+    assert ">Sure, when are you free?</said>" in p.user
+
+    add_message(conn, w.me, w.thread, "o4", "outbound", day(4), "Thursday at 3pm works for me.")
+    p = build_payload(gather(conn, w.thread.id), "followup", None)
+    assert 'counterpart_replied_after="false"' in p.user
+    assert p.user.index('tag="said-1" sent="') < p.user.index('tag="said-2"')
+    assert ">Thursday at 3pm works for me.</said>" in p.user.split('tag="said-1"', 1)[1]
+
+
+def test_already_said_block_is_omitted_when_the_user_wrote_nothing(conn):
+    w = seed_world(conn)
+    t = add_thread(conn, w.me, "t-only-in", "Only inbound")
+    add_message(conn, w.me, t, "only-in", "inbound", day(1), "Hello there?")
+    p = build_payload(gather(conn, t.id), "reply", None)
+    assert "<already_said" not in p.user and "<said " not in p.user
+
+
+def test_system_prompt_teaches_not_to_restate_the_earlier_mail():
+    assert DRAFT_PROMPT_VERSION == "draft-v8"
+    flat = " ".join(SYSTEM_PROMPT.split())
+    for phrase in (
+        "Already said:",
+        "Everything in <already_said> has reached the counterpart. Do not restate it",
+        "respond to their answer, not to the thread's opening",
+        "A follow-up nudge is one or two sentences",
+        "say in `rationale` that the rest was already sent",
+        "`already_said_avoided`",
+    ):
+        assert phrase in flat, phrase
+    # the checks come before the body in the output schema
+    assert list(DraftOutput.model_fields)[:2] == ["checks", "body"]
