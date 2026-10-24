@@ -12,6 +12,11 @@ thread before the human has looked at the card; later decisions keep it in step:
 accept leaves it, edit replaces it, a respond re-draft replaces it, ignore deletes it.
 Each Gmail change is logged in `gmail_drafts`.
 
+Ask-first (the default, `RELAY_ASK_FIRST=off` turns it off): while a draft has questions
+for the user the Gmail draft is held back (a 'held' row in `gmail_drafts`) and the card
+puts the questions first. The Gmail draft is written when a redraft has no questions left,
+on accept / edit of the held draft, or on the last round whatever is still open.
+
 Human-in-the-loop follows the Agent Inbox schema (HumanInterrupt out, a list with
 one HumanResponse back), so the same graph runs in Agent Inbox via `langgraph dev`
 and in the terminal via `relay draft run`.
@@ -24,6 +29,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from collections.abc import Callable
 from email.utils import getaddresses
 from typing import Any, Protocol, TypedDict
@@ -65,9 +71,26 @@ from relay.models import Decision, Draft, DraftKind
 log = logging.getLogger(__name__)
 
 MAX_ROUNDS = 3
+
+
+def ask_first_enabled() -> bool:
+    """Ask-first drafting is on unless RELAY_ASK_FIRST is off (also 0, false, no)."""
+    return os.environ.get("RELAY_ASK_FIRST", "on").strip().lower() not in (
+        "off",
+        "0",
+        "false",
+        "no",
+    )
+
+
+# Default for `build_graph(ask_first=None)`; the environment is re-read at build time.
+ASK_FIRST = ask_first_enabled()
 ACTION_NAME = "send_email_draft"
 HUMAN_RESPONSE_TYPES = ("accept", "edit", "response", "ignore")
 QUESTIONS_HEADER = "The agent needs from you:"
+HELD_HEADER = "Questions first: answer these and the draft is written to Gmail"
+HELD_BODY_LABEL = "Draft so far (not in Gmail)"
+GMAIL_HELD = "Nothing is saved in your Gmail yet, and nothing is sent."
 GMAIL_SAVED = (
     "A draft of this reply is already saved in your Gmail thread. Send it from Gmail, "
     "or edit here to update it. Ignore removes it from Gmail."
@@ -112,6 +135,7 @@ class DraftState(TypedDict, total=False):
     decision: dict[str, Any]  # the stored decisions row (JSON mode)
     gmail_draft_id: str | None  # the live Gmail draft for this run, None when there is none
     gmail_owner_id: UUID | None  # the draft row `gmail_draft_id` is logged against
+    gmail_held: bool  # ask-first: the current draft has questions and is not in Gmail yet
 
 
 def model_name(model: Any) -> str:
@@ -122,11 +146,19 @@ def model_name(model: Any) -> str:
 # --- Agent Inbox payloads -------------------------------------------------------
 
 
-def split_questions(description: str) -> tuple[list[str], str]:
+def split_questions(description: str, body: str | None = None) -> tuple[list[str], str]:
     """Split the questions block `build_interrupt` puts first in a description from the
-    rest of it. Returns ([], description) when the description does not start with one."""
+    rest of it. Returns ([], description) when the description does not start with one.
+    A held (ask-first) description repeats the draft body under `HELD_BODY_LABEL`; pass the
+    body to drop that repeat from the rest for a caller that shows the body itself."""
     head, _, rest = description.partition("\n\n")
     lines = head.splitlines()
+    if lines and lines[0] == HELD_HEADER:
+        questions = [line.partition(". ")[2] or line for line in lines[1:]]
+        if body is not None:
+            block = f"**{HELD_BODY_LABEL}**\n\n{body.strip()}\n\n"
+            rest = rest.replace(block, "", 1)
+        return questions, rest
     if not lines or lines[0] != QUESTIONS_HEADER:
         return [], description
     return [line.removeprefix("- ") for line in lines[1:]], rest
@@ -148,7 +180,17 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
         f"decision(s) involving {who}."
     )
     lines: list[str] = []
-    if draft.questions:
+    held = bool(state.get("gmail_held")) and bool(draft.questions)
+    if held:
+        lines += [HELD_HEADER, *(f"{i}. {q}" for i, q in enumerate(draft.questions, 1)), ""]
+        how = "Or edit the placeholders yourself and the edited draft is written to Gmail."
+        if round_ < MAX_ROUNDS:
+            how = (
+                "Choose respond and answer them: your note feeds a re-draft, and the Gmail "
+                "draft is written once nothing is left to ask. " + how
+            )
+        lines += [how, "", f"**{HELD_BODY_LABEL}**", "", draft.body.strip(), ""]
+    elif draft.questions:
         lines += [QUESTIONS_HEADER, *(f"- {q}" for q in draft.questions), ""]
         how = "Edit the placeholders yourself."
         if round_ < MAX_ROUNDS:
@@ -170,6 +212,8 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
         lines += ["", f"Your last note: {state['feedback']}"]
     if state.get("skip_gmail"):
         gmail_line = GMAIL_OFF
+    elif held:
+        gmail_line = GMAIL_HELD
     elif state.get("gmail_draft_id"):
         gmail_line = GMAIL_SAVED
     else:
@@ -246,6 +290,7 @@ def build_graph(
     delete_gmail_draft: GmailDeleteFn | None = None,
     rubric_model: RubricModel | None = None,
     facts_model: FactsModel | None = None,
+    ask_first: bool | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
     is needed until a node calls one); `create_gmail_draft` and `delete_gmail_draft`
@@ -257,7 +302,11 @@ def build_graph(
     factory and the CLI pass the real one.
     `facts_model` extracts what the user told us about themselves from an edit or a respond
     note (drafting.facts); `None` (the default here) skips extraction, and the `graph()`
-    factory and the CLI pass the real one."""
+    factory and the CLI pass the real one.
+    `ask_first` (default: `RELAY_ASK_FIRST`, on unless set to off) holds the Gmail draft
+    while the draft has questions: the card asks first and the draft is written to Gmail
+    after the answers (or an accept / edit). Off: the draft is saved to Gmail at once."""
+    asking_first = ask_first_enabled() if ask_first is None else ask_first
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
 
@@ -271,6 +320,7 @@ def build_graph(
             "feedback": None,
             "gmail_draft_id": None,
             "gmail_owner_id": None,
+            "gmail_held": False,
         }
 
     def draft(state: DraftState) -> DraftState:
@@ -307,6 +357,19 @@ def build_graph(
             "round": state.get("round", 0) + 1,
         }
 
+    def _exhausted(state: DraftState, out: DraftOutput) -> bool:
+        """Ask-first with questions still open on the last round: no round is left to
+        answer them, so the draft goes to Gmail anyway, placeholders and all."""
+        return asking_first and bool(out.questions) and state["round"] >= MAX_ROUNDS
+
+    def _holds(state: DraftState, out: DraftOutput) -> bool:
+        return (
+            asking_first
+            and not state.get("skip_gmail")
+            and bool(out.questions)
+            and state["round"] < MAX_ROUNDS
+        )
+
     def record_draft(state: DraftState) -> DraftState:
         bundle = ctx.ContextBundle.from_state(state["bundle"])
         out, kind = DraftOutput.model_validate(state["draft"]), state["kind"]
@@ -327,6 +390,8 @@ def build_graph(
                     "questions": out.questions,
                     "base_rates": state.get("base_rates"),
                     "round": state["round"],
+                    "ask_first": asking_first,
+                    **({"ask_first_exhausted": True} if _exhausted(state, out) else {}),
                     "feedback": state.get("feedback"),
                     "self_check": state.get("self_check"),
                     **({"rubric": state["rubric"]} if state.get("rubric") else {}),
@@ -438,10 +503,23 @@ def build_graph(
         card from being shown: the run goes on without a Gmail draft and accept/edit
         saves one."""
         if state.get("skip_gmail"):
-            return {"gmail_draft_id": None, "gmail_owner_id": None}
+            return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
         bundle = ctx.ContextBundle.from_state(state["bundle"])
         kind, draft_id = state["kind"], state["draft_id"]
         old_id, old_owner = state.get("gmail_draft_id"), state.get("gmail_owner_id")
+        if _holds(state, DraftOutput.model_validate(state["draft"])):
+            # Ask-first: the questions go to the user before any Gmail draft exists. A
+            # Gmail draft from an earlier round is the one the user just sent back for
+            # changes, so it goes too.
+            try:
+                if old_id:
+                    _delete(state, old_id)
+                    if old_owner:
+                        log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
+                log_gmail_draft(conn, draft_id, bundle.account_email, None, "held")
+                return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": True}
+            except Exception:
+                log.exception("could not hold the Gmail draft for draft %s", draft_id)
         removed_old = False
         try:
             if old_id:
@@ -456,21 +534,22 @@ def build_graph(
         except Exception:
             log.exception("could not save the Gmail draft for draft %s", draft_id)
             if not removed_old:
-                return {}  # the previous Gmail draft (if any) is still the live one
+                return {"gmail_held": False}  # the previous Gmail draft (if any) is still live
             if old_owner:
                 log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
-            return {"gmail_draft_id": None, "gmail_owner_id": None}
+            return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
         if old_id and old_owner:
             log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
             log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "replaced")
         else:
             log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "created")
-        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id}
+        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id, "gmail_held": False}
 
     def gmail_apply(state: DraftState) -> DraftState:
         """After the decision: accept keeps the Gmail draft (saving one if the earlier save
         failed), edit replaces it with the edited text, ignore (and a respond with no
-        round left) deletes it."""
+        round left) deletes it. A held draft (ask-first) has no Gmail draft yet: accept and
+        edit create it from the final body, ignore has nothing to delete and logs nothing."""
         if state.get("skip_gmail"):
             return {}
         label, draft_id = state["decision"]["label"], state["draft_id"]
@@ -481,7 +560,7 @@ def build_graph(
             if old_id:
                 _delete(state, old_id)
                 log_gmail_draft(conn, draft_id, account, old_id, "deleted")
-            return {"gmail_draft_id": None, "gmail_owner_id": None}
+            return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
 
         if label == "accept" and old_id:
             return {}  # the Gmail draft is already in the thread; the user sends it from there
@@ -490,7 +569,7 @@ def build_graph(
             _delete(state, old_id)
         new_id = _create(state, final["to"], final["subject"], final["body"])
         log_gmail_draft(conn, draft_id, account, new_id, "replaced" if old_id else "created")
-        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id}
+        return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id, "gmail_held": False}
 
     g = StateGraph(DraftState)
     g.add_node("gather", gather)

@@ -43,6 +43,60 @@ def decision_outcomes(
         return [dict(r) for r in cur.fetchall()]
 
 
+DECISION_LABELS = ("accept", "edit", "respond", "ignore")
+MODE_ORDER = ("ask-first", "not ask-first", "legacy")
+
+
+def drafting_mode_counts(
+    conn: psycopg.Connection, account_email: str | None = None
+) -> dict[str, dict[str, int]]:
+    """Live (source = 'inbox') decisions by label, per drafting mode.
+
+    The mode is `drafts.trajectory->>'ask_first'`: 'ask-first' (true), 'not ask-first'
+    (false), or 'legacy' for drafts written before the key existed.
+    """
+    account_id = account_id_for(conn, account_email) if account_email else None
+    counts: dict[str, dict[str, int]] = {m: dict.fromkeys(DECISION_LABELS, 0) for m in MODE_ORDER}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select case dr.trajectory->>'ask_first'
+                       when 'true' then 'ask-first'
+                       when 'false' then 'not ask-first'
+                       else 'legacy' end as mode,
+                   d.label, count(*)
+            from decisions d
+            join drafts dr on dr.id = d.draft_id
+            join threads t on t.id = dr.thread_id
+            where d.source = 'inbox'
+              and (%(account_id)s::uuid is null or t.account_id = %(account_id)s::uuid)
+            group by 1, 2
+            """,
+            {"account_id": account_id},
+        )
+        for mode, label, n in cur.fetchall():
+            if label in counts[mode]:
+                counts[mode][label] = n
+    return counts
+
+
+def drafting_mode_summary(counts: dict[str, dict[str, int]]) -> str:
+    """The "live decisions by drafting mode" block. Accept rate is accept / (accept + edit),
+    as on the dashboard: a respond is a step toward a final answer, not a verdict on the
+    draft, and ask-first cards are expected to show more of them."""
+    lines = [
+        "Live decisions by drafting mode (accept rate = accept / (accept + edit)):",
+        f"  {'mode':<14} {'accept':>6} {'edit':>5} {'respond':>8} {'ignore':>7}  accept rate",
+    ]
+    for mode in MODE_ORDER:
+        c = counts.get(mode, dict.fromkeys(DECISION_LABELS, 0))
+        final = c["accept"] + c["edit"]
+        rate = f"{c['accept'] / final:>6.1%}" if final else "   n/a"
+        cells = f"{c['accept']:>6} {c['edit']:>5} {c['respond']:>8} {c['ignore']:>7}"
+        lines.append(f"  {mode:<14} {cells}  {rate}")
+    return "\n".join(lines)
+
+
 def reply_rates(rows: list[dict[str, Any]], key: str) -> dict[str, tuple[int, int]]:
     """{group: (replied, linked)} over accept/edit decisions that have any outcome.
 

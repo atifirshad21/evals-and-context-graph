@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 
 # Decision labels after which the agent holds nothing for the user to send.
 CLOSED_LABELS = ("ignore", "respond")
+# `gmail_drafts` actions after which no Gmail draft exists for the row.
+NO_GMAIL_DRAFT = ("deleted", "held")
 
 
 def current_gmail_draft(conn: psycopg.Connection, draft_id: UUID) -> tuple[str, str] | None:
@@ -36,9 +38,20 @@ def current_gmail_draft(conn: psycopg.Connection, draft_id: UUID) -> tuple[str, 
         """,
         (draft_id,),
     ).fetchone()
-    if row is None or row[2] == "deleted":
+    if row is None or row[2] in NO_GMAIL_DRAFT or row[1] is None:
         return None
     return row[0], row[1]
+
+
+def is_held(conn: psycopg.Connection, draft_id: UUID) -> bool:
+    """True when the newest `gmail_drafts` entry for a draft row is 'held': ask-first kept
+    it out of Gmail because it still has questions for the user."""
+    row = conn.execute(
+        "select action from gmail_drafts where draft_id = %s order by created_at desc, id desc "
+        "limit 1",
+        (draft_id,),
+    ).fetchone()
+    return row is not None and row[0] == "held"
 
 
 def current_gmail_draft_id(conn: psycopg.Connection, draft_id: UUID) -> str | None:
@@ -51,7 +64,7 @@ def log_gmail_draft(
     conn: psycopg.Connection,
     draft_id: UUID,
     account_email: str,
-    gmail_draft_id: str,
+    gmail_draft_id: str | None,
     action: str,
 ) -> None:
     conn.execute(
@@ -177,6 +190,8 @@ def reconcile(
                 continue
             if current_gmail_draft_id(conn, draft["id"]) is not None:
                 continue
+            if is_held(conn, draft["id"]):
+                continue  # ask-first: the questions come first, the Gmail draft after
             if _find_reply(conn, key, draft["created_at"]) is not None:
                 continue  # the user already answered; the next watch cycle resolves the card
             bundle = ctx.gather(conn, UUID(key))
@@ -207,7 +222,7 @@ def reconcile(
             select distinct on (draft_id) draft_id, action from gmail_drafts
             order by draft_id, created_at desc, id desc
         ) latest
-        where action <> 'deleted'
+        where action not in ('deleted', 'held')
         """
     ).fetchall()
     for (draft_id,) in live:

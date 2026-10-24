@@ -252,10 +252,10 @@ def test_mixed_history_counts_only_inbox_decisions(conn, acct):
 # --- the graph --------------------------------------------------------------------------
 
 
-def make(conn, *outputs):
+def make(conn, *outputs, ask_first=None):
     draft = StubDraftModel(list(outputs))
     graph = build_graph(conn, draft, StubJudge(), StubGmail(), checkpointer=InMemorySaver(),
-                          delete_gmail_draft=StubGmailDelete())  # fmt: skip
+                          delete_gmail_draft=StubGmailDelete(), ask_first=ask_first)  # fmt: skip
     return graph, draft
 
 
@@ -276,7 +276,7 @@ def drafts_trajectories(conn, thread_id):
 
 def test_interrupt_lists_the_questions_first_and_keeps_respond_open(conn):
     w = seed_world(conn)
-    graph, _ = make(conn, asking())
+    graph, _ = make(conn, asking(), ask_first=False)  # the pre-ask-first layout
     _, result = start(graph, w.thread.id)
     p = result["__interrupt__"][0].value
 

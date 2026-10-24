@@ -35,10 +35,14 @@ def link(
 
 @app.command()
 def summary(email: str | None = EmailOption) -> None:
-    """Reply rates by decision label, edit category and prompt version."""
+    """Reply rates by decision label, edit category and prompt version, and live decisions
+    by drafting mode (ask-first or not)."""
     with db.connect() as conn:
         rows = scoring.decision_outcomes(conn, email)
+        modes = scoring.drafting_mode_counts(conn, email)
     typer.echo(scoring.outcome_summary(rows))
+    typer.echo("")
+    typer.echo(scoring.drafting_mode_summary(modes))
 
 
 def _style_override(conn, choice: str, email: str | None) -> tuple[str, dict]:

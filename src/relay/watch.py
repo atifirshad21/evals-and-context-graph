@@ -35,7 +35,7 @@ from relay.drafting.backfill import ACCEPT_THRESHOLD, MIN_REPLY_CHARS, similarit
 from relay.drafting.cli import pending_candidates
 from relay.drafting.context import gather
 from relay.drafting.facts import FactsModel, try_extract
-from relay.drafting.gmail_sync import is_open, remove_gmail_draft
+from relay.drafting.gmail_sync import is_held, is_open, latest_label, remove_gmail_draft
 from relay.drafting.graph import model_name
 from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
 from relay.drafting.quoting import strip_quoted
@@ -112,6 +112,7 @@ class Submission:
     subject: str | None
     langgraph_thread_id: str | None = None
     run_id: str | None = None
+    held: bool = False  # ask-first: questions first, no Gmail draft yet
 
 
 @dataclass
@@ -130,6 +131,7 @@ class WatchReport:
     resolved_ignore: int = 0
     resolved_subjects: list[str] = field(default_factory=list)
     cards_gone: int = 0  # entries whose server thread 404s: closed without a decision
+    held: int = 0  # open cards waiting on answers to their questions (no Gmail draft yet)
     outcomes_inserted: int = 0
     people_refreshed: int = 0  # person memory pages written this cycle
     errors: list[str] = field(default_factory=list)
@@ -154,12 +156,18 @@ class WatchReport:
         if self.cards_gone:
             lines.append(f"  cards gone from the server: {self.cards_gone}")
         if self.submitted:
-            items = "; ".join(f'{s.kind} "{s.subject or "(no subject)"}"' for s in self.submitted)
+            items = "; ".join(
+                f'{s.kind} "{s.subject or "(no subject)"}"'
+                + (" (questions first)" if s.held else "")
+                for s in self.submitted
+            )
             lines.append(f"  submitted {len(self.submitted)}: {items}")
         else:
             lines.append("  submitted: none")
         if self.already_submitted:
             lines[-1] += f" ({self.already_submitted} already in the inbox)"
+        if self.held:
+            lines.append(f"  held (questions first, not in Gmail yet): {self.held}")
         if self.server_reachable is False:
             lines.append("  server: unreachable, submission skipped this cycle")
         if self.people_refreshed:
@@ -347,6 +355,9 @@ def run_once(
     if submit:
         _submit_candidates(conn, emails, server, http, now, report, state_file or state_path())
 
+    # 3c. cards whose draft is held back for questions
+    _count_held(conn, report, state_file or state_path(), now)
+
     # 4. link outcomes
     try:
         report.outcomes_inserted = int(_step(conn, link_outcomes).total_inserted)
@@ -354,6 +365,39 @@ def run_once(
         report.errors.append(_err("outcomes", exc))
 
     return report
+
+
+def _count_held(conn, report: WatchReport, path: Path, now: datetime) -> None:
+    """Count the open cards whose latest draft is held (ask-first), and mark the ones
+    submitted this cycle. A draft written after submission is seen on a later cycle."""
+    try:
+        open_cards = {
+            key: entry
+            for key, entry in load_state(path, now).items()
+            if entry.get("langgraph_thread_id")
+            and not entry.get("card_closed")
+            and not entry.get("resolved_label")
+        }
+        if not open_cards:
+            return  # no card waiting: no database round trip
+
+        def work(cn) -> set[str]:
+            found: set[str] = set()
+            for key, entry in open_cards.items():
+                draft = _find_draft(cn, key, entry.get("kind"), entry.get("message_id"))
+                if draft is None or latest_label(cn, draft["id"]) is not None:
+                    continue
+                if is_held(cn, draft["id"]):
+                    found.add(key)
+            return found
+
+        held = _step(conn, work)
+    except Exception as exc:  # noqa: BLE001
+        report.errors.append(_err("held cards", exc))
+        return
+    report.held = len(held)
+    for sub in report.submitted:
+        sub.held = sub.relay_thread_id in held
 
 
 def _resolve_step(
@@ -689,6 +733,8 @@ def _resolve_entry(
             draft = _find_draft(conn, key, entry.get("kind"), entry.get("message_id"))
             if draft is None:
                 return None
+            if is_held(conn, draft["id"]):
+                return None  # ask-first: no Gmail draft exists to compare a reply with
             has_decision = conn.execute(
                 "select 1 from decisions where draft_id = %s", (draft["id"],)
             ).fetchone()

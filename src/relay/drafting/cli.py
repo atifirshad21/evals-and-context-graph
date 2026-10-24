@@ -209,7 +209,7 @@ def _ask(request: dict[str, Any]) -> dict[str, Any]:
     """Show a HumanInterrupt and return the HumanResponse the user picks."""
     action = request["action_request"]
     args, config = action["args"], request["config"]
-    questions, description = split_questions(request.get("description", ""))
+    questions, description = split_questions(request.get("description", ""), args.get("body"))
     typer.echo("")
     if questions:
         typer.echo("The agent needs from you:")
