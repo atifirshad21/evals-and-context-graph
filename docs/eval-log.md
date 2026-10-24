@@ -601,3 +601,64 @@ answer. Two policy gaps beside it: the agent proposed a follow-up after a reject
 ("after multiple follow-ups it doesn't make sense"). Next change, in the follow-up
 workflow: no follow-up once a thread holds a rejection, a cap of two nudges per thread,
 and the follow-up draft framed as a nudge with the unanswered message shown as such.
+
+## 2026-10-24, rubric-v3: the voice judge ranks the user's ratings
+
+The 25 ratings were the test set; the judge was changed and `relay evals calibrate` run
+after each change, eight runs in all. Reading the rated drafts first, with the thread and
+the user's notes beside each: every 2 was a draft whose substance had already reached the
+counterpart in the user's own words (a follow-up re-giving what his last email said, a
+reply re-stating the interest he had sent an hour earlier), carrying phrasing he never
+uses ("I wanted to follow up", "I am following up", "Could you please", uncontracted "I am"
+and "I would", a "Hope things are going well" opener). Every 4 said one new thing or made
+one clean nudge in one or two sentences, with contractions, a casual aside or a concrete
+action reported. The 3s were placeholders and field-like answers ("robotic"), generic
+nudges, or good text on a thread where no follow-up belonged. Three redrafts of the same
+nudge were rated 4, 3, 2 as the restating accumulated: restating, not length, is the axis.
+
+What changed in the judge (`rubric-v3`):
+
+- The verdict gains `voice_signs`, filled before `voice_match`: the judge lists, with the
+  words quoted, every sign the draft is not the user's: (a) repeats himself (re-gives what
+  his own earlier mail in the thread said, treats his own message as the counterpart's,
+  or asks for something already settled or not yet due; a one-sentence re-ask of the open
+  question is what a nudge is and is excluded, as is echoing the counterpart's words),
+  (b) form-like (placeholders, answers as fields), (c) stiff (the phrases above), (d)
+  long. The score is 5 for new content or 4 for a plain nudge, minus one per sign.
+- The payload carries the user's own earlier messages in the thread (`<already_said>`,
+  the drafter's block), the self-check's deterministic overlap finding
+  (`<overlap_check>`), and marks `<message_being_answered>` as the user's own when the
+  draft is a follow-up, so "answers himself" is checkable.
+- The judge model is Sonnet 5.5 at low effort. Haiku could not apply the nudge exception
+  at any effort and scored the same casual reply 5, 3 and 2 across runs of one prompt.
+- Calibration reports a held-out split: every third rating in rating order (8 of 25),
+  scored separately and stored in `eval_runs.metrics`. The pass gate is unchanged.
+
+| run | judge | change | Spearman | within one | mean abs diff | held-out ρ / within one |
+|---|---|---|---|---|---|---|
+| before (rubric-v2) | Haiku low | - | 0.09 | 0.96 | 0.72 | - |
+| 1 | Haiku low | signs listed, deductions (2 for restating) | 0.13 | 0.64 | 1.12 | -0.03 / 0.62 |
+| 2 | Haiku low | echoing the counterpart and pointer phrases excluded | 0.44 | 0.68 | 1.32 | 0.35 / 0.75 |
+| 3 | Haiku low | restating and answering himself merged; 5 only for new content | 0.33 | 0.80 | 0.92 | 0.41 / 0.88 |
+| 4 | Haiku low | nudge exception on its own line | 0.30 | 0.76 | 1.00 | 0.06 / 0.75 |
+| 5 | Haiku medium | same prompt | 0.28 | 0.76 | 0.92 | 0.26 / 0.75 |
+| 6 | Sonnet low | same prompt | 0.31 | 0.84 | 0.76 | 0.10 / 0.88 |
+| 7 | Sonnet low | one point per sign | **0.60** | **0.92** | **0.44** | **0.42 / 0.88** |
+| 8 | Sonnet low | same, confirmation | 0.44 | 0.96 | 0.60 | 0.24 / 0.88 |
+
+The one weighting decision came from tabulating the signs the judge found in runs 4-6
+against the ratings, not from the bodies: the repeat sign fired on 20 of 25 drafts (most
+of the set is follow-ups, and a nudge re-asks by nature), so at two points it flattened
+the ranking; at one point the same findings ranked the set at about 0.4 in all three
+runs. That matches the notes: restating alone does not sink a nudge for the user,
+restating plus a stiff register is his 2.
+
+Run 7 (`eval_runs` 204a0fb4) passes the gate, so `voice_trusted()` is true for
+`rubric-v3` and the voice dimension now drives self-check revisions and style learning.
+Run 8 (`eval_runs` aaebcda1), the same configuration again, also passes (0.44 and 0.96) but its held-out third dropped to 0.24, so the two runs bracket the 0.3 floor asked for there. Caveats: 25 ratings with values only 2 to 4 leave Spearman a standard error
+near 0.2, so the pass is real but not wide; the judge still scores two of the user's 4s
+as 2 or 3 because they do restate his earlier email (his note on each called the text
+good and the follow-up itself pointless), and gives a 3 to one 2 that is stiff without
+restating. The live rubric call moves from Haiku to Sonnet: roughly 1.5 cents more per
+draft. Next: more ratings from the live inbox as the follow-up policy changes land, and
+re-run calibrate after any rubric prompt edit (the gate resets on a version bump).

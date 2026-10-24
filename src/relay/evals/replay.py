@@ -15,7 +15,7 @@ they could be sent, not only on how close the wording is to the human's text.
 
 Cost: one draft-model call per case (two when the self-check revises the candidate), plus
 one judge call for each candidate draft that is not already near-identical to the human's
-text, plus two rubric calls (Haiku) per case (three when revised). Nothing here talks to Gmail.
+text, plus two rubric calls (Sonnet) per case (three when revised). Nothing here talks to Gmail.
 """
 
 from __future__ import annotations

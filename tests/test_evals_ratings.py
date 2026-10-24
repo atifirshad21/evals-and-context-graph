@@ -18,6 +18,7 @@ from relay.evals import cli
 from relay.evals import ratings as ratings_mod
 from relay.evals.ratings import (
     calibration,
+    heldout_pairs,
     insert_rating,
     list_ratings,
     spearman,
@@ -203,6 +204,35 @@ def test_calibration_passes_with_enough_agreeing_ratings_and_stores_the_run(conn
     assert metrics["passed"] is True and metrics["n"] == 16
     assert metrics["spearman"] == pytest.approx(report.spearman)
     assert str(report.run_id)
+
+
+def test_heldout_pairs_takes_every_third_in_rating_order_and_keeps_tied_order():
+    rated_at = [5, 1, 1, 3, 2, 4]  # ratings 1 and 2 share a timestamp: their own order holds
+    user = [10, 11, 12, 13, 14, 15]
+    judged = [20, 21, 22, 23, 24, 25]
+    # rating order: 1 (t=1), 2 (t=1), 4 (t=2), 3 (t=3), 5 (t=4), 0 (t=5); every third: 4, 0
+    assert heldout_pairs(rated_at, user, judged) == [(14, 24), (10, 20)]
+    assert heldout_pairs([1, 2], [1, 2], [1, 2]) == []
+
+
+def test_calibration_reports_the_heldout_third_separately(conn):
+    # 9 drafts, all rated in one transaction (same timestamp), so rating order is draft order:
+    # the held-out third is drafts 3, 6 and 9, where the judge disagrees; the rest agree.
+    pairs = [(1, 1), (2, 2), (3, 1), (4, 4), (5, 5), (1, 5), (2, 2), (3, 3), (4, 2)]
+    _, table = rated_set(conn, pairs)
+    report = calibration(conn, rubric_model=judge_by_body(table))
+    assert report.n == 9 and report.heldout_n == 3
+    assert report.heldout_spearman == pytest.approx(-0.5)  # (3,1), (1,5), (4,2)
+    assert report.heldout_within_one == 0.0
+    assert report.within_one == pytest.approx(6 / 9)
+    metrics = report.metrics()
+    assert metrics["heldout_n"] == 3 and metrics["heldout_within_one"] == 0.0
+    assert metrics["heldout_spearman"] == pytest.approx(-0.5)
+    assert "held-out (every 3rd rating by rating time): n=3, spearman -0.50, within one 0.00" in (
+        report.as_text()
+    )
+    ((stored,),) = conn.execute("select metrics from eval_runs where kind = 'calibration'")
+    assert stored["heldout_n"] == 3
 
 
 def test_calibration_fails_when_the_judge_gives_no_signal(conn):

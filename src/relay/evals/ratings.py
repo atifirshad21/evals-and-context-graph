@@ -45,6 +45,7 @@ TRIGGER_CHARS = 1_200
 MIN_RATED = 15
 MIN_WITHIN_ONE = 0.7
 MIN_SPEARMAN = 0.4
+HELDOUT_EVERY = 3  # every third rating, in rating order, is reported as a held-out split
 TRUST_ENV = "RELAY_VOICE_TRUST"
 CALIBRATION_NAME = "voice-calibration"
 
@@ -209,6 +210,11 @@ class CalibrationReport:
     within_one: float | None = None
     # {user rating: {judge voice_match: drafts}}, string keys so it stores as JSON
     confusion: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Every third rated draft in rating order, scored separately: a judge prompt tuned
+    # against the ratings should still rank these. Reported, not part of `passed`.
+    heldout_n: int = 0
+    heldout_spearman: float | None = None
+    heldout_within_one: float | None = None
     passed: bool = False
     run_id: UUID | None = None
 
@@ -221,6 +227,9 @@ class CalibrationReport:
             "mean_abs_diff": self.mean_abs_diff,
             "within_one": self.within_one,
             "confusion": self.confusion,
+            "heldout_n": self.heldout_n,
+            "heldout_spearman": self.heldout_spearman,
+            "heldout_within_one": self.heldout_within_one,
             "passed": self.passed,
         }
 
@@ -241,6 +250,10 @@ class CalibrationReport:
             row = self.confusion.get(str(u), {})
             lines.append(f"    {u}   " + " ".join(f"{row.get(str(j), 0):>3}" for j in range(1, 6)))
         lines.append(
+            f"  held-out (every {HELDOUT_EVERY}rd rating by rating time): n={self.heldout_n}, "
+            f"spearman {num(self.heldout_spearman)}, within one {num(self.heldout_within_one)}"
+        )
+        lines.append(
             "voice dimension TRUSTED"
             if self.passed
             else "voice dimension NOT trusted (needs n>=15, within-one>=0.7, spearman>=0.4)"
@@ -255,12 +268,13 @@ def _rated_drafts(conn: psycopg.Connection, account_email: str | None) -> list[d
         cur.execute(
             """
             select dr.id as draft_id, dr.thread_id, dr.kind, dr.body, dr.created_at,
-                   dr.trajectory, rt.rating, coalesce(dec.source, 'inbox') as source,
+                   dr.trajectory, rt.rating, rt.rated_at,
+                   coalesce(dec.source, 'inbox') as source,
                    tm.sent_at as trigger_sent_at, rm.sent_at as reply_sent_at
             from drafts dr
             join threads t on t.id = dr.thread_id
             join lateral (
-                select r.rating from draft_ratings r
+                select r.rating, r.created_at as rated_at from draft_ratings r
                 where r.draft_id = dr.id order by r.created_at desc, r.id desc limit 1
             ) rt on true
             left join lateral (
@@ -291,6 +305,15 @@ def _as_of(row: dict[str, Any]) -> Any:
     return row["created_at"]
 
 
+def heldout_pairs(rated_at: list[Any], user: list[int], judged: list[int]) -> list[tuple[int, int]]:
+    """(user rating, judge score) for every HELDOUT_EVERY-th draft in rating order (ties keep
+    the drafts' own order), starting with the third."""
+    order = sorted(range(len(user)), key=lambda i: rated_at[i])
+    return [
+        (user[i], judged[i]) for k, i in enumerate(order) if k % HELDOUT_EVERY == HELDOUT_EVERY - 1
+    ]
+
+
 def calibration(
     conn: psycopg.Connection,
     *,
@@ -308,6 +331,7 @@ def calibration(
     report = CalibrationReport(rated=len(rows))
     user: list[int] = []
     judged: list[int] = []
+    rated_at: list[Any] = []
     for row in rows:
         bundle = ctx.gather(conn, row["thread_id"], as_of=_as_of(row))
         if not bundle.messages:
@@ -327,6 +351,7 @@ def calibration(
             continue
         user.append(row["rating"])
         judged.append(verdict.voice_match)
+        rated_at.append(row["rated_at"])
 
     report.n = len(user)
     if user:
@@ -337,6 +362,13 @@ def calibration(
         for u, j in zip(user, judged, strict=True):
             cell = report.confusion.setdefault(str(u), {})
             cell[str(j)] = cell.get(str(j), 0) + 1
+        held = heldout_pairs(rated_at, user, judged)
+        report.heldout_n = len(held)
+        if held:
+            report.heldout_within_one = sum(abs(j - u) <= 1 for u, j in held) / len(held)
+            report.heldout_spearman = spearman(
+                [float(u) for u, _ in held], [float(j) for _, j in held]
+            )
     report.passed = bool(
         report.n >= MIN_RATED
         and report.within_one is not None
