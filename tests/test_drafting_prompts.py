@@ -20,7 +20,7 @@ from test_drafting_support import add_feedback, add_message, add_thread, day, se
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v6"
+    assert DRAFT_PROMPT_VERSION == "draft-v7"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile

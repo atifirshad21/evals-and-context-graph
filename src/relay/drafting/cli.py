@@ -172,7 +172,14 @@ def _answered_elsewhere(
 
 def _make_graph(conn: psycopg.Connection):
     """Build the graph with the default models. Tests replace this."""
-    return build_graph(conn, checkpointer=InMemorySaver(), rubric_model=AnthropicRubricModel())
+    from relay.drafting.model import AnthropicFactsModel
+
+    return build_graph(
+        conn,
+        checkpointer=InMemorySaver(),
+        rubric_model=AnthropicRubricModel(),
+        facts_model=AnthropicFactsModel(),
+    )
 
 
 def _edit_body(text: str) -> str:
@@ -569,3 +576,176 @@ def style_seed(
     if out is not None:
         out.write_text(report.profile_md)
         typer.echo(f"profile written to {out}")
+
+
+facts_app = typer.Typer(help="User facts: what you have told the agent about yourself.")
+app.add_typer(facts_app, name="facts")
+
+_FactsEmail = Annotated[str, typer.Option("--email", help="Mailbox the facts belong to.")]
+
+
+def _facts_model():
+    """The Haiku fact extractor (lazy: no API key until it is called). Tests replace this."""
+    from relay.drafting.model import AnthropicFactsModel
+
+    return AnthropicFactsModel()
+
+
+def _fact_line(f) -> str:
+    until = f.valid_to.strftime("%Y-%m-%d") if f.valid_to else "-"
+    value = f.value if f.value != "" else "(forgotten)"
+    return (
+        f"{f.key}\t{value}\t{f.kind}\tstable={str(f.stable).lower()}\tvalid_to={until}\t"
+        f"{f.source_kind}\t{f.created_at:%Y-%m-%d %H:%M}"
+    )
+
+
+@facts_app.command("list")
+def facts_list(
+    email: _FactsEmail,
+    all_rows: Annotated[
+        bool, typer.Option("--all", help="Every stored row, newest first, not just the current.")
+    ] = False,
+) -> None:
+    """Print the facts in force for the mailbox (or, with --all, every row)."""
+    from relay.drafting.facts import all_facts, current_facts
+
+    with db.connect() as conn:
+        facts = all_facts(conn, email) if all_rows else current_facts(conn, email)
+    if not facts:
+        typer.echo("no facts stored" if all_rows else "no facts in force")
+        return
+    for f in facts:
+        typer.echo(_fact_line(f))
+
+
+@facts_app.command("add")
+def facts_add(
+    key: Annotated[str, typer.Argument(help="Short snake_case name, e.g. notice_period.")],
+    value: Annotated[str, typer.Argument(help="The fact, e.g. 'two weeks'.")],
+    email: _FactsEmail,
+    kind: Annotated[str, typer.Option("--kind", help="Gap kind of the fact.")] = "user_status",
+    volatile: Annotated[
+        bool, typer.Option("--volatile", help="True only for a while: needs --expires-days.")
+    ] = False,
+    expires_days: Annotated[
+        int | None, typer.Option("--expires-days", min=1, help="Days a volatile fact stays true.")
+    ] = None,
+) -> None:
+    """Store a fact by hand (source manual). A newer row for the same key supersedes."""
+    from datetime import UTC, timedelta
+
+    from relay.drafting.facts import FACT_KINDS, MAX_VALUE_CHARS, Fact, insert_facts, normalize_key
+
+    norm = normalize_key(key)
+    clean = value.strip()
+    if not norm:
+        raise typer.BadParameter("must contain letters or digits", param_hint="KEY")
+    if not clean or len(clean) > MAX_VALUE_CHARS:
+        raise typer.BadParameter(f"must be 1 to {MAX_VALUE_CHARS} characters", param_hint="VALUE")
+    if kind not in FACT_KINDS:
+        raise typer.BadParameter(f"must be one of {', '.join(FACT_KINDS)}", param_hint="--kind")
+    if volatile and expires_days is None:
+        raise typer.BadParameter("a volatile fact needs --expires-days", param_hint="--volatile")
+    if expires_days is not None and not volatile:
+        raise typer.BadParameter("only a volatile fact expires", param_hint="--expires-days")
+    now = datetime.now(UTC)
+    valid_to = now + timedelta(days=expires_days) if volatile and expires_days else None
+    with db.connect() as conn:
+        (stored,) = insert_facts(
+            conn,
+            [
+                Fact(
+                    account_email=email,
+                    kind=kind,
+                    key=norm,
+                    value=clean,
+                    stable=not volatile,
+                    valid_from=now,
+                    valid_to=valid_to,
+                    source_kind="manual",
+                )
+            ],
+        )
+    typer.echo(f"stored {_fact_line(stored)}")
+
+
+@facts_app.command("forget")
+def facts_forget(
+    key: Annotated[str, typer.Argument(help="The fact to retract.")],
+    email: _FactsEmail,
+) -> None:
+    """Retract a fact: appends a row with an empty value (nothing is deleted)."""
+    from relay.drafting.facts import Fact, current_facts, insert_facts, normalize_key
+
+    norm = normalize_key(key)
+    with db.connect() as conn:
+        current = {f.key: f for f in current_facts(conn, email)}
+        if norm not in current:
+            typer.echo(f"Error: no current fact {norm!r} for {email}.", err=True)
+            raise typer.Exit(1)
+        old = current[norm]
+        insert_facts(
+            conn,
+            [
+                Fact(
+                    account_email=email,
+                    kind=old.kind,
+                    key=norm,
+                    value="",
+                    stable=old.stable,
+                    source_kind="manual",
+                )
+            ],
+        )
+    typer.echo(f"forgot {norm} for {email}")
+
+
+@facts_app.command("backfill")
+def facts_backfill(
+    email: Annotated[
+        str | None, typer.Option("--email", help="Limit to one mailbox (default: all).")
+    ] = None,
+    since_days: Annotated[
+        int, typer.Option("--since-days", min=1, help="Read decisions from this many days.")
+    ] = 90,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Call the model and print facts; store nothing.")
+    ] = False,
+) -> None:
+    """Extract facts from past Agent Inbox edits and responses (one Haiku call each).
+
+    Only edits of drafts that had placeholders or questions, and responses to drafts that had
+    questions, are read; the rest make no call. Decisions are processed oldest first, so a
+    later answer supersedes an earlier one for the same key. Costs credits; start with
+    --dry-run.
+    """
+    from relay.drafting.facts import extract_from_decision
+
+    model = _facts_model()
+    found = total = 0
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            select d.id, d.label, t.subject, d.created_at
+            from decisions d
+            join drafts dr on dr.id = d.draft_id
+            join threads t on t.id = dr.thread_id
+            join accounts a on a.id = t.account_id
+            where d.source = 'inbox' and d.label in ('edit', 'respond')
+              and d.created_at >= now() - make_interval(days => %(days)s)
+              and (%(email)s::text is null or a.email = lower(%(email)s::text))
+            order by d.created_at asc, d.id
+            """,
+            {"days": since_days, "email": email},
+        ).fetchall()
+        for decision_id, label, subject, created_at in rows:
+            facts = extract_from_decision(
+                conn, decision_id, model=model, dry_run=dry_run, source_kind="backfill"
+            )
+            total += len(facts)
+            found += bool(facts)
+            shown = ", ".join(f"{f.key}={f.value!r}" for f in facts) or "no facts"
+            typer.echo(f"{created_at:%Y-%m-%d} {label:7} {subject or '(no subject)'}: {shown}")
+    verb = "would store" if dry_run else "stored"
+    typer.echo(f"{len(rows)} decision(s) read, {found} with facts, {verb} {total} fact(s)")

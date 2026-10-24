@@ -35,6 +35,7 @@ from psycopg.rows import dict_row
 
 from relay.drafting import context as ctx
 from relay.drafting.backfill import ACCEPT_THRESHOLD, similarity
+from relay.drafting.facts import Fact, asked_about_known_fact
 from relay.drafting.graph import DraftModel, model_name
 from relay.drafting.judge import JudgeModel, classify_edit
 from relay.drafting.model import (
@@ -86,6 +87,9 @@ class Candidate:
     # Replace the style profile in every case's context (a proposed profile, not stored).
     # None: the profile stored as of each draft.
     style_profile_override: str | None = None
+    # Replace the user facts in every case's context, whatever the case's as-of time (the
+    # facts now, or a proposed set). None: the facts written before each draft.
+    user_facts_override: list[Fact] | None = None
 
 
 @dataclass
@@ -112,6 +116,8 @@ class CaseResult:
     candidate_rubric: dict[str, Any] | None = None
     # the candidate draft failed the self-check and was revised once (drafting.selfcheck)
     candidate_revised: bool = False
+    # the candidate's questions name a key or value of a user fact it was given
+    candidate_asked_known_fact: bool = False
 
     @property
     def delta(self) -> float:
@@ -172,6 +178,11 @@ class ReplayReport:
     def asked(self) -> int:
         """Candidate drafts that came with questions for the user."""
         return sum(1 for c in self.cases if c.candidate_questions)
+
+    @property
+    def asked_about_known_fact(self) -> int:
+        """Candidate drafts that asked about something an injected user fact already answers."""
+        return sum(1 for c in self.cases if c.candidate_asked_known_fact)
 
     @property
     def revised(self) -> int:
@@ -297,6 +308,7 @@ class ReplayReport:
                 "unchanged": self.unchanged,
                 "trajectory_mismatches": self.trajectory_mismatches,
                 "asked": self.asked,
+                "asked_about_known_fact": self.asked_about_known_fact,
                 "revised": self.revised,
                 "baseline_asked": self.baseline_asked,
                 "candidate_mean_asked": self.candidate_mean_asked,
@@ -332,7 +344,12 @@ class ReplayReport:
             + (f", effort {cand.effort}" if cand.effort else "")
             + f"; judge: {self.judge_model or 'default'}"
             + ("; custom system prompt" if cand.system_prompt is not None else "")
-            + ("; custom style profile" if cand.style_profile_override is not None else ""),
+            + ("; custom style profile" if cand.style_profile_override is not None else "")
+            + (
+                f"; user facts overridden ({len(cand.user_facts_override)})"
+                if cand.user_facts_override is not None
+                else ""
+            ),
             f"cases: {self.n}, skipped: {len(self.skipped)}, errors: {len(self.errors)}",
             "",
             "similarity to the human's text   baseline  candidate",
@@ -344,6 +361,8 @@ class ReplayReport:
             "drafts that asked the user questions (asking costs similarity: the human's real "
             "text had the answers)",
             f"  asked: {self.baseline_asked} of {self.n}      {self.asked} of {self.n}",
+            f"  asked about a fact the user already gave us: {self.asked_about_known_fact} of "
+            f"{self.n}",
             f"candidate drafts revised by the self-check: {self.revised} of {self.n}",
             f"  mean, asked                    {num(self.baseline_mean_asked):>8}  "
             f"{num(self.candidate_mean_asked):>9}",
@@ -585,6 +604,8 @@ def replay(
             continue
         if candidate.style_profile_override is not None:
             bundle.style_profile = candidate.style_profile_override
+        if candidate.user_facts_override is not None:
+            bundle.user_facts = list(candidate.user_facts_override)
 
         band = band_for(conn, bundle) if rubric_model is not None else None
         trigger = trigger_text(bundle, row["kind"])
@@ -651,6 +672,9 @@ def replay(
                 baseline_rubric=baseline_rubric,
                 candidate_rubric=candidate_rubric,
                 candidate_revised=check.revised,
+                candidate_asked_known_fact=asked_about_known_fact(
+                    list(out.questions), bundle.user_facts
+                ),
             )
         )
     return report

@@ -34,6 +34,7 @@ from relay.drafting.answered import counterpart_emails, user_replied_after
 from relay.drafting.backfill import ACCEPT_THRESHOLD, MIN_REPLY_CHARS, similarity
 from relay.drafting.cli import pending_candidates
 from relay.drafting.context import gather
+from relay.drafting.facts import FactsModel, try_extract
 from relay.drafting.gmail_sync import is_open, remove_gmail_draft
 from relay.drafting.graph import model_name
 from relay.drafting.judge import JudgeModel, classify_edit, compute_diff, judge_record
@@ -278,6 +279,7 @@ def run_once(
     judge_model: JudgeModel | None = None,
     delete_gmail_draft: Callable[..., Any] | None = None,
     person_model: people_memory.PersonModel | None = None,
+    facts_model: FactsModel | None = None,
 ) -> WatchReport:
     """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
     connection with one reconnect retry; pass a connection (tests) to use it throughout."""
@@ -335,7 +337,8 @@ def run_once(
 
     # 3a. cards the user already answered in Gmail become decisions and are closed
     _resolve_step(conn, http, server, now, report, state_file or state_path(), judge_model,
-                  close_cards=submit, delete_gmail_draft=delete_gmail_draft)  # fmt: skip
+                  close_cards=submit, delete_gmail_draft=delete_gmail_draft,
+                  facts_model=facts_model)  # fmt: skip
 
     # 3b. submit threads that want a draft; first refresh the memory pages of their
     # counterparts (a Haiku call per stale person, at most PEOPLE_PER_CYCLE)
@@ -364,6 +367,7 @@ def _resolve_step(
     *,
     close_cards: bool,
     delete_gmail_draft: Callable[..., Any] | None = None,
+    facts_model: FactsModel | None = None,
 ) -> None:
     try:
         state = load_state(path, now)
@@ -381,6 +385,7 @@ def _resolve_step(
             server=server,
             now=now,
             delete_gmail_draft=delete_gmail_draft,
+            facts_model=facts_model,
         )
         report.cards_gone = sum(
             1 for k, e in state.items() if e.get("resolved_label") == CARD_GONE and k not in before
@@ -723,7 +728,7 @@ def _resolve_entry(
                         # the judge call is slow: the connection may be gone by now
                         conn = _ensure_alive(conn, reconnect, owned)
             if not dry_run:
-                repo.insert_decision(
+                decision = repo.insert_decision(
                     conn,
                     Decision(
                         draft_id=draft["id"],
@@ -736,6 +741,8 @@ def _resolve_entry(
                         source="inbox",
                     ),
                 )
+                if label == "edit":  # what the user typed in may answer the draft's gaps
+                    try_extract(conn, decision.id, judge_box.get("facts"))
                 # The user answered by hand (or sent our draft, which Gmail already removed):
                 # the agent's Gmail draft must not linger. A 404 on delete still logs.
                 _drop_gmail_draft(conn, draft["id"], delete_gmail_draft, errors, key)
@@ -787,6 +794,7 @@ def resolve_answered(
     server: str = DEFAULT_SERVER,
     now: datetime | None = None,
     delete_gmail_draft: Callable[..., Any] | None = None,
+    facts_model: FactsModel | None = None,
 ) -> tuple[list[Resolution], list[str]]:
     """Turn replies the user sent from Gmail into decisions, then close their cards.
 
@@ -807,7 +815,7 @@ def resolve_answered(
     server = server.rstrip("/")
     resolutions: list[Resolution] = []
     errors: list[str] = []
-    judge_box: dict[str, Any] = {"judge": judge_model}
+    judge_box: dict[str, Any] = {"judge": judge_model, "facts": facts_model}
     server_down = False
 
     for key, entry in state.items():
@@ -893,6 +901,13 @@ def _person_model(no_people: bool) -> people_memory.PersonModel | None:
     return None if no_people else people_memory.AnthropicPersonModel()
 
 
+def _facts_model() -> FactsModel:
+    """Haiku fact extractor (lazy: no API key is needed until an edit has something to read)."""
+    from relay.drafting.model import AnthropicFactsModel
+
+    return AnthropicFactsModel()
+
+
 @app.command("once")
 def once_command(
     server: _Server = DEFAULT_SERVER,
@@ -909,6 +924,7 @@ def once_command(
         since_days=since_days,
         submit=not no_submit,
         person_model=_person_model(no_people),
+        facts_model=_facts_model(),
     )
     typer.echo(report.as_text())
     for email in report.auth_failed:
@@ -928,4 +944,5 @@ def loop_command(
         server_url=server,
         since_days=since_days,
         person_model=_person_model(no_people),
+        facts_model=_facts_model(),
     )

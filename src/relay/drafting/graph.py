@@ -37,6 +37,7 @@ from relay import preferences as prefs_mod
 from relay import repo
 from relay.drafting import context as ctx
 from relay.drafting.calibration import compute_base_rates
+from relay.drafting.facts import FactsModel, try_extract
 from relay.drafting.gmail_sync import (
     current_gmail_draft_id,
     delete_tolerating_404,
@@ -244,6 +245,7 @@ def build_graph(
     intent_model: prefs_mod.IntentModel | None = None,
     delete_gmail_draft: GmailDeleteFn | None = None,
     rubric_model: RubricModel | None = None,
+    facts_model: FactsModel | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
     is needed until a node calls one); `create_gmail_draft` and `delete_gmail_draft`
@@ -252,6 +254,9 @@ def build_graph(
     `intent_model` classifies respond notes the prefix rules do not recognise.
     `rubric_model` lets the draft's self-check use the rubric judge; `None` (the default
     here, so tests never call a model) runs the deterministic checks only. The `graph()`
+    factory and the CLI pass the real one.
+    `facts_model` extracts what the user told us about themselves from an edit or a respond
+    note (drafting.facts); `None` (the default here) skips extraction, and the `graph()`
     factory and the CLI pass the real one."""
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
@@ -383,6 +388,8 @@ def build_graph(
         row = repo.insert_decision(conn, event)
         if intent is not None:
             prefs_mod.record_label(conn, row.id, intent)
+        if row.label in ("edit", "respond"):
+            try_extract(conn, row.id, facts_model)  # best effort: never fails the decision
         return {
             "decision": row.model_dump(mode="json"),
             "final": final,
@@ -508,9 +515,12 @@ def build_graph(
 @functools.cache
 def _default_graph():
     from relay import db
+    from relay.drafting.model import AnthropicFactsModel
     from relay.drafting.rubric import AnthropicRubricModel
 
-    return build_graph(db.connect(), rubric_model=AnthropicRubricModel())
+    return build_graph(
+        db.connect(), rubric_model=AnthropicRubricModel(), facts_model=AnthropicFactsModel()
+    )
 
 
 def graph():

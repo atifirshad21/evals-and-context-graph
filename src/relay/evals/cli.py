@@ -19,6 +19,7 @@ app = typer.Typer(help="Evals: link outcomes to decisions and score drafts by re
 EmailOption = typer.Option(None, "--email", help="Limit to one account email address.")
 EFFORTS = ("low", "medium", "high")
 SOURCES = ("backfill", "inbox")
+FACTS_CHOICES = ("asof", "latest")
 
 
 @app.command()
@@ -105,6 +106,14 @@ def replay_cmd(
             "or a markdown file. Omitted: the profile stored as of each draft.",
         ),
     ] = None,
+    facts: Annotated[
+        str,
+        typer.Option(
+            "--facts",
+            help="User facts for every case: asof (default: the facts written before each "
+            "draft) or latest (the facts in force now, needs --email).",
+        ),
+    ] = "asof",
     no_rubric: bool = typer.Option(
         False,
         "--no-rubric",
@@ -123,6 +132,10 @@ def replay_cmd(
         raise typer.BadParameter(f"must be one of {', '.join(EFFORTS)}", param_hint="--effort")
     if source is not None and source not in SOURCES:
         raise typer.BadParameter(f"must be one of {', '.join(SOURCES)}", param_hint="--source")
+    if facts not in FACTS_CHOICES:
+        raise typer.BadParameter(f"must be one of {', '.join(FACTS_CHOICES)}", param_hint="--facts")
+    if facts == "latest" and not email:
+        raise typer.BadParameter("latest needs --email", param_hint="--facts")
     system_prompt = system_prompt_file.read_text() if system_prompt_file else None
     if system_prompt is not None and not system_prompt.strip():
         raise typer.BadParameter("file is empty", param_hint="--system-prompt-file")
@@ -132,10 +145,17 @@ def replay_cmd(
         model_name=model,
         effort=effort,
     )
-    style_config: dict = {}
+    run_config: dict = {}
     with db.connect() as conn:
+        if facts == "latest":
+            from relay.drafting.facts import current_facts
+
+            now_facts = current_facts(conn, email)  # type: ignore[arg-type]
+            candidate = dataclasses.replace(candidate, user_facts_override=now_facts)
+            run_config = {"facts": "latest", "facts_n": len(now_facts)}
         if style_profile is not None:
-            override, style_config = _style_override(conn, style_profile, email)
+            override, style_extra = _style_override(conn, style_profile, email)
+            run_config = {**run_config, **style_extra}
             candidate = dataclasses.replace(candidate, style_profile_override=override)
         report = replay_mod.replay(
             conn,
@@ -156,7 +176,7 @@ def replay_cmd(
                     "effort": effort,
                     "source": source,
                     "limit": limit,
-                    **style_config,
+                    **run_config,
                 },
                 {
                     "n": report.n,
@@ -168,6 +188,7 @@ def replay_cmd(
                     "regressed": report.regressed,
                     "unchanged": report.unchanged,
                     "asked": report.asked,
+                    "asked_about_known_fact": report.asked_about_known_fact,
                     **report.rubric_metrics(),
                 },
             )

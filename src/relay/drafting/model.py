@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 import anthropic
 import pydantic
 
+from relay.drafting.facts import ExtractedFacts, FactsPayload
 from relay.drafting.judge import EditVerdict, JudgePayload
 from relay.drafting.prompts import DraftOutput, DraftPayload
 from relay.triage.model import _api_key
@@ -94,4 +95,17 @@ class AnthropicJudgeModel(_StructuredModel):
         super().__init__(model, client)
 
     def invoke(self, payload: JudgePayload) -> EditVerdict:
+        return self._parse(payload.system, payload.user)
+
+
+class AnthropicFactsModel(_StructuredModel):
+    """Pulls the facts about the user out of what they wrote into a draft or a note."""
+
+    output_type = ExtractedFacts
+    effort = "low"
+
+    def __init__(self, model: str = JUDGE_MODEL, client: Any | None = None) -> None:
+        super().__init__(model, client)
+
+    def invoke(self, payload: FactsPayload) -> ExtractedFacts:
         return self._parse(payload.system, payload.user)

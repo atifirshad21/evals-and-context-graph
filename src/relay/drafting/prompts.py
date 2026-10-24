@@ -12,10 +12,11 @@ from pydantic import BaseModel, Field
 from relay import preferences as prefs_mod
 from relay.drafting.calibration import BaseRates
 from relay.drafting.context import ContextBundle, Exemplar, MeetingContext, one_line
+from relay.drafting.facts import render_fact
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v6"
+DRAFT_PROMPT_VERSION = "draft-v7"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -65,6 +66,13 @@ is missing from the context and has to be looked up.
 context item (message, meeting fact, person page, preference). If it does not, do not write \
 it: leave a bracketed placeholder and add a question. Never describe the user's own work \
 from assumption.
+- Facts in <user_facts> are things the user has told us about themselves (their notice \
+period, work authorization, onsite preference and so on). Answer from them before asking: \
+when one covers what the message asks, use it in the body and cite it as `fact-N` (its tag) \
+as the `source_tag` in `checks.user_claims`. A question in `questions` about something a \
+fact already answers is a mistake. A fact marked stable="false" is only true for a while \
+(see until); if it has lapsed or does not fit the thread, treat it as unknown. If a fact \
+conflicts with the thread, trust the thread and say so in the rationale.
 - Past human decisions on this contact show what the user accepted, edited, or sent \
 back with a note. Learn from them: a "missing_context" edit means the user had to add \
 facts you lacked; a "style_tone" edit means the facts were right but the wording was not.
@@ -73,9 +81,9 @@ facts you lacked; a "style_tone" edit means the facts were right but the wording
 Order of work (the output fields are generated in this order, so think before you write):
 1. Fill `checks` first. In `user_claims` list every sentence the body will make about what the \
 user has done, built, decided, prefers or will do, with the context tag it rests on (msg-3, \
-meeting-1, decision-2, person-1, style-1 ...) as `source_tag`, or null when no context item \
-backs it. In `style_rules_applied` list the rules from <style_profile> that apply to this \
-reply (openers, length, structure, sign-off, never-do rules).
+meeting-1, decision-2, person-1, fact-1, style-1 ...) as `source_tag`, or null when no \
+context item backs it. In `style_rules_applied` list the rules from <style_profile> that \
+apply to this reply (openers, length, structure, sign-off, never-do rules).
 2. Any user claim whose `source_tag` is null must not appear in the body. Replace it with a \
 bracketed placeholder that names the fact and add one specific question for it to `questions`.
 3. Then write the body, obeying every rule listed in `style_rules_applied`. If a rule forbids \
@@ -240,6 +248,18 @@ def _person_block(bundle: ContextBundle) -> str:
         "earlier mail and meetings; it may be incomplete or out of date, and the thread wins "
         'when they disagree">\n'
         f"{bundle.person_page.strip()}\n</person_memory>\n"
+    )
+
+
+def _facts_block(bundle: ContextBundle) -> str:
+    """What the user has told us about themselves, one tagged line per fact. Empty when none."""
+    if not bundle.user_facts:
+        return ""
+    lines = "\n".join(render_fact(f"fact-{i}", f) for i, f in enumerate(bundle.user_facts, 1))
+    return (
+        '\n<user_facts purpose="things the user told us about themselves in earlier edits and '
+        'answers; use them instead of asking again, cite them as fact-N">\n'
+        f"{lines}\n</user_facts>\n"
     )
 
 
@@ -418,7 +438,7 @@ to: {to}
 <counterpart>
 {_counterpart_block(bundle)}
 </counterpart>
-{_person_block(bundle)}
+{_person_block(bundle)}{_facts_block(bundle)}
 <thread oldest_first="true">
 {_thread_block(bundle)}
 </thread>

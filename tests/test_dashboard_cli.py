@@ -170,7 +170,7 @@ def test_replay_records_one_row(replay_env):
     assert config == {"model": "claude-x", "effort": "low", "source": "backfill", "limit": 7}
     assert set(stats) == {
         "n", "baseline_mean", "candidate_mean", "baseline_median", "candidate_median",
-        "improved", "regressed", "unchanged", "asked",
+        "improved", "regressed", "unchanged", "asked", "asked_about_known_fact",
         "baseline_sendable_rate", "candidate_sendable_rate",
         "baseline_rubric_mean", "candidate_rubric_mean",
     }  # fmt: skip

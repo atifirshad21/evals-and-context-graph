@@ -23,6 +23,7 @@ EXPECTED_TABLES = {
     "meeting_facts",
     "person_memory",
     "style_profiles",
+    "user_facts",
     "schema_migrations",
 }
 

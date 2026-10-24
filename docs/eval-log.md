@@ -403,3 +403,40 @@ draft-v6, and treat the rubric as a correctness gate only until step 3.
 
 Also today: the Supabase database was 277 MB; the full-text index from migration 0011
 was 116 MB of that and had never been scanned, so migration 0012 drops it.
+
+## 2026-10-23, step 2: user-facts memory
+
+Facts the user types into an edit or an Agent Inbox answer were not stored anywhere, so
+the next recruiter got the same four placeholders. Migration 0013 adds `user_facts`, an
+append-only table keyed by a short name (notice_period, work_authorization,
+onsite_preference, ...): the latest row per key wins, an empty value retracts, volatile
+kinds (availability, user_decision) carry a `valid_to`. After an edit that filled a
+placeholder, or an answer to a question the draft asked, one Haiku call extracts the facts
+the user supplied (`facts-v1`); the prompt rules out thread context (who forwarded what,
+who should reply), which the first dry run had mistaken for a fact. Facts are about the
+user, not a mailbox, so both accounts read the same set. The drafter (draft-v7) gets a
+`<user_facts>` block with `fact-N` tags it must cite in `checks.user_claims`, and is told
+to answer from facts before asking. `relay draft facts list|add|forget|backfill`.
+
+Backfill over the four live inbox decisions stored three facts, all from the recruiter
+edit of 2026-10-23: notice period, onsite preference in SF, open to similar roles.
+
+Measured on that recruiter thread (the one live edit so far), replayed with the facts
+hidden and then injected:
+
+| | facts hidden | facts injected |
+|---|---|---|
+| placeholders in the draft | 4 | 1 |
+| questions asked | 4 | 1 (work authorization, never supplied) |
+| similarity to the real reply | 0.58 | 0.65 |
+
+On the 25 backfill cases, with the seeded profile and current facts: similarity 0.39 /
+0.42 (the best row so far, up from 0.37 / 0.40 for v6 + seed), asked 12 of 25, asked
+about a known fact 0 of 25, sendable 0.36, rubric mean 0.72, 15 of 25 revised. The
+backfill cases predate the facts, so the gain there is the v7 wording plus noise; the
+recruiter thread is the real evidence. The next placeholder the user fills in becomes a
+fact within the same loop cycle.
+
+Also today: `relay gmail prune --apply --vacuum full` removed 6,763 promotional and
+second-account messages and 6,544 empty threads; database 277 MB to 72 MB, every draft,
+decision and outcome intact.

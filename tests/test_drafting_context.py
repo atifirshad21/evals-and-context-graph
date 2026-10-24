@@ -71,6 +71,7 @@ def test_trajectory_lists_the_ids_read(conn):
         "preferences",
         "person_memory_version",
         "style_profile_version",
+        "user_facts",
     }
     assert t["person_memory_version"] is None
     assert t["preferences"] == []

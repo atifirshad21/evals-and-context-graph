@@ -25,6 +25,7 @@ from pydantic import TypeAdapter
 from relay import preferences as prefs_mod
 from relay import repo
 from relay.drafting import style as style_mod
+from relay.drafting.facts import Fact, current_facts
 from relay.drafting.quoting import strip_quoted
 from relay.models import DraftKind, Message
 from relay.people.resolve import person_addresses, resolve_person
@@ -164,6 +165,8 @@ class ContextBundle:
     style_profile: str | None = None  # the mailbox's style profile as of `as_of`; None: default
     style_profile_version: int | None = None
     style_group: str | None = None  # relationship group of the counterpart (None: unknown)
+    # what the user has told us about themselves, in force as of `as_of` (drafting.facts)
+    user_facts: list[Fact] = field(default_factory=list)
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -191,6 +194,7 @@ class ContextBundle:
             "preferences": [str(p.decision_id) for p in self.preferences],
             "person_memory_version": self.person_memory_version,
             "style_profile_version": self.style_profile_version,
+            "user_facts": [str(f.id) for f in self.user_facts],
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -232,6 +236,8 @@ class ContextBundle:
             out.append(
                 ("person-1", f"memory page about {self.counterpart.name or 'the counterpart'}")
             )
+        for i, f in enumerate(self.user_facts, 1):
+            out.append((f"fact-{i}", f"the user's {f.key.replace('_', ' ')}: {f.value}"))
         for i, m in enumerate(self.messages, 1):
             who = "user" if m.direction == "outbound" else (m.from_email or "unknown")
             text = one_line(m.snippet or m.body_text, 80)
@@ -938,4 +944,5 @@ def gather(
         style_profile=style_md,
         style_profile_version=style_version,
         style_group=style_group,
+        user_facts=current_facts(conn, thread["email"], as_of=as_of),
     )
