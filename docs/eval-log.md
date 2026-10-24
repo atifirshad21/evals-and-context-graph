@@ -601,3 +601,34 @@ answer. Two policy gaps beside it: the agent proposed a follow-up after a reject
 ("after multiple follow-ups it doesn't make sense"). Next change, in the follow-up
 workflow: no follow-up once a thread holds a rejection, a cap of two nudges per thread,
 and the follow-up draft framed as a nudge with the unanswered message shown as such.
+
+## 2026-10-24, follow-ups as nudges (draft-v9, triage-silence-v2)
+
+From the rating notes and the numbers behind them: all 33 follow-up drafts were keyed to
+the user's own last message, every one of the 9 the user acted on was ignored, 8 sat on
+threads already holding a rejection, 7 on threads he had already nudged twice or more.
+
+Three changes. The silence detector now skips a thread the counterpart has closed (a
+rejection phrase in the newest inbound message: "other candidates", "decided to move
+forward with another", "regret to inform", 15 patterns) and a thread with two nudges
+already sent, and reports both in the cycle line (`followups: N new (closed X, capped
+Y)`). The drafter gets the follow-up as what it is: the unanswered message is marked as
+the user's own with the days of silence and the nudges sent, and the task is a one-to-
+three sentence nudge, the last one shorter with an easy out. The card shows "Your message
+from <date>, unanswered for N days" with its first lines, and reply cards now show the
+message being answered the same way.
+
+`relay triage followups --audit` replays today's rules over the past follow-up drafts:
+of 33, 7 would have been blocked as closed and 3 as capped, 23 allowed. The first live
+cycle on the new rules capped two threads and proposed none. Known gap: a rejection sent
+in a different thread by a teammate is not seen; that needs an edge between threads about
+the same application.
+
+Reply drafts are unaffected by construction (the only reply-visible change is two
+sentences scoped to follow-ups), and two v9 replays of the 25 reply cases agree with
+each other: sendable 0.32 and 0.36, correctness 0.72 and 0.72, repetition 0.04 and 0.00,
+similarity 0.38 and 0.36. The v8 run's 0.52 sendable the day before was therefore a high
+draw of the same prompt family, whose sendable has ranged 0.24 to 0.52 across nine runs.
+Rule from now on: a sendable change under 0.15 on 25 cases is not a result; replays of
+prompt changes should run on all 60-odd backfill cases, and the rubric's correctness
+mean (steadier, 0.72-0.78 across the same runs) is the number to read first.
