@@ -876,3 +876,53 @@ def test_each_respond_round_is_checked_on_its_own(conn):
     rows_ = stored_draft(conn, w.thread.id)
     assert [t["self_check"]["revised"] for _, t in rows_] == [True, False]
     assert [b for b, _ in rows_] == [REVISED_BODY, REVISED_BODY]
+
+
+# --- a dead connection between nodes (the server's one connection, a laptop that slept) ---
+
+
+class _DeadConn:
+    """Stands in for a connection the database closed while the machine slept."""
+
+    closed = True
+    broken = True
+
+    def __init__(self):
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+
+def test_the_graph_replaces_a_dead_connection_and_still_records_the_draft(conn):
+    w = seed_world(conn)
+    (before,) = rows(conn, "select count(*) from drafts")
+    dead = _DeadConn()
+    opened = []
+
+    def reconnect():
+        opened.append(conn)
+        return conn
+
+    graph = build_graph(
+        dead, StubDraftModel(), StubJudge(), StubGmail(numbered=True),
+        checkpointer=InMemorySaver(), intent_model=StubIntent("answer"),
+        delete_gmail_draft=StubGmailDelete(), reconnect=reconnect,
+    )  # fmt: skip
+    _, result = start(graph, w.thread.id)
+    assert "__interrupt__" in result  # the card was reached
+    assert rows(conn, "select count(*) from drafts") == [(before[0] + 1,)]
+    assert len(opened) == 1 and dead.close_calls == 1  # replaced once, then reused
+
+
+def test_a_live_connection_is_kept(conn):
+    w = seed_world(conn)
+    opened = []
+    graph = build_graph(
+        conn, StubDraftModel(), StubJudge(), StubGmail(numbered=True),
+        checkpointer=InMemorySaver(), intent_model=StubIntent("answer"),
+        delete_gmail_draft=StubGmailDelete(), reconnect=lambda: opened.append(1) or conn,
+    )  # fmt: skip
+    _, result = start(graph, w.thread.id)
+    assert "__interrupt__" in result
+    assert opened == []  # it answered `select 1`, so nothing was reopened

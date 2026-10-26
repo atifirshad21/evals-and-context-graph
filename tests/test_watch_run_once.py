@@ -334,3 +334,83 @@ def test_stub_arguments_are_passed_through(conn, monkeypatch):
         conn, accounts=["me@example.test"], since_days=5, silence_days=9, http=FakeHttp()
     )
     assert seen == {"triage": {"since_days": 5}, "follow": {"silence_days": 9}}
+
+
+# --- failed drafting runs -----------------------------------------------------------------
+
+
+class RunStatusHttp(FakeHttp):
+    """FakeHttp whose runs report `status`; deletes of server threads are recorded."""
+
+    def __init__(self, status: str):
+        super().__init__()
+        self.status = status
+        self.deletes: list[str] = []
+
+    def get(self, url):
+        if "/runs/" in url:
+            self.gets.append(url)
+            return {"status": self.status}
+        return super().get(url)
+
+    def delete(self, url):
+        self.deletes.append(url)
+        return {}
+
+
+def _state(tmp_path):
+    return json.loads((tmp_path / "state.json").read_text())
+
+
+def test_a_run_that_failed_on_the_server_is_resubmitted_inside_the_window(conn, tmp_path):
+    w, _ = world_with_two_candidates(conn)
+    first = watch.run_once(conn, accounts=["me@example.test"], http=FakeHttp(), now=NOW)
+    key = str(w.thread.id)
+    old = next(s for s in first.submitted if s.relay_thread_id == key)
+
+    failing = RunStatusHttp("error")
+    again = watch.run_once(
+        conn, accounts=["me@example.test"], http=failing, now=NOW + timedelta(hours=1)
+    )
+    assert len(again.submitted) == 2 and again.failed_resubmitted == 2
+    assert "(2 after a failed run)" in again.as_text()
+    assert f"http://localhost:2024/threads/{old.langgraph_thread_id}" in failing.deletes
+    entry = _state(tmp_path)[key]
+    assert entry["failed_runs"] == 1
+    assert entry["submitted_at"] == (NOW + timedelta(hours=1)).isoformat()  # a new run
+
+
+def test_a_healthy_or_unknown_run_is_not_resubmitted(conn):
+    world_with_two_candidates(conn)
+    watch.run_once(conn, accounts=["me@example.test"], http=FakeHttp(), now=NOW)
+    for status in ("success", "running", "pending"):
+        report = watch.run_once(
+            conn, accounts=["me@example.test"], http=RunStatusHttp(status),
+            now=NOW + timedelta(hours=1),
+        )  # fmt: skip
+        assert report.submitted == [] and report.already_submitted == 2, status
+    down = watch.run_once(  # the server cannot be asked: leave the entries alone
+        conn, accounts=["me@example.test"], http=FakeHttp(up=False), now=NOW + timedelta(hours=1)
+    )
+    assert down.submitted == [] and down.already_submitted == 2
+
+
+def test_a_thread_whose_runs_keep_failing_is_given_up_after_two_resubmits(conn, tmp_path):
+    w, _ = world_with_two_candidates(conn)
+    watch.run_once(conn, accounts=["me@example.test"], http=FakeHttp(), now=NOW)
+    failing = RunStatusHttp("error")
+    for hour in (1, 2):
+        r = watch.run_once(
+            conn, accounts=["me@example.test"], http=failing, now=NOW + timedelta(hours=hour)
+        )
+        assert r.failed_resubmitted == 2
+    third = watch.run_once(
+        conn, accounts=["me@example.test"], http=failing, now=NOW + timedelta(hours=3)
+    )
+    assert third.submitted == [] and third.already_submitted == 2
+    assert sum("not resubmitting" in e for e in third.errors) == 2
+    assert _state(tmp_path)[str(w.thread.id)]["gave_up"] is True
+    fourth = watch.run_once(  # the give-up is reported once, not every cycle
+        conn, accounts=["me@example.test"], http=failing, now=NOW + timedelta(hours=4)
+    )
+    assert not any("not resubmitting" in e for e in fourth.errors)

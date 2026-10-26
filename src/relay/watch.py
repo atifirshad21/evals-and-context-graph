@@ -54,6 +54,11 @@ DEFAULT_SERVER = "http://localhost:2024"
 ASSISTANT_ID = "relay_draft"
 STATE_ENV = "RELAY_WATCH_STATE"
 RESUBMIT_AFTER = timedelta(hours=24)
+# A drafting run that ended in one of these never reached the card, so the thread is
+# submitted again inside the 24h window; at most MAX_FAILED_RESUBMITS times per thread, so
+# a draft that fails every time cannot loop.
+FAILED_RUN_STATUSES = ("error", "timeout")
+MAX_FAILED_RESUBMITS = 2
 PRUNE_AFTER = timedelta(days=7)
 
 _dumps = json.dumps
@@ -136,6 +141,7 @@ class WatchReport:
     held: int = 0  # open cards waiting on answers to their questions (no Gmail draft yet)
     outcomes_inserted: int = 0
     people_refreshed: int = 0  # person memory pages written this cycle
+    failed_resubmitted: int = 0  # submissions this cycle that replace a failed run
     errors: list[str] = field(default_factory=list)
 
     def as_text(self) -> str:
@@ -167,6 +173,8 @@ class WatchReport:
                 for s in self.submitted
             )
             lines.append(f"  submitted {len(self.submitted)}: {items}")
+            if self.failed_resubmitted:
+                lines[-1] += f" ({self.failed_resubmitted} after a failed run)"
         else:
             lines.append("  submitted: none")
         if self.already_submitted:
@@ -226,6 +234,25 @@ def _recently_submitted(state: dict[str, dict[str, Any]], key: str, now: datetim
     entry = state.get(key)
     when = _parse_time(entry.get("submitted_at")) if entry else None
     return when is not None and now - when < RESUBMIT_AFTER
+
+
+def _run_failed(http: Http, server: str, entry: dict[str, Any] | None) -> bool:
+    """Did this entry's drafting run end in error or timeout on the server?
+
+    A run that fails (the machine slept mid-run, the database dropped the connection)
+    leaves no card, but the entry still blocks resubmission for 24h. Only an unresolved
+    entry with a run id is asked about; anything the server cannot answer counts as not
+    failed, so an unreachable server never causes a resubmission."""
+    if not entry or entry.get("resolved_label") or entry.get("card_closed"):
+        return False
+    lg_thread, run_id = entry.get("langgraph_thread_id"), entry.get("run_id")
+    if not lg_thread or not run_id:
+        return False
+    try:
+        run = http.get(f"{server}/threads/{lg_thread}/runs/{run_id}")
+    except Exception:  # noqa: BLE001 - unknown status: leave the entry alone
+        return False
+    return isinstance(run, dict) and run.get("status") in FAILED_RUN_STATUSES
 
 
 def _resolved_without_news(conn, key: str, entry: dict[str, Any] | None, report) -> bool:
@@ -535,11 +562,33 @@ def _submit_candidates(
     # new inbound mail arrives after it was resolved.
     state = load_state(path, now)
     todo = []
+    failures: dict[str, int] = {}  # thread -> failed runs so far, for those resubmitted now
     for c in candidates:
         key = str(c.thread_id)
+        entry = state.get(key)
         if key in _SUBMITTED or _recently_submitted(state, key, now):
-            report.already_submitted += 1
-        elif _resolved_without_news(conn, key, state.get(key), report):
+            if not _run_failed(http, server, entry):
+                report.already_submitted += 1
+                continue
+            failed = int(entry.get("failed_runs", 0)) + 1  # type: ignore[union-attr]
+            if failed > MAX_FAILED_RESUBMITS:
+                report.already_submitted += 1
+                if not entry.get("gave_up"):  # type: ignore[union-attr]
+                    entry["gave_up"] = True  # type: ignore[index]
+                    report.errors.append(
+                        f'drafting run failed {failed} times for "{c.subject or key}"; '
+                        "not resubmitting (see the server log)"
+                    )
+                    try:
+                        save_state(path, state)
+                    except OSError as exc:
+                        report.errors.append(_err("saving watch state", exc))
+                continue
+            _SUBMITTED.discard(key)
+            failures[key] = failed
+            _forget_thread(http, server, entry)
+            todo.append(c)
+        elif _resolved_without_news(conn, key, entry, report):
             report.already_submitted += 1
         else:
             todo.append(c)
@@ -577,12 +626,27 @@ def _submit_candidates(
             "submitted_at": now.isoformat(),
             "kind": c.kind,
             "message_id": str(c.message_id),
+            **({"failed_runs": failures[key]} if key in failures else {}),
         }
         report.submitted.append(Submission(key, c.kind, c.subject, lg_thread, run_id))
+        if key in failures:
+            report.failed_resubmitted += 1
         try:
             save_state(path, state)
         except OSError as exc:
             report.errors.append(_err("saving watch state", exc))
+
+
+def _forget_thread(http: Http, server: str, entry: dict[str, Any] | None) -> None:
+    """Best effort: delete a failed run's server thread so it does not linger in Agent
+    Inbox's error view. A failure here never blocks the resubmission."""
+    lg_thread = (entry or {}).get("langgraph_thread_id")
+    if not lg_thread:
+        return
+    try:
+        http.delete(f"{server}/threads/{lg_thread}")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --- cards answered in Gmail ---------------------------------------------------

@@ -42,6 +42,7 @@ from langgraph.types import interrupt
 
 from relay import preferences as prefs_mod
 from relay import repo
+from relay.db import close_quietly
 from relay.drafting import context as ctx
 from relay.drafting.calibration import compute_base_rates
 from relay.drafting.facts import FactsModel, try_extract
@@ -338,6 +339,7 @@ def build_graph(
     rubric_model: RubricModel | None = None,
     facts_model: FactsModel | None = None,
     ask_first: bool | None = None,
+    reconnect: Callable[[], psycopg.Connection] | None = None,
 ):
     """Compile the drafting graph. Models default to Claude (built lazily, so no API key
     is needed until a node calls one); `create_gmail_draft` and `delete_gmail_draft`
@@ -352,13 +354,33 @@ def build_graph(
     factory and the CLI pass the real one.
     `ask_first` (default: `RELAY_ASK_FIRST`, on unless set to off) holds the Gmail draft
     while the draft has questions: the card asks first and the draft is written to Gmail
-    after the answers (or an accept / edit). Off: the draft is saved to Gmail at once."""
+    after the answers (or an accept / edit). Off: the draft is saved to Gmail at once.
+    `reconnect` (the `graph()` factory passes `db.connect`) replaces the connection when it
+    has died between nodes: the server holds one connection for its whole life, and a
+    laptop that sleeps mid-run wakes up to a socket the database has closed. Without it
+    (tests) the connection is used as given."""
     asking_first = ask_first_enabled() if ask_first is None else ask_first
     drafter: DraftModel = draft_model if draft_model is not None else AnthropicDraftModel()
     judge: JudgeModel = judge_model if judge_model is not None else AnthropicJudgeModel()
 
+    def live() -> psycopg.Connection:
+        """The graph's connection, checked at the start of every node that uses it and
+        replaced through `reconnect` when it no longer answers."""
+        nonlocal conn
+        if reconnect is None:
+            return conn
+        try:
+            if conn.closed or conn.broken:
+                raise psycopg.OperationalError("the connection is closed")
+            conn.execute("select 1")
+        except psycopg.OperationalError:
+            log.warning("drafting graph: database connection lost, reconnecting")
+            close_quietly(conn)
+            conn = reconnect()
+        return conn
+
     def gather(state: DraftState) -> DraftState:
-        bundle = ctx.gather(conn, state["thread_id"], kind=state["kind"])
+        bundle = ctx.gather(live(), state["thread_id"], kind=state["kind"])
         if not bundle.messages:
             raise ValueError(f"thread {state['thread_id']} has no readable messages")
         return {
@@ -375,7 +397,8 @@ def build_graph(
         previous = state["draft"]["body"] if feedback and state.get("draft") else None
         bundle = ctx.ContextBundle.from_state(state["bundle"])
         previous_questions = state["draft"].get("questions") if feedback and previous else None
-        rates = compute_base_rates(conn, bundle.account_id)
+        cn = live()
+        rates = compute_base_rates(cn, bundle.account_id)
         payload = build_payload(
             bundle,
             state["kind"],
@@ -385,16 +408,17 @@ def build_graph(
             previous_questions=previous_questions,
         )
         out = normalize_output(drafter.invoke(payload))
+        cn = live()  # the model call can outlast the connection (a sleeping laptop)
         out, check = check_and_revise(
             payload=payload,
             output=out,
             draft_model=drafter,
             rubric_model=rubric_model,
             bundle=bundle,
-            band=band_for(conn, bundle) if rubric_model is not None else None,
+            band=band_for(cn, bundle) if rubric_model is not None else None,
             trigger_text=trigger_text(bundle, state["kind"]),
             profile_md=profile_for(bundle),
-            conn=conn,
+            conn=cn,
         )
         return {
             "draft": out.model_dump(),
@@ -422,7 +446,7 @@ def build_graph(
         out, kind = DraftOutput.model_validate(state["draft"]), state["kind"]
         trigger = bundle.trigger_message(kind)
         row = repo.insert_draft(
-            conn,
+            live(),
             Draft(
                 thread_id=bundle.thread_id,
                 trigger_message_id=trigger.id if trigger else None,
@@ -455,6 +479,7 @@ def build_graph(
         return {"response": parse_response(raw)}
 
     def apply_decision(state: DraftState) -> DraftState:
+        cn = live()
         bundle = ctx.ContextBundle.from_state(state["bundle"])
         out, resp = DraftOutput.model_validate(state["draft"]), state["response"]
         kind = state["kind"]
@@ -498,11 +523,11 @@ def build_graph(
         else:
             event = Decision(draft_id=state["draft_id"], label="ignore")
 
-        row = repo.insert_decision(conn, event)
+        row = repo.insert_decision(cn, event)
         if intent is not None:
-            prefs_mod.record_label(conn, row.id, intent)
+            prefs_mod.record_label(cn, row.id, intent)
         if row.label in ("edit", "respond"):
-            try_extract(conn, row.id, facts_model)  # best effort: never fails the decision
+            try_extract(cn, row.id, facts_model)  # best effort: never fails the decision
         return {
             "decision": row.model_dump(mode="json"),
             "final": final,
@@ -549,6 +574,7 @@ def build_graph(
         previous round's Gmail draft is replaced. A Gmail failure here does not stop the
         card from being shown: the run goes on without a Gmail draft and accept/edit
         saves one."""
+        cn = live()
         if state.get("skip_gmail"):
             return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
         bundle = ctx.ContextBundle.from_state(state["bundle"])
@@ -562,8 +588,8 @@ def build_graph(
                 if old_id:
                     _delete(state, old_id)
                     if old_owner:
-                        log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
-                log_gmail_draft(conn, draft_id, bundle.account_email, None, "held")
+                        log_gmail_draft(cn, old_owner, bundle.account_email, old_id, "deleted")
+                log_gmail_draft(cn, draft_id, bundle.account_email, None, "held")
                 return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": True}
             except Exception:
                 log.exception("could not hold the Gmail draft for draft %s", draft_id)
@@ -583,13 +609,13 @@ def build_graph(
             if not removed_old:
                 return {"gmail_held": False}  # the previous Gmail draft (if any) is still live
             if old_owner:
-                log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
+                log_gmail_draft(cn, old_owner, bundle.account_email, old_id, "deleted")
             return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
         if old_id and old_owner:
-            log_gmail_draft(conn, old_owner, bundle.account_email, old_id, "deleted")
-            log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "replaced")
+            log_gmail_draft(cn, old_owner, bundle.account_email, old_id, "deleted")
+            log_gmail_draft(cn, draft_id, bundle.account_email, new_id, "replaced")
         else:
-            log_gmail_draft(conn, draft_id, bundle.account_email, new_id, "created")
+            log_gmail_draft(cn, draft_id, bundle.account_email, new_id, "created")
         return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id, "gmail_held": False}
 
     def gmail_apply(state: DraftState) -> DraftState:
@@ -597,16 +623,17 @@ def build_graph(
         failed), edit replaces it with the edited text, ignore (and a respond with no
         round left) deletes it. A held draft (ask-first) has no Gmail draft yet: accept and
         edit create it from the final body, ignore has nothing to delete and logs nothing."""
+        cn = live()
         if state.get("skip_gmail"):
             return {}
         label, draft_id = state["decision"]["label"], state["draft_id"]
         account = _account(state)
-        old_id = state.get("gmail_draft_id") or current_gmail_draft_id(conn, draft_id)
+        old_id = state.get("gmail_draft_id") or current_gmail_draft_id(cn, draft_id)
 
         if label in ("ignore", "respond"):
             if old_id:
                 _delete(state, old_id)
-                log_gmail_draft(conn, draft_id, account, old_id, "deleted")
+                log_gmail_draft(cn, draft_id, account, old_id, "deleted")
             return {"gmail_draft_id": None, "gmail_owner_id": None, "gmail_held": False}
 
         if label == "accept" and old_id:
@@ -615,7 +642,7 @@ def build_graph(
         if old_id:
             _delete(state, old_id)
         new_id = _create(state, final["to"], final["subject"], final["body"])
-        log_gmail_draft(conn, draft_id, account, new_id, "replaced" if old_id else "created")
+        log_gmail_draft(cn, draft_id, account, new_id, "replaced" if old_id else "created")
         return {"gmail_draft_id": new_id, "gmail_owner_id": draft_id, "gmail_held": False}
 
     g = StateGraph(DraftState)
@@ -646,7 +673,10 @@ def _default_graph():
     from relay.drafting.rubric import AnthropicRubricModel
 
     return build_graph(
-        db.connect(), rubric_model=AnthropicRubricModel(), facts_model=AnthropicFactsModel()
+        db.connect(),
+        rubric_model=AnthropicRubricModel(),
+        facts_model=AnthropicFactsModel(),
+        reconnect=db.connect,
     )
 
 
