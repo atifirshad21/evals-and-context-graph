@@ -101,7 +101,7 @@ def test_questions_hold_the_gmail_draft_and_lead_the_card(conn):
     assert log(conn) == [("held", None)]
     desc = p["description"]
     assert desc.startswith(HELD_HEADER + f"\n1. {QUESTIONS[0]}\n2. {QUESTIONS[1]}")
-    assert desc.index(HELD_HEADER) < desc.index(HELD_BODY_LABEL) < desc.index("Used msg-3")
+    assert desc.index(HELD_HEADER) < desc.index(HELD_BODY_LABEL) < desc.index("Agent's note")
     assert "Draft so far (not in Gmail)" in desc and ASKING_BODY.strip() in desc
     assert GMAIL_HELD in desc and GMAIL_SAVED not in desc
     assert p["config"]["allow_respond"] is True
@@ -121,10 +121,10 @@ def test_a_held_followup_card_keeps_the_questions_first_and_the_blocks_after(con
     assert (
         desc.index(HELD_HEADER)
         < desc.index(HELD_BODY_LABEL)
-        < desc.index("Followup draft, round 1")
-        < desc.index("Your message from ")
+        < desc.index("Followup draft to ")
+        < desc.index("**Your unanswered email**")
         < desc.index("Nudges already sent: 0")
-        < desc.index("Used msg-3")
+        < desc.index("Agent's note")
     )
     assert rest.startswith("Choose respond and answer them")
 
@@ -145,7 +145,7 @@ def test_split_questions_reads_a_held_description(conn):
     p = card(result)
     questions, rest = split_questions(p["description"], p["action_request"]["args"]["body"])
     assert questions == QUESTIONS
-    assert HELD_BODY_LABEL not in rest and "Used msg-3" in rest
+    assert HELD_BODY_LABEL not in rest and "Agent's note" in rest
     _, with_body = split_questions(p["description"])
     assert HELD_BODY_LABEL in with_body
 

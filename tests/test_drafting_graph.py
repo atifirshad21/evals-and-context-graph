@@ -11,6 +11,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from relay.drafting import context as ctx
 from relay.drafting.gmail_sync import current_gmail_draft_id
 from relay.drafting.graph import (
     GMAIL_FAILED,
@@ -32,6 +33,7 @@ from test_drafting_support import (
     StubRubric,
     add_message,
     add_thread,
+    day,
     draft_output,
     rubric_verdict,
     seed_world,
@@ -104,9 +106,11 @@ def test_interrupt_payload_follows_the_agent_inbox_schema(conn):
     }
     desc = p["description"]
     assert isinstance(desc, str)
-    assert "Used msg-3" in desc  # the rationale
-    assert "edit" in desc and "0.70" in desc  # the prediction
-    assert "3 message(s)" in desc and "1 meeting(s)" in desc and "Alice Smith" in desc
+    assert '- "Thursday works for me." ← Alice\'s email, Sep 4' in desc  # claim and source
+    assert "msg-3" not in desc  # no raw context tag reaches the card
+    assert "Agent's guess: you'll edit this (70% sure)." in desc  # the prediction
+    assert "3 email(s) in this thread" in desc and 'meeting "Q3 planning"' in desc
+    assert "Reply draft to Alice Smith" in desc
     assert GMAIL_SAVED in desc and desc.count(GMAIL_SAVED) == 1
     assert GMAIL_SAVED == (
         "A draft of this reply is already saved in your Gmail thread. Send it from Gmail, "
@@ -699,14 +703,14 @@ def test_followup_card_shows_the_unanswered_message_and_the_nudge_count(conn):
     _, result = start(graph, t.id, kind="followup")
     desc = interrupt_payload(result)["description"]
 
-    header = "**Followup draft, round 1 of 3**"
+    header = "**Followup draft to Alice Smith, round 1 of 3**"
     assert header in desc
     after = desc.split(header, 1)[1]
-    assert after.startswith("\n\nYour message from ")
-    assert ", unanswered for 4 days:\n\n> Any thoughts on the proposal?\n\n" in after
+    assert after.startswith("\n\n**Your unanswered email** · ")
+    assert ' · no reply for 4 days · "Proposal"\n\nAny thoughts on the proposal?\n\n' in after
     assert "Send it over?" not in after.split("Nudges already sent")[0]  # quotes stripped
     assert "Nudges already sent: 1" in after
-    assert after.index("Nudges already sent") < after.index("Used msg-3")
+    assert after.index("Nudges already sent") < after.index("Where each line of the draft")
 
 
 def test_followup_card_cuts_the_unanswered_message_at_400_characters(conn):
@@ -718,9 +722,9 @@ def test_followup_card_cuts_the_unanswered_message_at_400_characters(conn):
     graph, *_ = make(conn)
     _, result = start(graph, t.id, kind="followup")
     desc = interrupt_payload(result)["description"]
-    quoted = desc.split("unanswered for 8 days:\n\n", 1)[1].split("\n\nNudges already", 1)[0]
-    assert quoted.startswith("> word word") and quoted.endswith("...")
-    assert len(quoted) <= len("> ") + 400 + len("...")
+    quoted = desc.split('no reply for 8 days · "Long"\n\n', 1)[1].split("\n\nNudges", 1)[0]
+    assert quoted.startswith("word word") and quoted.endswith("...")
+    assert len(quoted) <= 400 + len("...")
 
 
 def test_reply_card_shows_who_and_what_it_replies_to(conn):
@@ -729,8 +733,11 @@ def test_reply_card_shows_who_and_what_it_replies_to(conn):
     _, result = start(graph, w.thread.id)
     desc = interrupt_payload(result)["description"]
 
-    after = desc.split("**Reply draft, round 1 of 3**", 1)[1]
-    assert after.startswith("\n\nReplying to alice@example.test, 2026-09-04:\n\n> ")
+    after = desc.split("**Reply draft to Alice Smith, round 1 of 3**", 1)[1]
+    assert after.startswith(
+        '\n\n**Alice\'s email** · Sep 4 · "Planning sync"\n\n'
+        "How about Thursday at 3pm for the sync?\n\n"
+    )
     assert "Nudges already sent" not in desc
 
 
@@ -926,3 +933,80 @@ def test_a_live_connection_is_kept(conn):
     _, result = start(graph, w.thread.id)
     assert "__interrupt__" in result
     assert opened == []  # it answered `select 1`, so nothing was reopened
+
+
+# --- the card's right panel: plain labels, never raw context tags -------------------------
+
+
+def test_source_label_spells_out_every_kind_of_context_tag(conn):
+    from relay.drafting.facts import Fact
+    from relay.drafting.graph import source_label
+
+    w = seed_world(conn)
+    bundle = ctx.gather(conn, w.thread.id, as_of=day(3.5))
+    bundle.user_facts = [
+        Fact(account_email="me@example.test", kind="logistics", key="notice_period",
+             value="1 week", stable=True, source_kind="edit", valid_from=day(2))
+    ]  # fmt: skip
+    bundle.person_page = "Alice runs planning."
+    label = lambda tag: source_label(tag, bundle)  # noqa: E731
+    assert label("msg-3") == "Alice's email, Sep 4"
+    assert label("msg-2") == "your email, Sep 2"
+    assert label("said-1") == "your email, Sep 2"
+    assert label("fact-1") == "saved fact: notice period = 1 week (saved Sep 3)"
+    assert label("meeting-1").startswith('meeting "Q3 planning", ')
+    assert label("thread-1").startswith('other thread "Contract renewal", ')
+    assert label("decision-1").startswith("your earlier ")
+    assert label("person-1") == "memory page about Alice Smith"
+    assert label("style-2") == "one of your past emails (style sample)"
+    assert label("msg-99") == "msg-99" and label("nonsense") == "nonsense"  # left as is
+
+
+def test_a_draft_with_no_claims_shows_the_agents_note_with_tags_spelled_out(conn):
+    w = seed_world(conn)
+    out = draft_output(rationale="Answered msg-3 and kept it short like style-1.")
+    out.checks.already_said_avoided = ["said-1: does not ask when Alice is free again"]
+    graph, *_ = make(conn, draft=StubDraftModel([out]))
+    _, result = start(graph, w.thread.id)
+    desc = interrupt_payload(result)["description"]
+    assert "Where each line of the draft" not in desc
+    assert (
+        "**Agent's note**\nAnswered Alice's email, Sep 4 and kept it short like one of your "
+        "past emails (style sample)." in desc
+    )
+    assert (
+        "**Left out, you already said it**\n"
+        "- Does not ask when Alice is free again (your email, Sep 2)" in desc
+    )
+    assert "said-1" not in desc and "msg-3" not in desc
+
+
+def test_the_judges_flags_appear_under_check_before_sending(conn):
+    w = seed_world(conn)
+    verdict = rubric_verdict(
+        voice_match=2, voice_signs=['"I am following up" is stiff'], prose_ok=False,
+        prose_issues=["generic noun"], unsupported_commitments=["Friday at 9am"],
+    )  # fmt: skip
+    graph, *_ = make(conn, rubric=StubRubric(lambda _p: verdict))
+    _, result = start(graph, w.thread.id)
+    desc = interrupt_payload(result)["description"]
+    block = desc.split("**Check before sending**\n", 1)[1].split("\n\n", 1)[0]
+    assert block.splitlines() == [
+        '- Voice 2/5: "I am following up" is stiff',
+        "- Commits you to something unconfirmed: Friday at 9am",
+        "- Wording: generic noun",
+    ]
+    assert desc.index("Check before sending") < desc.index("Agent's guess")
+
+
+def test_a_clean_verdict_adds_no_check_section_and_long_subjects_are_cut(conn):
+    w = seed_world(conn)
+    conn.execute(
+        "update threads set subject = %s where id = %s", ("Renewal " + "x" * 200, w.related.id)
+    )
+    graph, *_ = make(conn, rubric=StubRubric())
+    _, result = start(graph, w.thread.id)
+    desc = interrupt_payload(result)["description"]
+    assert "Check before sending" not in desc
+    also = next(line for line in desc.splitlines() if line.startswith("Also read:"))
+    assert "x" * 61 not in also and "…" in also

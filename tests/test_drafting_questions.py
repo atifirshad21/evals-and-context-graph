@@ -60,7 +60,7 @@ QUESTIONS = ["Which days next week are you free for a call?", "Do you want the O
 def asking(**kw) -> DraftOutput:
     fields = {
         "body": "Hi Alice,\n\nI am free [your availability].\n\nMe",
-        "rationale": "Used msg-3. Left [your availability] for the user.",
+        "rationale": "Agent's note. Left [your availability] for the user.",
         "context_used": ["msg-3"],
         "predicted_decision": "edit",
         "prediction_confidence": 0.8,
@@ -282,11 +282,11 @@ def test_interrupt_lists_the_questions_first_and_keeps_respond_open(conn):
 
     desc = p["description"]
     assert desc.startswith(QUESTIONS_HEADER + "\n- " + QUESTIONS[0] + "\n- " + QUESTIONS[1])
-    assert desc.index(QUESTIONS_HEADER) < desc.index("Used msg-3")
+    assert desc.index(QUESTIONS_HEADER) < desc.index("Agent's note")
     assert "Choose respond" in desc
     assert p["config"]["allow_respond"] is True
     listed, rest = split_questions(desc)
-    assert listed == QUESTIONS and "Used msg-3" in rest
+    assert listed == QUESTIONS and "Agent's note" in rest
 
 
 def test_interrupt_without_questions_is_unchanged(conn):

@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import getaddresses
@@ -171,18 +172,87 @@ def split_questions(description: str, body: str | None = None) -> tuple[list[str
 CARD_QUOTE_CHARS = 400
 
 
-def _blockquote(text: str | None, limit: int = CARD_QUOTE_CHARS) -> list[str]:
-    """`text` without quoted history, cut to `limit` characters, as markdown blockquote lines."""
+_TAG = re.compile(r"\b(msg|said|fact|thread|meeting|decision|person|style)-(\d+)\b")
+PREDICTION_WORDS = {"accept": "send this as is", "edit": "edit this", "rewrite": "rewrite this"}
+MAX_NAMED = 3  # meetings or other threads named in the "Also read" line
+
+
+def _day(value: datetime | None) -> str:
+    """'Oct 26' for the card; the year only when it is not this year."""
+    if value is None:
+        return "date unknown"
+    if value.year != datetime.now(UTC).year:
+        return f"{value:%b} {value.day}, {value.year}"
+    return f"{value:%b} {value.day}"
+
+
+def _first_name(bundle: ctx.ContextBundle) -> str:
+    c = bundle.counterpart
+    if c.name:
+        return c.name.split()[0]
+    return c.email or "them"
+
+
+def _sender_label(bundle: ctx.ContextBundle, m: Any) -> str:
+    """Whose email a message is, for the card: "your", "Kal's", or the address."""
+    if m.direction == "outbound":
+        return "your"
+    sender = normalize_email(m.from_email)
+    if sender and sender == normalize_email(bundle.counterpart.email):
+        return f"{_first_name(bundle)}'s"
+    return f"{sender or 'unknown'}'s"
+
+
+def source_label(tag: str, bundle: ctx.ContextBundle) -> str:
+    """A context tag the drafter cites (msg-3, fact-1, said-2 ...) as the card shows it:
+    whose email and when, which saved fact, which meeting. Unknown tags come back as is."""
+    m = _TAG.fullmatch(tag.strip())
+    if not m:
+        return tag
+    kind, i = m.group(1), int(m.group(2))
+    try:
+        if kind == "msg":
+            msg = bundle.messages[i - 1]
+            return f"{_sender_label(bundle, msg)} email, {_day(msg.sent_at)}"
+        if kind == "said":
+            said = next(a for a in bundle.already_said if a.tag == tag.strip())
+            return f"your email, {_day(said.sent_at)}"
+        if kind == "fact":
+            f = bundle.user_facts[i - 1]
+            saved = f" (saved {_day(f.valid_from)})" if f.valid_from else ""
+            return f"saved fact: {f.key.replace('_', ' ')} = {f.value}{saved}"
+        if kind == "thread":
+            t = bundle.related_threads[i - 1]
+            return f'other thread "{t.subject or "(no subject)"}", {_day(t.last_message_at)}'
+        if kind == "meeting":
+            mt = bundle.meetings[i - 1]
+            return f'meeting "{mt.title or "(untitled)"}", {_day(mt.meeting_at)}'
+        if kind == "decision":
+            d = bundle.decisions[i - 1]
+            return f'your earlier {d.label} on "{d.subject or "(no subject)"}"'
+        if kind == "person":
+            return f"memory page about {bundle.counterpart.name or _first_name(bundle)}"
+        if kind == "style":
+            return "one of your past emails (style sample)"
+    except (IndexError, StopIteration):
+        return tag
+    return tag
+
+
+def _plain(text: str | None, limit: int = CARD_QUOTE_CHARS) -> list[str]:
+    """`text` without quoted history, cut to `limit` characters, as plain lines. Agent Inbox
+    does not style markdown quotes, so a bold label above sets the email apart instead."""
     body = strip_quoted(text or "").strip()
     if len(body) > limit:
         body = body[:limit].rstrip() + "..."
-    return [f"> {line}".rstrip() for line in (body or "(empty body)").splitlines()]
+    return [line.rstrip() for line in (body or "(empty body)").splitlines()]
 
 
 def _message_blocks(bundle: ctx.ContextBundle, kind: str) -> list[str]:
-    """The card lines showing the message the draft is about. A follow-up shows the user's
-    own unanswered message and the nudges already sent; a reply shows the inbound message it
-    answers. Empty when the thread has no such message."""
+    """The card lines showing the email the draft is about. A follow-up shows the user's
+    own unanswered email and the nudges already sent; a reply shows the email it answers,
+    labelled with whose it is, when, and the subject. Empty when there is none."""
+    subject = f' · "{bundle.subject}"' if bundle.subject else ""
     if kind == "followup":
         info = bundle.followup or ctx.followup_context(
             bundle.messages, bundle.as_of or datetime.now(UTC)
@@ -191,10 +261,10 @@ def _message_blocks(bundle: ctx.ContextBundle, kind: str) -> list[str]:
             return []
         sent = next((m for m in bundle.messages if m.id == info.unanswered_id), None)
         return [
-            f"Your message from {ctx._date(info.unanswered_at)}, "
-            f"unanswered for {info.days_silent} days:",
+            f"**Your unanswered email** · {_day(info.unanswered_at)} · no reply for "
+            f"{info.days_silent} days{subject}",
             "",
-            *_blockquote(sent.body_text or sent.snippet if sent else None),
+            *_plain(sent.body_text or sent.snippet if sent else None),
             "",
             f"Nudges already sent: {info.nudges_sent}",
             "",
@@ -202,30 +272,108 @@ def _message_blocks(bundle: ctx.ContextBundle, kind: str) -> list[str]:
     latest = bundle.last_inbound()
     if latest is None:
         return []
-    sender = normalize_email(latest.from_email) or bundle.counterpart.email or "unknown"
+    who = _sender_label(bundle, latest)
     return [
-        f"Replying to {sender}, {ctx._date(latest.sent_at)}:",
+        f"**{who[0].upper() + who[1:]} email** · {_day(latest.sent_at)}{subject}",
         "",
-        *_blockquote(latest.body_text or latest.snippet),
+        *_plain(latest.body_text or latest.snippet),
         "",
     ]
 
 
+def _source_blocks(draft: DraftOutput, bundle: ctx.ContextBundle) -> list[str]:
+    """Where each claim in the draft comes from and what was left out because the user
+    already said it, from the drafter's own pre-writing check. When the draft makes no
+    claim about the user, its note stands in, with every tag spelled out."""
+    lines: list[str] = []
+    claims = draft.checks.user_claims
+    if claims:
+        lines.append("**Where each line of the draft comes from**")
+        for c in claims:
+            src = (
+                source_label(c.source_tag, bundle)
+                if c.source_tag
+                else "nothing in the context backs this"
+            )
+            lines.append(f'- "{c.sentence.strip()}" ← {src}')
+        lines.append("")
+    else:
+        note = _TAG.sub(lambda m: source_label(m.group(0), bundle), draft.rationale.strip())
+        if note:
+            lines += ["**Agent's note**", note, ""]
+    skipped = []
+    for item in draft.checks.already_said_avoided:
+        tag, sep, what = item.partition(":")
+        if sep and _TAG.fullmatch(tag.strip()):
+            text, src = what.strip(), f" ({source_label(tag.strip(), bundle)})"
+        else:
+            text, src = item.strip(), ""
+        if text:
+            skipped.append(f"- {text[0].upper()}{text[1:]}{src}")
+    if skipped:
+        lines += ["**Left out, you already said it**", *skipped, ""]
+    return lines
+
+
+def _check_blocks(rubric: dict[str, Any] | None, draft: DraftOutput) -> list[str]:
+    """What the rubric judge flagged on the final draft; empty when it flagged nothing."""
+    if not rubric:
+        return []
+    items: list[str] = []
+    voice = rubric.get("voice_match")
+    if isinstance(voice, int) and voice <= 3:
+        signs = rubric.get("voice_signs") or (
+            [rubric["voice_mismatch"]] if rubric.get("voice_mismatch") else []
+        )
+        items.append(f"Voice {voice}/5" + (": " + "; ".join(signs) if signs else ""))
+    for claim in rubric.get("unsupported_claims") or []:
+        items.append(f"Not backed by anything the agent read: {claim}")
+    for promise in rubric.get("unsupported_commitments") or []:
+        items.append(f"Commits you to something unconfirmed: {promise}")
+    if not draft.questions:  # an asking draft lists its questions at the top already
+        for q in rubric.get("unanswered_questions") or []:
+            items.append(f"Not answered: {q}")
+    for issue in rubric.get("prose_issues") or []:
+        items.append(f"Wording: {issue}")
+    if not items:
+        return []
+    return ["**Check before sending**", *(f"- {i}" for i in items), ""]
+
+
+def _also_read(bundle: ctx.ContextBundle) -> str:
+    parts = [f"{len(bundle.messages)} email(s) in this thread"]
+    named = (
+        ("meeting", [f'"{ctx.one_line(m.title or "(untitled)", 60)}"' for m in bundle.meetings]),
+        (
+            "other thread",
+            [f'"{ctx.one_line(t.subject or "(no subject)", 60)}"' for t in bundle.related_threads],
+        ),
+    )
+    for label, things in named:
+        if things:
+            more = f" and {len(things) - MAX_NAMED} more" if len(things) > MAX_NAMED else ""
+            plural = "s" if len(things) > 1 else ""
+            parts.append(f"{label}{plural} {', '.join(things[:MAX_NAMED])}{more}")
+    if bundle.decisions:
+        parts.append(f"{len(bundle.decisions)} past decision(s)")
+    if bundle.person_page:
+        parts.append(f"the memory page about {bundle.counterpart.name or _first_name(bundle)}")
+    return "Also read: " + ", ".join(parts) + "."
+
+
 def build_interrupt(state: DraftState) -> dict[str, Any]:
-    """The HumanInterrupt: action_request, config, description."""
+    """The HumanInterrupt: action_request, config, description.
+
+    The description reads top to bottom: any questions first, then the email the draft is
+    about, where each line of the draft comes from, what was left out because the user
+    already said it, what the judge flagged, the agent's guess, what else it read, and the
+    Gmail status. Context tags never reach the card unexplained."""
     bundle = ctx.ContextBundle.from_state(state["bundle"])
     draft = DraftOutput.model_validate(state["draft"])
     kind, round_ = state["kind"], state.get("round", 1)
     c = bundle.counterpart
 
     who = c.name or c.email or "unknown"
-    if c.name and c.email:
-        who = f"{c.name} <{c.email}>"
-    context_line = (
-        f"Read {len(bundle.messages)} message(s), {len(bundle.related_threads)} other "
-        f"thread(s), {len(bundle.meetings)} meeting(s) and {len(bundle.decisions)} past "
-        f"decision(s) involving {who}."
-    )
     lines: list[str] = []
     held = bool(state.get("gmail_held")) and bool(draft.questions)
     if held:
@@ -246,15 +394,15 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
                 "placeholders filled in. Or edit the placeholders yourself."
             )
         lines += [how, ""]
+    guess = PREDICTION_WORDS.get(draft.predicted_decision, draft.predicted_decision)
     lines += [
-        f"**{kind.capitalize()} draft, round {round_} of {MAX_ROUNDS}**",
+        f"**{kind.capitalize()} draft to {who}, round {round_} of {MAX_ROUNDS}**",
         "",
         *_message_blocks(bundle, kind),
-        draft.rationale.strip(),
-        "",
-        f"Prediction: **{draft.predicted_decision}** "
-        f"(confidence {draft.prediction_confidence:.2f}).",
-        context_line,
+        *_source_blocks(draft, bundle),
+        *_check_blocks(state.get("rubric"), draft),
+        f"Agent's guess: you'll {guess} ({round(draft.prediction_confidence * 100)}% sure).",
+        _also_read(bundle),
     ]
     if state.get("feedback"):
         lines += ["", f"Your last note: {state['feedback']}"]
