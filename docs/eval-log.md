@@ -693,3 +693,60 @@ good and the follow-up itself pointless), and gives a 3 to one 2 that is stiff w
 restating. The live rubric call moves from Haiku to Sonnet: roughly 1.5 cents more per
 draft. Next: more ratings from the live inbox as the follow-up policy changes land, and
 re-run calibrate after any rubric prompt edit (the gate resets on a version bump).
+
+## 2026-10-31, a context graph in Postgres: opportunities close across threads
+
+The gap from the rating notes: a rejection sent in one thread was invisible to the
+others, so the agent proposed nudges on applications already closed elsewhere. Migration
+0016 adds a small typed graph beside the event log: organization and opportunity nodes,
+and append-only edges `thread -ABOUT-> opportunity`, `opportunity -AT-> organization`,
+`person -WORKS_AT-> organization`, `message -CLOSES-> opportunity`, each with a
+`valid_from` so the graph can be read as of any past moment like the rest of the log.
+Organizations resolve by rules (sender domain; applicant-tracking mailers by subdomain,
+display name or subject; the original sender inside forwarded mail; person pages for
+free-mail recruiters). Roles come from subjects; the model is asked only when a company
+has several roles and the subject names none. A rejection on a company's general
+application also closes its role opportunities that had no mail after it. Built after
+the Neo4j Labs create-context-graph pattern (long-term entity graph, short-term thread,
+reasoning traces), kept in Postgres because the replay harness depends on point-in-time
+reads.
+
+On the user's mail (rules-only backfill, 13-16 s; the per-minute step costs 0.6 s per
+account): 91 organizations, 141 opportunities (111 applications, 30 conversations), 685
+threads linked across both accounts, 12 opportunities closed.
+
+Reviewing every closure found the rejection patterns from draft-v9 were too loose: 13 of
+70 were false (scheduling clashes that began with "unfortunately", a job offer, "other
+candidates are in the process" nudging to book, "if you are not selected", newsletter and
+event text), and about 45 forwarded rejections had been filed under the forwarding
+domain. Patterns are now decision clauses about the candidacy, tested against those
+exact false positives; forwards resolve to the original sender. 18 closures remain, 15
+true rejections and 3 inert edges on an unlinked newsletter.
+
+Follow-up audit, every past follow-up draft under today's rules:
+
+| | count |
+|---|---|
+| follow-up drafts | 34 |
+| closed in the same thread | 9 |
+| closed through a linked thread (new) | 5 |
+| capped at two nudges | 3 |
+| allowed | 17 |
+
+The five are the cases the user named: "BDR (a16Z)" blocked by the Stuut rejection that
+arrived in another thread and account, the Stuut role thread, and Firmable's scheduling
+threads blocked by "Your application to Firmable".
+
+Replay of the 25 reply cases on draft-v10, now judged by rubric-v3 (Sonnet, voice
+trusted): sendable 0.48 stored vs 0.60 candidate, correctness 0.80 vs 0.86, voice 3.28 vs
+3.60, prose ok 0.32 vs 0.56, repetition 0.08 vs 0.04; 20 of 25 revised. No regression,
+but these numbers are not comparable with earlier rows (new judge), and the sendable gain
+is under the 0.15 noise rule. Cost per case rose from $0.05 to $0.12: the judge moved to
+Sonnet and, now trusted, triggers voice revisions.
+
+Operational finding the same day: Gmail sync had been failing since 26 Oct 23:34 UTC
+(5 days) with "Token has been expired or revoked", exactly 7 days after the OAuth grant:
+the Google Cloud app is in Testing status, whose refresh tokens expire weekly. The loop
+logged AUTH FAILED every minute and kept running on stale mail. Fix: re-authorise, and
+move the app to production or accept a weekly re-auth; the cycle line should alert, not
+just log.
