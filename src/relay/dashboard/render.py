@@ -654,6 +654,7 @@ def render_html(metrics: dict[str, Any], *, generated_at: datetime) -> str:
         f"<title>Relay eval dashboard</title><style>{CSS}</style></head><body><main>"
         "<header><h1>Relay eval dashboard</h1>"
         f'<p class="meta" id="generated">Generated {_e(stamp)}</p>'
-        '<p class="note">All numbers are aggregates; no message content is shown.</p></header>'
+        '<p class="note">All numbers are aggregates; no message content is shown.</p>'
+        '<p class="note"><a href="/graph">Context graph</a></p></header>'
         f"{body}</main></body></html>"
     )
