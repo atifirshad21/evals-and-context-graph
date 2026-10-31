@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from relay import watch
 from relay.drafting.model import AnthropicFactsModel
+from relay.graph.link import AnthropicOpportunityModel
 from relay.people.memory import AnthropicPersonModel
 from test_watch_run_once import isolated  # noqa: F401  (autouse stubs)
 
@@ -37,6 +38,7 @@ def test_once_prints_the_report_and_honours_flags(wired, monkeypatch):
     (kw,) = calls
     assert isinstance(kw.pop("person_model"), AnthropicPersonModel)  # lazy: no key needed here
     assert isinstance(kw.pop("facts_model"), AnthropicFactsModel)
+    assert isinstance(kw.pop("graph_model"), AnthropicOpportunityModel)
     assert kw == {"server_url": "http://h:1", "since_days": 4, "submit": False}
     assert "watch cycle" in result.output and "run `relay gmail auth` for a@x" in result.output
 
@@ -52,6 +54,7 @@ def test_once_defaults(wired, monkeypatch):
     (kw,) = calls
     assert isinstance(kw.pop("person_model"), AnthropicPersonModel)
     assert isinstance(kw.pop("facts_model"), AnthropicFactsModel)
+    assert isinstance(kw.pop("graph_model"), AnthropicOpportunityModel)
     assert kw == {"server_url": "http://localhost:2024", "since_days": 2, "submit": True}
 
 
@@ -114,6 +117,7 @@ def test_loop_command_passes_options(wired, monkeypatch):
     assert result.exit_code == 0, result.output
     assert isinstance(seen.pop("person_model"), AnthropicPersonModel)
     assert isinstance(seen.pop("facts_model"), AnthropicFactsModel)
+    assert isinstance(seen.pop("graph_model"), AnthropicOpportunityModel)
     assert seen == {"interval_minutes": 5.0, "server_url": "http://h:2", "since_days": 2}
 
 

@@ -42,6 +42,7 @@ from relay.drafting.quoting import strip_quoted
 from relay.evals.outcomes import link_outcomes
 from relay.gmail.auth import AuthError
 from relay.gmail.sync import sync_account
+from relay.graph.link import AnthropicOpportunityModel, OpportunityModel, link_recent_threads
 from relay.models import Decision
 from relay.people import memory as people_memory
 from relay.people.resolve import resolve_people
@@ -130,6 +131,8 @@ class WatchReport:
     followups_closed: int = 0  # silent threads skipped because the counterpart closed them
     followups_capped: int = 0  # silent threads skipped because the user already nudged twice
     misses: int = 0
+    graph_linked: int = 0  # threads newly linked to an opportunity this cycle
+    graph_closures: int = 0  # rejections newly recorded this cycle
     submitted: list[Submission] = field(default_factory=list)
     already_submitted: int = 0
     server_reachable: bool | None = None  # None: no submission was attempted
@@ -157,6 +160,7 @@ class WatchReport:
             f"  followups: {self.followups} new (closed {self.followups_closed}, "
             f"capped {self.followups_capped}); misses: {self.misses} new"
         )
+        lines.append(f"  graph: linked {self.graph_linked}, closures {self.graph_closures}")
         if self.resolved_subjects:
             subjects = "; ".join(f'"{s}"' for s in self.resolved_subjects)
             lines.append(
@@ -320,6 +324,7 @@ def run_once(
     delete_gmail_draft: Callable[..., Any] | None = None,
     person_model: people_memory.PersonModel | None = None,
     facts_model: FactsModel | None = None,
+    graph_model: OpportunityModel | None = None,
 ) -> WatchReport:
     """One cycle. Pass `conn=None` (the loop does) to give every step its own fresh
     connection with one reconnect retry; pass a connection (tests) to use it throughout."""
@@ -359,6 +364,19 @@ def run_once(
             labels.update(d.label for d in decisions)
         except Exception as exc:  # noqa: BLE001
             report.errors.append(_err(f"triage {email}", exc))
+        # link the threads that got mail into the graph before the follow-up check reads it:
+        # a rejection that arrived in one thread must block a nudge in another
+        try:
+            linked, closures = _step(
+                conn,
+                lambda c, email=email: link_recent_threads(
+                    c, email, since_days=since_days, model=graph_model, now=now
+                ),
+            )
+            report.graph_linked += linked
+            report.graph_closures += closures
+        except Exception as exc:  # noqa: BLE001
+            report.errors.append(_err(f"graph {email}", exc))
         try:
             found = _step(
                 conn,
@@ -1030,6 +1048,11 @@ def _facts_model() -> FactsModel:
     return AnthropicFactsModel()
 
 
+def _graph_model() -> OpportunityModel:
+    """Haiku opportunity picker (lazy: no API key is needed until a thread's role is unclear)."""
+    return AnthropicOpportunityModel()
+
+
 @app.command("once")
 def once_command(
     server: _Server = DEFAULT_SERVER,
@@ -1047,6 +1070,7 @@ def once_command(
         submit=not no_submit,
         person_model=_person_model(no_people),
         facts_model=_facts_model(),
+        graph_model=_graph_model(),
     )
     typer.echo(report.as_text())
     for email in report.auth_failed:
@@ -1067,4 +1091,5 @@ def loop_command(
         since_days=since_days,
         person_model=_person_model(no_people),
         facts_model=_facts_model(),
+        graph_model=_graph_model(),
     )

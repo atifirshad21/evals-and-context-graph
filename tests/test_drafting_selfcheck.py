@@ -366,7 +366,7 @@ def test_an_empty_body_triggers_a_revision(world):
 def test_an_empty_body_is_accepted_only_when_the_thread_is_closed(conn):
     w = seed_world(conn)
     t = add_thread(conn, w.me, "t-closed", "Role")
-    add_message(conn, w.me, t, "cl1", "inbound", day(0), "Unfortunately the role is filled.")
+    add_message(conn, w.me, t, "cl1", "inbound", day(0), "The role is filled.")
     add_message(conn, w.me, t, "cl2", "outbound", day(1), "Understood, thank you.")
     closed = gather(conn, t.id, kind="followup")
     assert closed.followup.closure is not None

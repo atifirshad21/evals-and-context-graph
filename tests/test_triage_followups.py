@@ -275,7 +275,7 @@ def test_a_closed_thread_is_skipped_with_the_phrase_and_no_row(conn, account):
     found = find_followup_candidates(conn, account.email)
 
     assert [(c.skip_reason, c.skip_detail, c.skipped) for c in found] == [
-        ("closed", "We have filled", True)
+        ("closed", "have filled the role", True)
     ]
     assert found[0].decision is None and found[0].subject == "S t1"
     assert count_followups(conn) == 0
@@ -348,7 +348,7 @@ def test_cli_prints_skips_with_reason_and_phrase_but_no_bodies(conn, account, mo
     from relay.triage import cli as triage_cli
 
     make_known(conn, "alice@example.test")
-    add(conn, account, "t1", "in1", "inbound", ago(14), body="Unfortunately, the answer is no.")
+    add(conn, account, "t1", "in1", "inbound", ago(14), body="We will not be moving forward.")
     add(conn, account, "t1", "out1", "outbound", ago(10))
     add(conn, account, "t2", "in2", "inbound", ago(30))
     add(conn, account, "t2", "out2", "outbound", ago(25))
@@ -363,7 +363,7 @@ def test_cli_prints_skips_with_reason_and_phrase_but_no_bodies(conn, account, mo
     )
 
     assert result.exit_code == 0, result.output
-    assert "[skipped, closed: Unfortunately]" in result.output
+    assert "[skipped, closed: not be moving forward]" in result.output
     assert "[skipped, capped: 2 nudges already sent]" in result.output
     assert "1 follow-up candidate(s) (closed 1, capped 1)" in result.output
     assert "the answer is no" not in result.output
@@ -403,7 +403,7 @@ def test_audit_reports_what_today_s_rules_would_have_blocked(conn, account, monk
     add(conn, account, "a1", "ain", "inbound", ago(40))
     a_out = add(conn, account, "a1", "aout1", "outbound", ago(30))
     add_followup_draft(conn, a_out, ago(22))
-    add(conn, account, "a1", "ain2", "inbound", ago(15), body="Unfortunately not.")
+    add(conn, account, "a1", "ain2", "inbound", ago(15), body="We will not be moving forward.")
     # a reply draft is not audited
     repo.insert_draft(
         conn, Draft(thread_id=a_out.thread_id, kind="reply", body="x", created_at=ago(14))
@@ -415,9 +415,10 @@ def test_audit_reports_what_today_s_rules_would_have_blocked(conn, account, monk
     monkeypatch.setattr(triage_cli.db, "connect", lambda: _Borrowed(conn))
     result = CliRunner().invoke(triage_cli.app, ["followups", "--email", account.email, "--audit"])
     assert result.exit_code == 0, result.output
-    assert "3 follow-up draft(s): 1 closed, 1 capped, 1 allowed under today's rules" in (
-        result.output
-    )
+    assert (
+        "3 follow-up draft(s): closed (this thread) 1, closed (linked thread) 0, capped 1, "
+        "allowed 1 under today's rules"
+    ) in result.output
     assert "closed" in result.output and "[regret to inform]" in result.output
     assert count_followups(conn) == 0  # the audit logs nothing
 

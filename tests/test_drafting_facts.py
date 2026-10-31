@@ -549,7 +549,7 @@ def test_facts_survive_the_graph_state_round_trip(conn):
 
 
 def test_system_prompt_teaches_the_facts_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v9"
+    assert DRAFT_PROMPT_VERSION == "draft-v10"
     flat = " ".join(SYSTEM_PROMPT.split())
     for phrase in (
         "<user_facts>",

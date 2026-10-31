@@ -14,7 +14,7 @@ import pydantic
 from relay.drafting.facts import ExtractedFacts, FactsPayload
 from relay.drafting.judge import EditVerdict, JudgePayload
 from relay.drafting.prompts import DraftOutput, DraftPayload
-from relay.triage.model import _api_key
+from relay.triage.model import MODEL_MAX_RETRIES, MODEL_TIMEOUT_S, _api_key
 from relay.usage import LEDGER
 
 DRAFT_MODEL = "claude-sonnet-5-5"
@@ -34,6 +34,9 @@ class _StructuredModel:
     output_type: ClassVar[type[pydantic.BaseModel]]
     effort: ClassVar[str] = "medium"
     max_tokens: ClassVar[int] = MAX_TOKENS  # subclasses with long answers raise it
+    # Seconds per attempt. The SDK default (10 min, 2 retries) let one stalled call block a
+    # graph build for 15 minutes and would stall a watch cycle the same way.
+    timeout_s: ClassVar[float] = MODEL_TIMEOUT_S
 
     def __init__(self, model: str, client: Any | None = None) -> None:
         self.model_name = model
@@ -47,7 +50,9 @@ class _StructuredModel:
                 raise DraftModelError(
                     "ANTHROPIC_API_KEY is not set: add it to .env or the environment"
                 )
-            self._client = anthropic.Anthropic(api_key=api_key)
+            self._client = anthropic.Anthropic(
+                api_key=api_key, timeout=self.timeout_s, max_retries=MODEL_MAX_RETRIES
+            )
         return self._client
 
     def _parse(self, system: str, user: str) -> Any:

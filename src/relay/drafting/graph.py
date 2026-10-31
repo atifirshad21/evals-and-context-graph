@@ -361,6 +361,20 @@ def _also_read(bundle: ctx.ContextBundle) -> str:
     return "Also read: " + ", ".join(parts) + "."
 
 
+def _opportunity_lines(bundle: ctx.ContextBundle) -> list[str]:
+    """One card line naming the opportunity (the graph's group of threads), its status and the
+    other threads about it; nothing when the thread is not linked."""
+    o = bundle.opportunity
+    if o is None:
+        return []
+    count = len(o.siblings)
+    return [
+        "",
+        f"Opportunity: {o.label} ({o.org}), {o.status_text()}, "
+        f"{count} other thread{'' if count == 1 else 's'}",
+    ]
+
+
 def build_interrupt(state: DraftState) -> dict[str, Any]:
     """The HumanInterrupt: action_request, config, description.
 
@@ -397,6 +411,7 @@ def build_interrupt(state: DraftState) -> dict[str, Any]:
     guess = PREDICTION_WORDS.get(draft.predicted_decision, draft.predicted_decision)
     lines += [
         f"**{kind.capitalize()} draft to {who}, round {round_} of {MAX_ROUNDS}**",
+        *_opportunity_lines(bundle),
         "",
         *_message_blocks(bundle, kind),
         *_source_blocks(draft, bundle),

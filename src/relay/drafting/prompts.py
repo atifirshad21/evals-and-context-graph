@@ -24,7 +24,7 @@ from relay.drafting.facts import render_fact
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v9"
+DRAFT_PROMPT_VERSION = "draft-v10"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -101,6 +101,12 @@ answer, not to the thread's opening. Refer back in half a sentence at most ("as 
 from the earlier message repeated.
 - If there is nothing new to say, keep the body to the one new point and say in `rationale` \
 that the rest was already sent.
+
+Opportunity:
+- <opportunity> groups every thread about the same application or relationship across both \
+mailboxes. Facts from its other threads are context you can rely on: cite them as `opp-1`. If \
+the opportunity is closed, do not write as if it were open; for a follow-up, return an empty \
+body and a question that explains why.
 
 Order of work (the output fields are generated in this order, so think before you write):
 1. Fill `checks` first. In `user_claims` list every sentence the body will make about what the \
@@ -269,6 +275,12 @@ CLOSED_INSTRUCTION = (
 )
 
 
+CLOSED_LINKED_INSTRUCTION = (
+    "The opportunity this thread belongs to was closed by the counterpart in another thread "
+    "({phrase}). Do not write a follow-up; return an empty body with a question explaining why."
+)
+
+
 def _followup_task_lines(followup: FollowupContext) -> str:
     """The extra `<task>` lines for a follow-up: the unanswered message, the nudges already
     sent, and (manual runs only) the closed-thread instruction."""
@@ -278,7 +290,10 @@ def _followup_task_lines(followup: FollowupContext) -> str:
         f"nudges_already_sent: {followup.nudges_sent}\n"
     )
     if followup.closure is not None:
-        lines += CLOSED_INSTRUCTION.format(phrase=followup.closure.matched) + "\n"
+        template = (
+            CLOSED_LINKED_INSTRUCTION if followup.closure.via_thread_id else CLOSED_INSTRUCTION
+        )
+        lines += template.format(phrase=followup.closure.matched) + "\n"
     return lines
 
 
@@ -317,6 +332,37 @@ def _counterpart_block(bundle: ContextBundle) -> str:
     if not c.name:
         lines.append("(not a known person record)")
     return "\n".join(lines)
+
+
+def _opportunity_block(bundle: ContextBundle) -> str:
+    """The graph's opportunity for this thread, its status and its other threads. Empty when
+    the thread is not linked."""
+    o = bundle.opportunity
+    if o is None:
+        return ""
+    lines = [
+        f"label: {o.label}",
+        f"organization: {o.org}",
+        f"kind: {o.kind}",
+        f"status: {o.status_text()}"
+        + (f' (in "{o.closed_in_subject or "(no subject)"}")' if o.closed else ""),
+    ]
+    if o.siblings:
+        lines.append(f"other threads about it ({len(o.siblings)}):")
+        for t in o.siblings:
+            last = {"inbound": "from them", "outbound": "from you"}.get(t.last_direction or "", "?")
+            lines.append(
+                f'- {_date(t.last_message_at)} "{t.subject or "(no subject)"}" '
+                f"({t.account_email}; last message {last})"
+            )
+    else:
+        lines.append("other threads about it: none")
+    return (
+        '\n<opportunity tag="opp-1" purpose="every thread about the same application or '
+        'relationship, in both mailboxes; the thread wins when they disagree">\n'
+        + "\n".join(lines)
+        + "\n</opportunity>\n"
+    )
 
 
 def _person_block(bundle: ContextBundle) -> str:
@@ -525,7 +571,7 @@ to: {to}
 <counterpart>
 {_counterpart_block(bundle)}
 </counterpart>
-{_person_block(bundle)}{_facts_block(bundle)}
+{_opportunity_block(bundle)}{_person_block(bundle)}{_facts_block(bundle)}
 <thread oldest_first="true">
 {_thread_block(bundle, followup)}
 </thread>

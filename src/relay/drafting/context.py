@@ -172,6 +172,40 @@ class FollowupContext:
 
 
 @dataclass
+class SiblingContext:
+    """Another thread about the same opportunity (see `OpportunityContext`)."""
+
+    thread_id: UUID
+    subject: str | None
+    account_email: str
+    last_message_at: datetime | None
+    last_direction: str | None
+
+
+@dataclass
+class OpportunityContext:
+    """The opportunity the thread belongs to: every thread about the same application or
+    relationship, across both mailboxes, and whether a rejection has closed it."""
+
+    opportunity_id: UUID
+    label: str  # the role, or "General application" / "General conversation"
+    org: str
+    kind: str  # "application" or "conversation"
+    role: str | None = None
+    closed: bool = False
+    closed_at: datetime | None = None
+    closed_phrase: str | None = None
+    closed_in_subject: str | None = None  # the thread the rejection came in
+    closed_via_thread_id: UUID | None = None
+    siblings: list[SiblingContext] = field(default_factory=list)  # this thread excluded
+
+    def status_text(self) -> str:
+        if not self.closed:
+            return "open"
+        return f'closed on {_date(self.closed_at)}: "{self.closed_phrase or ""}"'
+
+
+@dataclass
 class ContextBundle:
     thread_id: UUID
     provider_thread_id: str
@@ -199,6 +233,8 @@ class ContextBundle:
     already_said: list[AlreadySaid] = field(default_factory=list)
     # only for kind followup: the unanswered message and the nudges already sent
     followup: FollowupContext | None = None
+    # the graph's opportunity this thread is about, with its sibling threads (None: not linked)
+    opportunity: OpportunityContext | None = None
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -228,6 +264,15 @@ class ContextBundle:
             "style_profile_version": self.style_profile_version,
             "user_facts": [str(f.id) for f in self.user_facts],
             "already_said": [str(a.message_id) for a in self.already_said if a.message_id],
+            # the opportunity id, then the ids of its other threads (empty: not linked)
+            "opportunity": (
+                [
+                    str(self.opportunity.opportunity_id),
+                    *(str(t.thread_id) for t in self.opportunity.siblings),
+                ]
+                if self.opportunity
+                else []
+            ),
         }
 
     # --- reply plumbing ----------------------------------------------------
@@ -265,6 +310,9 @@ class ContextBundle:
     def items(self) -> list[tuple[str, str]]:
         """(tag, one-line description) for every context item, in prompt order."""
         out: list[tuple[str, str]] = []
+        if self.opportunity:
+            o = self.opportunity
+            out.append(("opp-1", f"opportunity {o.label} at {o.org} ({o.status_text()})"))
         if self.person_page:
             out.append(
                 ("person-1", f"memory page about {self.counterpart.name or 'the counterpart'}")
@@ -387,6 +435,45 @@ def followup_context(messages: list[Message], now: datetime) -> FollowupContext 
         days_silent=days,
         nudges_sent=nudges_sent(tail_outbound_in(mail)),
         closure=closure_in(mail),
+    )
+
+
+def opportunity_context(
+    conn: psycopg.Connection, thread_id: UUID, as_of: datetime | None
+) -> OpportunityContext | None:
+    """The thread's opportunity from the graph as of `as_of`, with its status and sibling
+    threads; None when the thread is not linked."""
+    # imported here: the graph package imports this module's dependencies
+    from relay.graph.link import opportunity_for_thread, opportunity_status, sibling_threads
+
+    opp = opportunity_for_thread(conn, thread_id, as_of=as_of)
+    if opp is None:
+        return None
+    status = opportunity_status(conn, opp.id, as_of=as_of)
+    closure = status.closed_by
+    subject = None
+    if status.closed_via_thread_id is not None:
+        row = conn.execute(
+            "select subject from threads where id = %s", (status.closed_via_thread_id,)
+        ).fetchone()
+        subject = row[0] if row else None
+    return OpportunityContext(
+        opportunity_id=opp.id,
+        label=opp.label,
+        org=opp.org_label or "unknown",
+        kind=opp.kind,
+        role=opp.role,
+        closed=closure is not None,
+        closed_at=closure.sent_at if closure else None,
+        closed_phrase=closure.matched if closure else None,
+        closed_in_subject=subject,
+        closed_via_thread_id=status.closed_via_thread_id if closure else None,
+        siblings=[
+            SiblingContext(
+                s.thread_id, s.subject, s.account_email, s.last_message_at, s.last_direction
+            )  # fmt: skip
+            for s in sibling_threads(conn, thread_id, as_of=as_of)
+        ],
     )
 
 
@@ -1005,6 +1092,24 @@ def gather(
     style_group = style_mod.counterpart_group(
         conn, thread["email"], [addr, *(a for a in addresses if a != addr)] if addr else []
     )
+    opportunity = opportunity_context(conn, thread_id, as_of)
+    followup = (
+        followup_context(messages, as_of or datetime.now(UTC)) if kind == "followup" else None
+    )
+    if (
+        followup is not None
+        and followup.closure is None
+        and opportunity is not None
+        and opportunity.closed
+        and opportunity.closed_via_thread_id not in (None, thread_id)
+    ):
+        # a rejection in a sibling thread closes this follow-up too
+        followup.closure = Closure(
+            message_id=None,
+            sent_at=opportunity.closed_at,
+            matched=opportunity.closed_phrase or "",
+            via_thread_id=opportunity.closed_via_thread_id,
+        )
     return ContextBundle(
         thread_id=thread_id,
         provider_thread_id=thread["provider_thread_id"],
@@ -1043,7 +1148,6 @@ def gather(
         style_group=style_group,
         user_facts=current_facts(conn, thread["email"], as_of=as_of),
         already_said=already_said_from(messages),
-        followup=followup_context(messages, as_of or datetime.now(UTC))
-        if kind == "followup"
-        else None,
+        followup=followup,
+        opportunity=opportunity,
     )

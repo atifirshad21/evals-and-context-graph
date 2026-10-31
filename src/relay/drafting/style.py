@@ -121,6 +121,16 @@ _FREEMAIL = re.compile(
 )
 
 
+def is_freemail(domain: str) -> bool:
+    """True for a consumer mail domain (gmail.com, outlook.*, ...)."""
+    return bool(_FREEMAIL.match((domain or "").strip().lower()))
+
+
+def is_mailer_domain(domain: str) -> bool:
+    """True for a subdomain of a hiring-mailer domain (the same test `rule_group` uses)."""
+    return bool(_MAILER_DOMAIN.search((domain or "").strip().lower()))
+
+
 def rule_group(email: str, subjects: Sequence[str] = ()) -> str | None:
     """The relationship group an address falls in by deterministic rules, or None.
 

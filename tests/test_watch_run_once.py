@@ -47,6 +47,7 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(watch, "sync_account", lambda conn, email, **kw: SimpleNamespace(
         messages_inserted=2, errors=[]))  # fmt: skip
     monkeypatch.setattr(watch, "triage_pending", lambda conn, email, **kw: [])
+    monkeypatch.setattr(watch, "link_recent_threads", lambda conn, email, **kw: (0, 0))
     monkeypatch.setattr(watch, "find_followup_candidates", lambda conn, email, **kw: [])
     monkeypatch.setattr(watch, "detect_misses", lambda conn, email: 0)
     monkeypatch.setattr(

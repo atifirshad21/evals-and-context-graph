@@ -75,7 +75,9 @@ def test_trajectory_lists_the_ids_read(conn):
         "style_profile_version",
         "user_facts",
         "already_said",
+        "opportunity",
     }
+    assert t["opportunity"] == []  # the thread is not in the graph
     assert t["person_memory_version"] is None
     assert t["preferences"] == []
     assert t["messages_read"] == [str(w.m1.id), str(w.m2.id), str(w.m3.id)]

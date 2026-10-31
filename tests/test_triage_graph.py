@@ -630,7 +630,7 @@ def test_client_is_built_with_the_key_from_settings_not_the_environment(monkeypa
     monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
     client = AnthropicTriageModel().client
     assert isinstance(client, FakeAnthropic)
-    assert seen == {"api_key": "sk-from-dotenv"}
+    assert seen == {"api_key": "sk-from-dotenv", "timeout": 90.0, "max_retries": 2}
 
 
 @pytest.mark.parametrize("key", [None, ""])

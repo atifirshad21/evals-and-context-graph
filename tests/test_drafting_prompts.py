@@ -20,7 +20,7 @@ from test_drafting_support import add_feedback, add_message, add_thread, day, se
 
 
 def test_version_and_system_prompt_rules():
-    assert DRAFT_PROMPT_VERSION == "draft-v9"
+    assert DRAFT_PROMPT_VERSION == "draft-v10"
     for phrase in ("first person", "[date]", "rationale", "<style_profile>", "<exemplars>"):
         assert phrase in SYSTEM_PROMPT
     # the voice rules moved out of the system prompt into the style profile
@@ -279,7 +279,7 @@ def test_already_said_block_is_omitted_when_the_user_wrote_nothing(conn):
 
 
 def test_system_prompt_teaches_not_to_restate_the_earlier_mail():
-    assert DRAFT_PROMPT_VERSION == "draft-v9"
+    assert DRAFT_PROMPT_VERSION == "draft-v10"
     flat = " ".join(SYSTEM_PROMPT.split())
     for phrase in (
         "Already said:",
@@ -351,7 +351,7 @@ def test_followup_without_a_prepared_bundle_gets_the_same_framing(conn):
 
 
 def test_system_prompt_teaches_the_nudge():
-    assert DRAFT_PROMPT_VERSION == "draft-v9"
+    assert DRAFT_PROMPT_VERSION == "draft-v10"
     flat = " ".join(SYSTEM_PROMPT.split())
     for phrase in (
         "the user wrote last and nobody has answered for N days",

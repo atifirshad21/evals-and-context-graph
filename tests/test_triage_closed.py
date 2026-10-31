@@ -34,7 +34,7 @@ def account(conn):
 
 
 REJECTIONS = [
-    "Unfortunately we have gone with someone else.",
+    "We have decided to move ahead with other candidates.",
     "We are not moving forward with your application.",
     "We will not be moving forward at this time.",
     "We've decided to move forward with other candidates.",
@@ -65,8 +65,8 @@ def test_every_rejection_family_matches_a_realistic_message(text):
 
 
 def test_patterns_are_a_tuple_of_case_insensitive_regexes():
-    assert isinstance(REJECTION_PATTERNS, tuple) and len(REJECTION_PATTERNS) == 15
-    assert match_rejection("UNFORTUNATELY, no.") == "UNFORTUNATELY"
+    assert isinstance(REJECTION_PATTERNS, tuple) and len(REJECTION_PATTERNS) > 10
+    assert match_rejection("WE REGRET TO INFORM you.") == "REGRET TO INFORM"
 
 
 @pytest.mark.parametrize(
@@ -78,7 +78,7 @@ def test_ordinary_mail_does_not_match(text):
 
 
 def test_closure_returns_the_newest_matching_inbound_message(conn, account):
-    add(conn, account, "t1", "in1", "inbound", ago(20), body="Unfortunately we are full.")
+    add(conn, account, "t1", "in1", "inbound", ago(20), body="We will not be moving forward.")
     newer = add(conn, account, "t1", "in2", "inbound", ago(15), body="We regret to inform you.")
     add(conn, account, "t1", "in3", "inbound", ago(12), body="Thanks for your patience.")
     add(conn, account, "t1", "out1", "outbound", ago(10), body="Understood.")
@@ -99,14 +99,20 @@ def test_closure_is_none_for_a_thread_without_a_rejection(conn, account):
 def test_the_users_own_mail_never_closes_a_thread(conn, account):
     m = add(conn, account, "t1", "in1", "inbound", ago(12), body="Can we talk Thursday?")
     add(
-        conn, account, "t1", "out1", "outbound", ago(10), body="Unfortunately I am out on Thursday."
+        conn,
+        account,
+        "t1",
+        "out1",
+        "outbound",
+        ago(10),
+        body="We have decided to move forward with other candidates.",
     )
     assert closure(conn, m.thread_id) is None
 
 
 def test_quoted_history_does_not_close_a_thread(conn, account):
-    # the counterpart's reply quotes the user's own "unfortunately" underneath
-    body = "Sounds good, talk then.\n\nOn Mon, Pat wrote:\n> Unfortunately I cannot make Monday."
+    # the counterpart's reply quotes the user's own words underneath
+    body = "Sounds good, talk then.\n\nOn Mon, Pat wrote:\n> We will not be moving forward."
     m = add(conn, account, "t1", "in1", "inbound", ago(12), body=body)
     assert closure(conn, m.thread_id) is None
     quoted_line = "Sounds good.\n> We have filled the role."
@@ -115,14 +121,14 @@ def test_quoted_history_does_not_close_a_thread(conn, account):
 
 
 def test_only_the_first_2000_characters_are_read(conn, account):
-    body = ("Filler text. " * 200) + "Unfortunately that is all."
+    body = ("Filler text. " * 200) + "We will not be moving forward."
     m = add(conn, account, "t1", "in1", "inbound", ago(12), body=body)
     assert closure(conn, m.thread_id) is None
 
 
 def test_closure_respects_as_of(conn, account):
     m = add(conn, account, "t1", "in1", "inbound", ago(20), body="Can we talk?")
-    add(conn, account, "t1", "in2", "inbound", ago(10), body="Unfortunately no.")
+    add(conn, account, "t1", "in2", "inbound", ago(10), body="We will not be moving forward.")
     assert closure(conn, m.thread_id, as_of=ago(15)) is None
     assert closure(conn, m.thread_id, as_of=ago(10)) is not None
     assert closure(conn, m.thread_id) is not None
@@ -137,7 +143,7 @@ def test_a_draft_does_not_close_a_thread(conn, account):
                 "id": None,
                 "provider_message_id": "dr",
                 "labels": ["DRAFT"],
-                "body_text": "Unfortunately no.",
+                "body_text": "We will not be moving forward.",
             }
         ),
     )
@@ -206,5 +212,63 @@ def test_pure_helpers_work_on_mail_lists():
         Mail(None, "outbound", ago(4), "Here is the proposal."),
         Mail(None, "outbound", ago(3), "Any update?"),
     ]
-    assert closure_in(mail).matched == "We have filled"
+    assert closure_in(mail).matched == "have filled the role"
     assert tail_outbound_in(mail) == 2
+
+
+# --- precision: decision clauses about the candidacy, nothing looser ------------------------
+
+NOT_REJECTIONS = [
+    "Unfortunately, I have another call at 5:15 today. Would 4:45 work?",
+    "Unfortunately my calendar is booked for the next few weeks, so let's speak later.",
+    "Unfortunately, our partner has a client meeting running longer than expected.",
+    "The role is 20+ hours a week, so unfortunately we're not able to represent it as qualifying.",
+    "If you haven't scheduled yet, I'd recommend doing so: other candidates are in the process.",
+    "If you are not selected for this position, keep an eye on our careers page.",
+    "If you're not selected, don't be discouraged.",
+    "If you’re not selected, don't be discouraged.",
+    "A job shown as 'no longer accepting applications' doesn't always mean it's closed.",
+    "Unfortunately the team isn't able to make it today.",
+    "Unfortunately we're at capacity and the waitlist is long.",
+    "In case we decide to move forward with other candidates, we will tell you.",
+]
+
+TRUE_REJECTIONS = [
+    "We have decided to move forward with other candidates.",
+    "We have decided to move forward with another candidate.",
+    "We will move ahead with other candidates.",
+    "We will proceed with other candidates.",
+    "We plan to pursue other candidates.",
+    "We will not be moving forward with your candidacy.",
+    "We won't be progressing your application any further.",
+    "Unfortunately we will not be moving forward with you in the process.",
+    "We decided not to proceed with your candidacy.",
+    "We decided not to move forward.",
+    "We regret to inform you that we won't be moving forward.",
+    "We regret to inform you that we have filled the position.",
+    "We have filled the position.",
+    "The position has been filled.",
+    "Your application wasn't selected for the next round.",
+    "We are unable to offer you a position.",
+    "We do not have an appropriate position for you.",
+    "We do not have an immediate opening that aligns with your background.",
+    "We are no longer recruiting for this role and not moving forward on additional applicants.",
+    "There are other folks who have presented as a stronger fit.",
+]
+
+
+@pytest.mark.parametrize("text", NOT_REJECTIONS)
+def test_scheduling_newsletters_and_boilerplate_are_not_rejections(text):
+    assert match_rejection(f"Hi Pat,\n\n{text}\n\nBest,\nAlice") is None
+
+
+@pytest.mark.parametrize("text", TRUE_REJECTIONS)
+def test_true_rejections_match_and_report_the_clause(text):
+    found = match_rejection(f"Hi Pat,\n\n{text}\n\nBest,\nAlice")
+    assert found is not None
+    assert found.lower() in text.lower().replace("’", "'")  # the clause as written
+
+
+def test_a_guard_only_covers_the_clause_it_precedes():
+    text = "If you are interested, call me. We have decided to move forward with other candidates."
+    assert match_rejection(text) == "move forward with other candidates"

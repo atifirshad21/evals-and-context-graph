@@ -416,6 +416,7 @@ class AnthropicStyleSeedModel(_StructuredModel):
     output_type = SeedProfile
     effort: ClassVar[str] = "high"
     max_tokens: ClassVar[int] = SEED_MAX_TOKENS
+    timeout_s: ClassVar[float] = 900.0  # one Opus call writing up to 32K tokens
 
     def __init__(self, model: str = SEED_MODEL, client: Any | None = None) -> None:
         super().__init__(model, client)

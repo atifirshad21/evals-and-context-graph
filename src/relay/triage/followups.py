@@ -24,7 +24,7 @@ import psycopg.errors
 
 from relay import repo
 from relay.models import TriageDecision
-from relay.triage.closed import MAX_NUDGES, closure, nudge_count, nudges_sent
+from relay.triage.closed import MAX_NUDGES, Closure, closure, nudge_count, nudges_sent
 from relay.triage.context import (
     account_id_for,
     is_known_sender,
@@ -106,11 +106,25 @@ def agent_followups_since_last_inbound(conn: psycopg.Connection, thread_id: UUID
     return int(row[0])
 
 
-def skip_reason(conn: psycopg.Connection, thread_id: UUID) -> tuple[str, str] | None:
-    """(reason, detail) when the thread must not be nudged, else None."""
-    found = closure(conn, thread_id)
+def closed_detail(conn: psycopg.Connection, found: Closure) -> str:
+    """The detail of a closed skip: the matched phrase, and for a rejection in a sibling thread
+    of the same opportunity, which thread it came from."""
+    if found.via_thread_id is None:
+        return found.matched
+    row = conn.execute(
+        "select subject from threads where id = %s", (found.via_thread_id,)
+    ).fetchone()
+    return f'closed in "{(row[0] if row else None) or "(no subject)"}": {found.matched}'
+
+
+def skip_reason(
+    conn: psycopg.Connection, thread_id: UUID, *, as_of: datetime | None = None
+) -> tuple[str, str] | None:
+    """(reason, detail) when the thread must not be nudged, else None. A thread is closed by
+    a rejection in its own mail or in a sibling thread about the same opportunity."""
+    found = closure(conn, thread_id, as_of=as_of)
     if found is not None:
-        return SKIP_CLOSED, found.matched
+        return SKIP_CLOSED, closed_detail(conn, found)
     sent = nudges_sent(nudge_count(conn, thread_id))
     if sent >= MAX_NUDGES:
         return SKIP_CAPPED, f"{sent} nudges already sent"
@@ -259,6 +273,7 @@ class AuditRow:
     created_at: datetime
     verdict: str  # "closed", "capped" or "allowed"
     detail: str | None = None
+    linked: bool = False  # closed by a rejection in another thread about the same opportunity
 
 
 def audit_followup_drafts(conn: psycopg.Connection, account_email: str) -> list[AuditRow]:
@@ -280,7 +295,10 @@ def audit_followup_drafts(conn: psycopg.Connection, account_email: str) -> list[
         found = closure(conn, thread_id, as_of=created_at)
         sent = nudges_sent(nudge_count(conn, thread_id, as_of=created_at))
         if found is not None:
-            row = AuditRow(draft_id, thread_id, subject, created_at, SKIP_CLOSED, found.matched)
+            row = AuditRow(
+                draft_id, thread_id, subject, created_at, SKIP_CLOSED,
+                closed_detail(conn, found), linked=found.via_thread_id is not None,
+            )  # fmt: skip
         elif sent >= MAX_NUDGES:
             detail = f"{sent} nudges already sent"
             row = AuditRow(draft_id, thread_id, subject, created_at, SKIP_CAPPED, detail)
@@ -297,11 +315,13 @@ def audit_text(rows: list[AuditRow]) -> str:
         + (f"  [{r.detail}]" if r.detail else "")
         for r in rows
     ]
-    closed = sum(r.verdict == SKIP_CLOSED for r in rows)
+    closed_here = sum(r.verdict == SKIP_CLOSED and not r.linked for r in rows)
+    closed_linked = sum(r.verdict == SKIP_CLOSED and r.linked for r in rows)
     capped = sum(r.verdict == SKIP_CAPPED for r in rows)
-    allowed = len(rows) - closed - capped
+    allowed = len(rows) - closed_here - closed_linked - capped
     lines.append(
-        f"{len(rows)} follow-up draft(s): {closed} closed, {capped} capped, {allowed} allowed"
+        f"{len(rows)} follow-up draft(s): closed (this thread) {closed_here}, "
+        f"closed (linked thread) {closed_linked}, capped {capped}, allowed {allowed}"
         " under today's rules"
     )
     return "\n".join(lines)

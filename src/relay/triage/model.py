@@ -22,6 +22,11 @@ TRIAGE_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 4096
 
 
+# Seconds per attempt for every model client in the repo (the SDK default is 10 minutes).
+MODEL_TIMEOUT_S = 90.0
+MODEL_MAX_RETRIES = 2
+
+
 class TriageModelError(RuntimeError):
     """The model call finished without a usable structured answer."""
 
@@ -51,7 +56,9 @@ class AnthropicTriageModel:
                 raise TriageModelError(
                     "ANTHROPIC_API_KEY is not set: add it to .env or the environment"
                 )
-            self._client = anthropic.Anthropic(api_key=api_key)
+            self._client = anthropic.Anthropic(
+                api_key=api_key, timeout=MODEL_TIMEOUT_S, max_retries=MODEL_MAX_RETRIES
+            )
         return self._client
 
     def invoke(self, payload: PromptPayload) -> TriageOutput:

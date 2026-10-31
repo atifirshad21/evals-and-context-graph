@@ -99,7 +99,9 @@ def test_connect_sets_keepalives(monkeypatch):
 def stubs(monkeypatch, tmp_path):
     monkeypatch.setattr(watch, "_SUBMITTED", set())
     monkeypatch.setenv("RELAY_WATCH_STATE", str(tmp_path / "state.json"))
-    seen: dict[str, list] = {k: [] for k in ("sync", "triage", "followups", "misses", "pending")}
+    seen: dict[str, list] = {
+        k: [] for k in ("sync", "triage", "graph", "followups", "misses", "pending")
+    }
 
     def rec(key, ret):
         def fn(conn, *a, **kw):
@@ -113,6 +115,7 @@ def stubs(monkeypatch, tmp_path):
         watch, "sync_account", lambda c, e, **kw: rec("sync", SimpleNamespace(
             messages_inserted=1, errors=[]))(c))  # fmt: skip
     monkeypatch.setattr(watch, "triage_pending", rec("triage", []))
+    monkeypatch.setattr(watch, "link_recent_threads", rec("graph", (0, 0)))
     monkeypatch.setattr(watch, "find_followup_candidates", rec("followups", []))
     monkeypatch.setattr(watch, "detect_misses", rec("misses", 0))
     monkeypatch.setattr(watch, "pending_candidates", rec("pending", []))
@@ -124,11 +127,11 @@ def stubs(monkeypatch, tmp_path):
 
 def test_each_step_gets_its_own_connection(pool, stubs):
     report = watch.run_once(None, accounts=["a@x.test"], http=FakeHttp())
-    # sync, triage, followups, misses, pending, outcomes: six distinct connections
-    assert len(pool.made) == 6 and all(c.closed for c in pool.made)
+    # sync, triage, graph, followups, misses, pending, outcomes: seven distinct connections
+    assert len(pool.made) == 7 and all(c.closed for c in pool.made)
     assert report.errors == [] and report.outcomes_inserted == 4
     used = [n for key in stubs.values() for n in key]
-    assert len(set(used)) == 5  # no connection shared between steps
+    assert len(set(used)) == 6  # no connection shared between steps
 
 
 def test_a_dropped_connection_costs_one_retry(pool, stubs):

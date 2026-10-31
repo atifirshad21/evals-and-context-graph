@@ -25,6 +25,8 @@ EXPECTED_TABLES = {
     "style_profiles",
     "user_facts",
     "draft_ratings",
+    "graph_nodes",
+    "graph_edges",
     "schema_migrations",
 }
 
