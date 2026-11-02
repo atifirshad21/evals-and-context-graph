@@ -90,7 +90,12 @@ def compute_diff(draft_body: str, final_body: str) -> list[str]:
 def build_judge_payload(
     draft_body: str, final_body: str, bundle: ContextBundle, diff: list[str]
 ) -> JudgePayload:
-    items = "\n".join(f"- {line}" for line in bundle.context_items()) or "(none)"
+    # precedents are other threads' facts: they are not situational context the draft could
+    # have used, so a missing-context verdict must not count them
+    items = (
+        "\n".join(f"- {tag}: {desc}" for tag, desc in bundle.items() if not tag.startswith("prec-"))
+        or "(none)"
+    )
     user = f"""\
 <context_items_the_draft_had>
 {items}

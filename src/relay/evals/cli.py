@@ -20,6 +20,7 @@ EmailOption = typer.Option(None, "--email", help="Limit to one account email add
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SOURCES = ("backfill", "inbox")
 FACTS_CHOICES = ("asof", "latest")
+PRECEDENT_CHOICES = ("on", "off")
 
 
 @app.command()
@@ -118,6 +119,14 @@ def replay_cmd(
             "draft) or latest (the facts in force now, needs --email).",
         ),
     ] = "asof",
+    precedent: Annotated[
+        str,
+        typer.Option(
+            "--precedent",
+            help="on (default): show the drafter up to three precedents, past decisions in a "
+            "similar situation; off: leave them out, for an A/B against the same prompt.",
+        ),
+    ] = "on",
     no_rubric: bool = typer.Option(
         False,
         "--no-rubric",
@@ -138,6 +147,10 @@ def replay_cmd(
         raise typer.BadParameter(f"must be one of {', '.join(SOURCES)}", param_hint="--source")
     if facts not in FACTS_CHOICES:
         raise typer.BadParameter(f"must be one of {', '.join(FACTS_CHOICES)}", param_hint="--facts")
+    if precedent not in PRECEDENT_CHOICES:
+        raise typer.BadParameter(
+            f"must be one of {', '.join(PRECEDENT_CHOICES)}", param_hint="--precedent"
+        )
     if facts == "latest" and not email:
         raise typer.BadParameter("latest needs --email", param_hint="--facts")
     system_prompt = system_prompt_file.read_text() if system_prompt_file else None
@@ -148,8 +161,9 @@ def replay_cmd(
         system_prompt=system_prompt,
         model_name=model,
         effort=effort,
+        precedents=precedent == "on",
     )
-    run_config: dict = {}
+    run_config: dict = {"precedent": precedent}
     with db.connect() as conn:
         if facts == "latest":
             from relay.drafting.facts import current_facts
@@ -195,6 +209,7 @@ def replay_cmd(
                     "asked_about_known_fact": report.asked_about_known_fact,
                     **report.rubric_metrics(),
                     **report.repetition_metrics(),
+                    **report.precedent_metrics(),
                     **report.cost_metrics(),
                 },
             )

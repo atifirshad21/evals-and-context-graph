@@ -7,7 +7,9 @@ deterministic checks for filler phrases and for user claims the model itself mar
 unsourced, deterministic prose checks (placeholders, hedging, over-long sentences), a
 repetition check (sentences that restate what the user already sent earlier in the same
 thread, `repetition_violations`), plus the rubric judge's unsupported claims and
-commitments. The judge's voice and prose findings count only once the voice score has been
+commitments. Sentences lifted from the emails shown as precedents are only counted
+(`precedent_copy_violations`): the user reuses his own templates, so it never causes a
+revision. The judge's voice and prose findings count only once the voice score has been
 calibrated against the user's own ratings (`evals.ratings.voice_trusted`). If anything is
 found the same draft model gets one revision call with the violations listed, and the
 checks run again on the result.
@@ -32,6 +34,7 @@ import psycopg
 
 from relay.drafting.context import ContextBundle
 from relay.drafting.model import DraftModelError
+from relay.drafting.precedents import Precedent
 from relay.drafting.prompts import DraftOutput, DraftPayload, normalize_output
 from relay.drafting.rubric import (
     VOICE_FAIL_AT,
@@ -76,6 +79,9 @@ REPEAT_INSTRUCTION = (
 )
 REPEATS_LINE = "repeats what the user already sent"
 REPEATS_BODY_LINE = "the draft largely repeats the user's earlier message"
+
+COPIES_LINE = "copies a precedent"
+COPIES_BODY_LINE = "the draft largely copies a precedent"
 
 _QUOTED = re.compile(r"[\"“]([^\"”]{4,}?)[\"”]")
 # A bullet quotes banned phrases only when it says so ("Never open with", "no", "avoid").
@@ -233,16 +239,11 @@ def _same_sentence(a: str, a_tokens: set[str], b: str, b_tokens: set[str]) -> bo
     )
 
 
-def repetition_violations(body: str, already_said: Sequence[str]) -> list[str]:
-    """Sentences of `body` that restate something the user already sent in this thread.
-
-    A sentence (6 words or more; greeting and sign-off lines do not count) repeats when it
-    is within 0.75 SequenceMatcher ratio of a sentence of an already-said text, or shares
-    at least 6 content words with it at a token Jaccard of 0.6. A body that is overall at
-    least 0.5 similar to an earlier message is flagged as a whole. No model is involved.
-    At most REPETITION_MAX_LINES lines, the whole-body finding first.
-    """
-    said = [t for t in already_said if t and t.strip()]
+def _overlap_lines(body: str, texts: Sequence[str], line: str, body_line: str) -> list[str]:
+    """The overlap logic shared by the repetition and precedent-copy checks: `line: "sentence"`
+    for each sentence of `body` that restates a sentence of one of `texts`, and `body_line`
+    when the whole body is near-duplicate of one of them. At most REPETITION_MAX_LINES."""
+    said = [t for t in texts if t and t.strip()]
     if not body.strip() or not said:
         return []
     earlier = [
@@ -255,7 +256,7 @@ def repetition_violations(body: str, already_said: Sequence[str]) -> list[str]:
         >= REPETITION_BODY_RATIO
         for text in said
     ):
-        lines.append(REPEATS_BODY_LINE)
+        lines.append(body_line)
     seen: set[str] = set()
     for sentence, norm in _repeat_sentences(body):
         if norm in seen:
@@ -263,8 +264,28 @@ def repetition_violations(body: str, already_said: Sequence[str]) -> list[str]:
         tokens = _content_tokens(norm)
         if any(_same_sentence(norm, tokens, b, b_tokens) for b, b_tokens in earlier):
             seen.add(norm)
-            lines.append(f'{REPEATS_LINE}: "{sentence}"')
+            lines.append(f'{line}: "{sentence}"')
     return lines[:REPETITION_MAX_LINES]
+
+
+def repetition_violations(body: str, already_said: Sequence[str]) -> list[str]:
+    """Sentences of `body` that restate something the user already sent in this thread.
+
+    A sentence (6 words or more; greeting and sign-off lines do not count) repeats when it
+    is within 0.75 SequenceMatcher ratio of a sentence of an already-said text, or shares
+    at least 6 content words with it at a token Jaccard of 0.6. A body that is overall at
+    least 0.5 similar to an earlier message is flagged as a whole. No model is involved.
+    At most REPETITION_MAX_LINES lines, the whole-body finding first.
+    """
+    return _overlap_lines(body, already_said, REPEATS_LINE, REPEATS_BODY_LINE)
+
+
+def precedent_copy_violations(body: str, precedents: Sequence[Precedent]) -> list[str]:
+    """Sentences of `body` copied from a precedent: what the agent drafted there or what the
+    user sent there. Same overlap rules as `repetition_violations`; the words of another
+    thread's email must not turn up in this one."""
+    texts = [t for p in precedents for t in (p.atif_sent, p.agent_draft)]
+    return _overlap_lines(body, texts, COPIES_LINE, COPIES_BODY_LINE)
 
 
 def describe_violations(
@@ -313,6 +334,9 @@ class SelfCheckRecord:
     # thread) before and after the revision
     repetition_before: int = 0
     repetition_after: int = 0
+    # lines of `precedent_copy_violations` (the draft copying a precedent) before and after
+    precedent_copy_before: int = 0
+    precedent_copy_after: int = 0
     # the judge's voice and prose findings were allowed to drive revisions (calibrated)
     voice_gate: bool = False
     # the final verdict as an object, for callers that tally it (not stored)
@@ -331,6 +355,7 @@ class _Check:
     rubric: dict[str, Any] | None
     rubric_error: str | None
     repetition: int = 0  # how many of `violations` are repetition findings
+    precedent_copy: int = 0  # precedent-copy findings; counted, never a violation
 
 
 def _check(
@@ -368,6 +393,8 @@ def _check(
         and not any(f in v for f in fillers)
     ]
     repetition = repetition_violations(output.body, [a.text for a in bundle.already_said])
+    # report-only: the user reuses his own templates, so copying a precedent is not a fault
+    copies = precedent_copy_violations(output.body, bundle.precedents)
     violations = describe_violations(
         fillers,
         unresolved_claims(output),
@@ -383,7 +410,7 @@ def _check(
         # exception is a follow-up on a thread the counterpart closed: the prompt tells the
         # model to return an empty body and a question saying why.
         violations.insert(0, EMPTY_BODY)
-    return _Check(violations, verdict, record, error, len(repetition))
+    return _Check(violations, verdict, record, error, len(repetition), len(copies))
 
 
 def revision_payload(payload: DraftPayload, body: str, violations: list[str]) -> DraftPayload:
@@ -421,12 +448,12 @@ def check_and_revise(
     `max_revisions` times) and check the result again.
 
     Violations: filler phrases, deterministic prose findings, sentences repeating the user's
-    earlier mail in the thread, user claims the model left unsourced but still wrote, and
-    (with a rubric) the judge's unsupported claims and commitments. With `voice_trusted` the
-    judge's voice and prose findings count too; None looks the calibration up once through
-    `conn`, and without a `conn` is False. A rubric error is recorded and the deterministic
-    checks carry on. A model error during a revision keeps
-    the draft that was already there and is recorded in `revision_error`.
+    earlier mail in the thread, user claims the model left
+    unsourced but still wrote, and (with a rubric) the judge's unsupported claims and
+    commitments. With `voice_trusted` the judge's voice and prose findings count too; None
+    looks the calibration up once through `conn`, and without a `conn` is False. A rubric
+    error is recorded and the deterministic checks carry on. A model error during a revision
+    keeps the draft that was already there and is recorded in `revision_error`.
     """
     if voice_trusted is None:
         voice_trusted = False
@@ -452,6 +479,8 @@ def check_and_revise(
         rubric_error=first.rubric_error,
         repetition_before=first.repetition,
         repetition_after=first.repetition,
+        precedent_copy_before=first.precedent_copy,
+        precedent_copy_after=first.precedent_copy,
         voice_gate=voice_trusted,
         verdict_after=first.verdict,
     )
@@ -472,6 +501,7 @@ def check_and_revise(
         record.violations_after = state.violations
         record.rubric_after = state.rubric
         record.repetition_after = state.repetition
+        record.precedent_copy_after = state.precedent_copy
         record.verdict_after = state.verdict
         record.rubric_error = state.rubric_error or record.rubric_error
     return current, record

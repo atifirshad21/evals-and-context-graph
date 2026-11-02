@@ -167,7 +167,13 @@ def test_replay_records_one_row(replay_env):
         "select kind, name, config, metrics from eval_runs"
     ).fetchall()
     assert (kind, name) == ("replay", "draft-v9")
-    assert config == {"model": "claude-x", "effort": "low", "source": "backfill", "limit": 7}
+    assert config == {
+        "model": "claude-x",
+        "effort": "low",
+        "source": "backfill",
+        "limit": 7,
+        "precedent": "on",
+    }
     assert set(stats) == {
         "n", "baseline_mean", "candidate_mean", "baseline_median", "candidate_median",
         "improved", "regressed", "unchanged", "asked", "asked_about_known_fact",
@@ -177,6 +183,8 @@ def test_replay_records_one_row(replay_env):
         "baseline_voice_mean", "candidate_voice_mean",
         "baseline_prose_ok_rate", "candidate_prose_ok_rate",
         "repetition_rate", "baseline_repetition_rate",
+        "precedent_citation_rate", "worked_precedent_citation_rate",
+        "mean_precedents_shown", "precedent_copy_rate",
         "cost_total", "cost_per_case", "cost_drafter", "cost_judges",
         "drafter_tokens_in", "drafter_tokens_out",
     }  # fmt: skip

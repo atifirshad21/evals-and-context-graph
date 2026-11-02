@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import html
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -21,10 +22,11 @@ from relay.drafting.context import (
     one_line,
 )
 from relay.drafting.facts import render_fact
+from relay.drafting.precedents import NOT_SENT, Precedent
 from relay.drafting.style import DEFAULT_STYLE_PROFILE, profile_for_group
 from relay.models import DraftKind
 
-DRAFT_PROMPT_VERSION = "draft-v10"
+DRAFT_PROMPT_VERSION = "draft-v11"
 
 LATEST_BODY_CHARS = 4_000
 EARLIER_BODY_CHARS = 1_500
@@ -107,6 +109,15 @@ Opportunity:
 mailboxes. Facts from its other threads are context you can rely on: cite them as `opp-1`. If \
 the opportunity is closed, do not write as if it were open; for a follow-up, return an empty \
 body and a question that explains why.
+
+Precedents:
+- <precedents> holds up to three past decisions in a similar situation, each with what the \
+agent drafted, what the user sent, why they changed it, and what happened next. They show how \
+the user handled such a situation and how it went. Lean toward what worked (a reply, a \
+meeting) and away from what did not (a rejection, silence). One example is not a rule.
+- The user's own recurring phrasing in a precedent is fine to reuse. The facts, names, dates \
+and promises in a precedent belong to that other thread and must not appear in this draft.
+- When a precedent shaped the draft, cite its tag (prec-1 ...) in `context_used`.
 
 Order of work (the output fields are generated in this order, so think before you write):
 1. Fill `checks` first. In `user_claims` list every sentence the body will make about what the \
@@ -365,6 +376,34 @@ def _opportunity_block(bundle: ContextBundle) -> str:
     )
 
 
+def _precedent_xml(p: Precedent) -> str:
+    def attr(value: str) -> str:
+        return html.escape(value, quote=True)
+
+    head = (
+        f'<precedent tag="{attr(p.tag)}" date="{p.decided_at.strftime("%Y-%m-%d")}" '
+        f'company="{attr(p.org_label or "unknown")}" situation="{attr(p.situation_text)}" '
+        f'outcome="{attr(p.outcome_text)}">'
+    )
+    trigger = "you_wrote_last" if p.kind == "followup" else "they_wrote"
+    return (
+        f"{head}\n<{trigger}>\n{p.they_wrote or '(not available)'}\n</{trigger}>\n"
+        f"<agent_draft>\n{p.agent_draft}\n</agent_draft>\n"
+        f"<user_sent>\n{p.atif_sent or NOT_SENT}\n</user_sent>\n"
+        f"<change>{p.change}</change>\n</precedent>"
+    )
+
+
+def _precedents_block(bundle: ContextBundle) -> str:
+    """Past decisions in a similar situation; `(none)` when there are none."""
+    body = "\n".join(_precedent_xml(p) for p in bundle.precedents) or "(none)"
+    return (
+        '\n<precedents purpose="how the user handled similar situations in other threads and '
+        'what happened next; learn from them, never carry over their facts">\n'
+        f"{body}\n</precedents>\n"
+    )
+
+
 def _person_block(bundle: ContextBundle) -> str:
     """The counterpart's memory page, verbatim. Empty when there is none."""
     if not bundle.person_page:
@@ -571,7 +610,7 @@ to: {to}
 <counterpart>
 {_counterpart_block(bundle)}
 </counterpart>
-{_opportunity_block(bundle)}{_person_block(bundle)}{_facts_block(bundle)}
+{_opportunity_block(bundle)}{_precedents_block(bundle)}{_person_block(bundle)}{_facts_block(bundle)}
 <thread oldest_first="true">
 {_thread_block(bundle, followup)}
 </thread>

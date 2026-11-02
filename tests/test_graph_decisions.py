@@ -146,6 +146,27 @@ def test_backfill_without_reply_id_anchors_on_the_latest_outbound_after_the_trig
     assert _node(conn, decision).decided_at == day(10)
 
 
+def test_a_backfill_whose_reply_cannot_be_found_is_left_out_under_as_of(conn):
+    w = _world(conn)
+    # t2 holds no message from the user, so the real reply cannot be found
+    _, decision = _decide(conn, w.t2, at=day(40), source="backfill", trajectory={})
+
+    assert _node(conn, decision) is not None  # no cut-off to respect: anchored on its own time
+    assert _node(conn, decision, as_of=day(60)) is None  # its time is unknown
+    # an inbox decision always has its time
+    _, inbox = _decide(conn, w.t2, at=day(41))
+    assert _node(conn, inbox, as_of=day(60)) is not None
+
+
+def test_parse_used_unions_the_precedents_into_the_decisions():
+    a, b, c = uuid4(), uuid4(), uuid4()
+    used = dg.parse_used({"decisions": [str(a), str(b)], "precedents": [str(b), str(c), "junk"]})
+    assert used.decisions == (a, b, c)
+    assert dg.parse_used({"precedents": [str(c)]}).decisions == (c,)
+    assert dg.parse_used({"decisions": [str(a)], "precedents": "oops"}).decisions == (a,)
+    assert dg.parse_used({}).decisions == ()
+
+
 # --- outcomes ---------------------------------------------------------------------------------
 
 

@@ -316,7 +316,12 @@ def backfill_drafts(
             break
         attempted += 1
 
-        bundle = ctx.gather(conn, pair.thread_id, as_of=pair.reply_sent_at - timedelta(seconds=1))
+        bundle = ctx.gather(
+            conn,
+            pair.thread_id,
+            as_of=pair.reply_sent_at - timedelta(seconds=1),
+            precedents=False,
+        )
         if not bundle.messages:
             report.skipped.append(Skipped(pair.message_id, SKIP_NO_CONTEXT))
             continue

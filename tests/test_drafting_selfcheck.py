@@ -9,6 +9,7 @@ import pytest
 
 from relay.drafting.context import gather
 from relay.drafting.model import DraftModelError
+from relay.drafting.precedents import Precedent
 from relay.drafting.prompts import DRAFT_PROMPT_VERSION, build_payload
 from relay.drafting.rubric import RubricError
 from relay.drafting.selfcheck import (
@@ -17,6 +18,7 @@ from relay.drafting.selfcheck import (
     banned_phrases,
     check_and_revise,
     filler_violations,
+    precedent_copy_violations,
     profile_for,
     repetition_violations,
     unresolved_claims,
@@ -219,7 +221,8 @@ def test_record_serialises_without_the_verdict_object(world):
     assert set(data) == {
         "prompt_version", "violations_before", "revised", "violations_after",
         "rubric_before", "rubric_after", "rubric_error", "revision_error", "voice_gate",
-        "repetition_before", "repetition_after",
+        "repetition_before", "repetition_after", "precedent_copy_before",
+        "precedent_copy_after",
     }  # fmt: skip
     assert record.verdict_after is not None and record.verdict_after.sendable
 
@@ -587,3 +590,77 @@ def test_a_new_reply_in_a_thread_with_earlier_mail_is_not_revised(repeating_worl
     final, record = run(repeating_world, draft, draft_output(NEW_BODY))
     assert draft.calls == [] and record.revised is False
     assert record.repetition_before == record.repetition_after == 0
+
+
+# --- precedent_copy_violations -----------------------------------------------------------
+
+PRECEDENT_SENT = (
+    "Hi Sam,\n\nThanks for the intro. I am very interested in the platform engineer role "
+    "and I am available next week for a call. I have five years of experience with Kubernetes "
+    "and Terraform in production.\n\nBest,\nPat"
+)
+PRECEDENT_DRAFT = "Hi Sam,\n\nHappy to set up a call whenever suits you best this month."
+
+
+def _precedent(sent=PRECEDENT_SENT, draft=PRECEDENT_DRAFT) -> Precedent:
+    from uuid import uuid4
+
+    return Precedent(
+        tag="prec-1", decision_id=uuid4(), decided_at=day(1), org_label="Stuut",
+        opportunity_label=None, situation_text="recruiter, reply", they_wrote="Hello",
+        agent_draft=draft, atif_sent=sent, change="style tone", outcome_text="no reply",
+        worked=False,
+    )  # fmt: skip
+
+
+def test_a_sentence_copied_from_a_precedent_is_flagged():
+    body = (
+        "Hi Alice,\n\nI am very interested in the platform engineer role and I am available "
+        "next week for a call. Thursday at 3pm works.\n\nPat"
+    )
+    whole, line = precedent_copy_violations(body, [_precedent()])
+    assert whole == "the draft largely copies a precedent"
+    assert line.startswith('copies a precedent: "I am very interested in the platform engineer')
+    # what the agent drafted there counts too
+    body = "Hi Alice,\n\nHappy to set up a call whenever suits you best this month!\n\nPat"
+    assert len(precedent_copy_violations(body, [_precedent()])) == 2  # whole body + sentence
+
+
+def test_a_fresh_draft_does_not_copy_a_precedent():
+    body = (
+        "Hi Alice,\n\nThursday at 3pm works. Could you send the calendar invite to my "
+        "work address? I will bring the architecture notes.\n\nPat"
+    )
+    assert precedent_copy_violations(body, [_precedent()]) == []
+    assert precedent_copy_violations(body, []) == []
+    assert precedent_copy_violations(body, [_precedent(sent="", draft="")]) == []
+    assert precedent_copy_violations("Hi Alice,\n\nBest,\nPat", [_precedent()]) == []
+
+
+COPY_BODY = (
+    "Hi Alice,\n\nI am very interested in the platform engineer role and I am available "
+    "next week for a call. Thursday at 3pm works.\n\nPat"
+)
+
+
+def test_a_copying_draft_is_counted_but_never_revised(world):
+    bundle, payload = world
+    bundle.precedents = [_precedent()]
+    draft = StubDraftModel()
+    first = draft_output(COPY_BODY)
+
+    final, record = run(world, draft, first)
+
+    assert final is first and record.revised is False and draft.calls == []
+    assert record.violations_before == [] and record.violations_after == []
+    assert record.precedent_copy_before == record.precedent_copy_after == 2
+    assert record.repetition_before == 0
+
+
+def test_a_fresh_draft_with_precedents_is_not_revised(world):
+    bundle, _ = world
+    bundle.precedents = [_precedent()]
+    draft = StubDraftModel()
+    final, record = run(world, draft, draft_output(NEW_BODY))
+    assert draft.calls == [] and record.revised is False
+    assert record.precedent_copy_before == record.precedent_copy_after == 0

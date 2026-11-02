@@ -19,6 +19,8 @@ a draft without seeing the future:
 - The situation (counterpart group, opportunity, nudges, quiet days) reads only mail and graph
   edges at or before the decision. A backfill decision is read one second before its reply, as
   the replay does, so the reply being judged is not part of its own situation.
+- With `as_of`, a backfill decision whose real reply cannot be found is left out (its time is
+  unknown); without `as_of` it is anchored on the trigger message.
 - With `as_of`, decisions after it are left out and only outcomes observed at or before it
   count; the 14-day rejection window never reaches past it.
 
@@ -123,6 +125,10 @@ def _uuid(value: Any) -> UUID | None:
         return None
 
 
+def _as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
 def _uuids(value: Any) -> tuple[UUID, ...]:
     if not isinstance(value, list):
         return ()
@@ -143,7 +149,11 @@ def parse_used(trajectory: Any) -> Used:
     return Used(
         threads=_uuids(trajectory.get("related_threads")),
         meetings=_uuids(trajectory.get("meetings")),
-        decisions=_uuids(trajectory.get("decisions")),
+        # the decisions the draft read: its prior decisions with the counterpart, and the
+        # ones it was shown as precedents
+        decisions=_uuids(
+            _as_list(trajectory.get("decisions")) + _as_list(trajectory.get("precedents"))
+        ),
         user_facts=_uuids(trajectory.get("user_facts")),
         opportunity_id=(
             _uuid(opportunity[0]) if isinstance(opportunity, list) and opportunity else None
@@ -456,7 +466,12 @@ def decision_nodes(
     for row in rows:
         messages = [m for m in graph.mail.get(row["thread_id"], []) if not m["is_reaction"]]
         decided_at = _anchor_time(conn, row, messages, user_addrs)
-        if decided_at is None:  # backfill without a findable reply: the trigger is a safe anchor
+        if decided_at is None:
+            if as_of is not None:
+                # backfill without a findable reply: when it happened is unknown, so it cannot
+                # be shown to be before `as_of`
+                continue
+            # no cut-off to respect: the trigger is a safe anchor
             decided_at = row["trigger_sent_at"] or row["decision_created_at"]
         if as_of is None or decided_at <= as_of:
             dated.append((row, decided_at))

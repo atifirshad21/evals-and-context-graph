@@ -333,7 +333,9 @@ def calibration(
     judged: list[int] = []
     rated_at: list[Any] = []
     for row in rows:
-        bundle = ctx.gather(conn, row["thread_id"], as_of=_as_of(row), kind=row["kind"])
+        bundle = ctx.gather(
+            conn, row["thread_id"], as_of=_as_of(row), kind=row["kind"], precedents=False
+        )
         if not bundle.messages:
             report.errors += 1
             continue

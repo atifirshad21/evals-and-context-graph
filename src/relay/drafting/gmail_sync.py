@@ -194,7 +194,7 @@ def reconcile(
                 continue  # ask-first: the questions come first, the Gmail draft after
             if _find_reply(conn, key, draft["created_at"]) is not None:
                 continue  # the user already answered; the next watch cycle resolves the card
-            bundle = ctx.gather(conn, UUID(key))
+            bundle = ctx.gather(conn, UUID(key), precedents=False)
             if not bundle.messages:
                 continue
             kind = entry.get("kind") or "reply"

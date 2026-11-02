@@ -169,7 +169,7 @@ def test_prompt_has_the_opportunity_block_after_the_counterpart(conn):
     bundle = gather(conn, w.t3.id, kind="followup", as_of=NOW)
     payload = build_payload(bundle, "followup")
     user = payload.user
-    assert DRAFT_PROMPT_VERSION == "draft-v10" and payload.prompt_version == "draft-v10"
+    assert DRAFT_PROMPT_VERSION == "draft-v11" and payload.prompt_version == "draft-v11"
     block = user.split('<opportunity tag="opp-1"', 1)[1].split("</opportunity>")[0]
     assert "label: Business Development Representative" in block
     assert "organization: Stuut" in block

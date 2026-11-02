@@ -91,6 +91,9 @@ class Candidate:
     # Replace the user facts in every case's context, whatever the case's as-of time (the
     # facts now, or a proposed set). None: the facts written before each draft.
     user_facts_override: list[Fact] | None = None
+    # Look up precedents (past decisions in a similar situation) for every case. False leaves
+    # the <precedents> block empty: the A/B switch against the same prompt.
+    precedents: bool = True
 
 
 @dataclass
@@ -123,6 +126,13 @@ class CaseResult:
     # own earlier mail in the thread at the case's as-of time
     baseline_repetition: int = 0
     candidate_repetition: int = 0
+    # the candidate cited a precedent (prec-N) in context_used, and one whose outcome was good
+    candidate_cited_precedent: bool = False
+    candidate_cited_worked_precedent: bool = False
+    # how many precedents the drafter was shown, and how many sentences of the final draft
+    # copy one (report-only: reusing his own template is fine)
+    precedents_shown: int = 0
+    candidate_precedent_copy: int = 0
 
     @property
     def delta(self) -> float:
@@ -220,6 +230,40 @@ class ReplayReport:
     def repetition_broke(self) -> int:
         """Cases where the candidate repeats and the stored draft did not."""
         return sum(1 for c in self.cases if c.candidate_repetition and not c.baseline_repetition)
+
+    @property
+    def precedent_citation_rate(self) -> float | None:
+        """Fraction of candidate drafts that cite any precedent (prec-N) in context_used."""
+        if not self.cases:
+            return None
+        return sum(1 for c in self.cases if c.candidate_cited_precedent) / self.n
+
+    @property
+    def worked_precedent_citation_rate(self) -> float | None:
+        """Fraction of candidate drafts that cite a precedent that worked (a reply or a
+        meeting followed it)."""
+        if not self.cases:
+            return None
+        return sum(1 for c in self.cases if c.candidate_cited_worked_precedent) / self.n
+
+    @property
+    def mean_precedents_shown(self) -> float | None:
+        return self._mean([float(c.precedents_shown) for c in self.cases])
+
+    @property
+    def precedent_copy_rate(self) -> float | None:
+        """Fraction of candidate drafts with any sentence copied from a shown precedent."""
+        if not self.cases:
+            return None
+        return sum(1 for c in self.cases if c.candidate_precedent_copy) / self.n
+
+    def precedent_metrics(self) -> dict[str, float | None]:
+        return {
+            "mean_precedents_shown": self.mean_precedents_shown,
+            "precedent_copy_rate": self.precedent_copy_rate,
+            "precedent_citation_rate": self.precedent_citation_rate,
+            "worked_precedent_citation_rate": self.worked_precedent_citation_rate,
+        }
 
     def repetition_metrics(self) -> dict[str, float | None]:
         return {
@@ -415,6 +459,7 @@ class ReplayReport:
                 "candidate_repetition_rate": self.candidate_repetition_rate,
                 "repetition_fixed": self.repetition_fixed,
                 "repetition_broke": self.repetition_broke,
+                **self.precedent_metrics(),
                 "rubric_shifts": self.rubric_shifts,
                 "category_shifts": self.category_shifts,
             },
@@ -442,6 +487,7 @@ class ReplayReport:
             + f"; judge: {self.judge_model or 'default'}"
             + ("; custom system prompt" if cand.system_prompt is not None else "")
             + ("; custom style profile" if cand.style_profile_override is not None else "")
+            + ("" if cand.precedents else "; precedents off")
             + (
                 f"; user facts overridden ({len(cand.user_facts_override)})"
                 if cand.user_facts_override is not None
@@ -472,6 +518,12 @@ class ReplayReport:
             f"{num(self.candidate_repetition_rate):>9}",
             f"  fixed by the candidate: {self.repetition_fixed}, broken by it: "
             f"{self.repetition_broke}",
+            "",
+            "precedents (past decisions shown to the candidate)",
+            f"  mean precedents shown          {num(self.mean_precedents_shown):>9}",
+            f"  drafts copying a precedent     {num(self.precedent_copy_rate):>9}",
+            f"  drafts citing a precedent      {num(self.precedent_citation_rate):>9}",
+            f"  drafts citing one that worked  {num(self.worked_precedent_citation_rate):>9}",
             "",
             f"improved (delta > +{DELTA_THRESHOLD}): {self.improved}",
             f"regressed (delta < -{DELTA_THRESHOLD}): {self.regressed}",
@@ -780,7 +832,9 @@ def _replay_cases(
         if as_of is None:
             report.skipped.append({"decision_id": decision_id, "reason": SKIP_NO_CUTOFF})
             continue
-        bundle = ctx.gather(conn, row["thread_id"], as_of=as_of, kind=row["kind"])
+        bundle = ctx.gather(
+            conn, row["thread_id"], as_of=as_of, kind=row["kind"], precedents=candidate.precedents
+        )
         if not bundle.messages:
             report.skipped.append({"decision_id": decision_id, "reason": SKIP_NO_CONTEXT})
             continue
@@ -831,6 +885,7 @@ def _replay_cases(
                 )
 
         said = [a.text for a in bundle.already_said]
+        cited = [p for p in bundle.precedents if p.tag in out.context_used]
         stored = _stored_trajectory(row["trajectory"])
         replayed = bundle.trajectory()
         report.cases.append(
@@ -858,6 +913,10 @@ def _replay_cases(
                 candidate_revised=check.revised,
                 baseline_repetition=len(repetition_violations(row["draft_body"], said)),
                 candidate_repetition=len(repetition_violations(out.body, said)),
+                precedents_shown=len(bundle.precedents),
+                candidate_precedent_copy=check.precedent_copy_after,
+                candidate_cited_precedent=bool(cited),
+                candidate_cited_worked_precedent=any(p.worked is True for p in cited),
                 candidate_asked_known_fact=asked_about_known_fact(
                     list(out.questions), bundle.user_facts
                 ),

@@ -54,6 +54,36 @@ def test_payload_marks_an_empty_diff(conn):
     assert "(no line changes)" in build_judge_payload(DRAFT, DRAFT, bundle, []).user
 
 
+def test_precedents_are_not_context_the_draft_could_have_used(conn):
+    from uuid import uuid4
+
+    from relay.drafting.precedents import Precedent
+    from test_drafting_support import day
+
+    w = seed_world(conn)
+    bundle = gather(conn, w.thread.id)
+    bundle.precedents = [
+        Precedent(
+            tag="prec-1",
+            decision_id=uuid4(),
+            decided_at=day(1),
+            org_label="Other Co",
+            opportunity_label=None,
+            situation_text="recruiter, reply",
+            they_wrote="x",
+            agent_draft="a",
+            atif_sent="s",
+            change="c",
+            outcome_text="no reply",
+            worked=False,
+        )  # fmt: skip
+    ]
+    assert "prec-1" in dict(bundle.items())  # the drafter saw it
+    user = build_judge_payload(DRAFT, FINAL, bundle, []).user
+    assert "prec-1" not in user and "Other Co" not in user
+    assert "msg-3" in user  # everything else is still listed
+
+
 def test_verdict_parsing():
     v = EditVerdict.model_validate_json(
         '{"category": "missing_context", "explanation": "Added the room.",'

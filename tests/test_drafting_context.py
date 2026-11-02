@@ -76,7 +76,9 @@ def test_trajectory_lists_the_ids_read(conn):
         "user_facts",
         "already_said",
         "opportunity",
+        "precedents",
     }
+    assert t["precedents"] == []
     assert t["opportunity"] == []  # the thread is not in the graph
     assert t["person_memory_version"] is None
     assert t["preferences"] == []
@@ -471,7 +473,8 @@ def test_prompt_renders_the_person_page_and_related_messages(conn):
     user = build_payload(bundle, "reply").user
     assert page.strip() in user  # verbatim
     assert user.index("</counterpart>") < user.index("<person_memory") < user.index("<thread ")
-    assert "company: Acme\n</counterpart>\n\n<person_memory" in user
+    assert "company: Acme\n</counterpart>\n\n<precedents" in user
+    assert "(none)\n</precedents>\n\n<person_memory" in user
 
     tag = "other_threads_with_counterpart"
     related = user.split(f"<{tag}>")[1].split(f"</{tag}>")[0]

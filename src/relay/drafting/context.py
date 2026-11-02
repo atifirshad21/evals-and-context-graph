@@ -26,6 +26,7 @@ from relay import preferences as prefs_mod
 from relay import repo
 from relay.drafting import style as style_mod
 from relay.drafting.facts import Fact, current_facts
+from relay.drafting.precedents import Precedent, precedents_for
 from relay.drafting.quoting import strip_quoted
 from relay.models import DraftKind, Message
 from relay.people.resolve import person_addresses, resolve_person
@@ -235,6 +236,9 @@ class ContextBundle:
     followup: FollowupContext | None = None
     # the graph's opportunity this thread is about, with its sibling threads (None: not linked)
     opportunity: OpportunityContext | None = None
+    # past decisions in a similar situation, best first, with what happened next
+    # (drafting.precedents); empty when none are related or the lookup was off
+    precedents: list[Precedent] = field(default_factory=list)
 
     # --- graph state (plain JSON-able data, so any checkpointer can store it) --
 
@@ -251,7 +255,8 @@ class ContextBundle:
         """Ids read; `meeting_facts` lists "meeting id:fact count" for each meeting;
         `person_memory_version` is the counterpart's page version used (None: no page);
         `exemplars` are the source ids of the voice exemplars; `style_profile_version` is the
-        stored style profile used (None: the built-in default)."""
+        stored style profile used (None: the built-in default); `precedents` are the decision
+        ids shown as precedents."""
         return {
             "messages_read": [str(m.id) for m in self.messages],
             "related_threads": [str(t.thread_id) for t in self.related_threads],
@@ -264,6 +269,7 @@ class ContextBundle:
             "style_profile_version": self.style_profile_version,
             "user_facts": [str(f.id) for f in self.user_facts],
             "already_said": [str(a.message_id) for a in self.already_said if a.message_id],
+            "precedents": [str(p.decision_id) for p in self.precedents],
             # the opportunity id, then the ids of its other threads (empty: not linked)
             "opportunity": (
                 [
@@ -313,6 +319,10 @@ class ContextBundle:
         if self.opportunity:
             o = self.opportunity
             out.append(("opp-1", f"opportunity {o.label} at {o.org} ({o.status_text()})"))
+        for p in self.precedents:
+            out.append(
+                (p.tag, f"precedent {_date(p.decided_at)}: {p.situation_text}; {p.outcome_text}")
+            )
         if self.person_page:
             out.append(
                 ("person-1", f"memory page about {self.counterpart.name or 'the counterpart'}")
@@ -1056,7 +1066,10 @@ def gather(
     *,
     as_of: datetime | None = None,
     kind: DraftKind = "reply",
+    precedents: bool = True,
 ) -> ContextBundle:
+    """Everything the drafter may use for `thread_id` as known at `as_of`. `precedents=False`
+    leaves the precedent lookup out (the A/B switch of the replay)."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
@@ -1110,6 +1123,22 @@ def gather(
             matched=opportunity.closed_phrase or "",
             via_thread_id=opportunity.closed_via_thread_id,
         )
+    found = (
+        precedents_for(
+            conn,
+            thread_id,
+            as_of=as_of,
+            kind=kind,
+            counterpart_group=style_group,
+            opportunity_id=opportunity.opportunity_id if opportunity else None,
+            org_label=(opportunity.org if opportunity and opportunity.org != "unknown" else None),
+            opportunity_open=(not opportunity.closed) if opportunity else None,
+            trigger_text=trigger,
+        )
+        if precedents
+        else []
+    )
+    shown = {p.draft_id for p in found}
     return ContextBundle(
         thread_id=thread_id,
         provider_thread_id=thread["provider_thread_id"],
@@ -1131,14 +1160,19 @@ def gather(
         if addr
         else [],
         decisions=_prior_decisions(conn, addresses, as_of) if addr else [],
-        style_samples=exemplars(
-            conn,
-            account_email=thread["email"],
-            counterpart_addresses=addresses,
-            trigger_text=trigger,
-            as_of=as_of,
-            exclude_thread_id=thread_id,
-        ),
+        # a before/after pair is a draft; one shown as a precedent is not shown twice
+        style_samples=[
+            e
+            for e in exemplars(
+                conn,
+                account_email=thread["email"],
+                counterpart_addresses=addresses,
+                trigger_text=trigger,
+                as_of=as_of,
+                exclude_thread_id=thread_id,
+            )
+            if not (e.kind == "before_after" and e.source_id in shown)
+        ],
         preferences=prefs_mod.collect(conn, thread["email"], addr, as_of=as_of),
         as_of=as_of,
         person_page=page.page_md if page else None,
@@ -1150,4 +1184,5 @@ def gather(
         already_said=already_said_from(messages),
         followup=followup,
         opportunity=opportunity,
+        precedents=found,
     )

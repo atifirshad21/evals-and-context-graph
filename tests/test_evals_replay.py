@@ -6,6 +6,7 @@ No test calls a real model: draft and judge models are stubs.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import timedelta
 from itertools import count
 from types import SimpleNamespace
@@ -1083,3 +1084,147 @@ def test_cli_replay_accepts_the_higher_efforts(cli_env, effort):
     result = runner.invoke(cli.app, ["replay", "--prompt-version", "p", "--effort", effort])
     assert result.exit_code == 0, result.output
     assert cli_env[0]["candidate"].effort == effort
+
+
+# --- precedents (draft-v11) ---------------------------------------------------------------
+
+
+def _precedent(worked_out, tag="prec-1"):
+    from uuid import uuid4
+
+    from relay.drafting.precedents import Precedent
+
+    return Precedent(
+        tag=tag, decision_id=uuid4(), decided_at=day(0.5), org_label="Stuut",
+        opportunity_label=None, situation_text="recruiter, reply", they_wrote="PREC-THEY-WROTE",
+        agent_draft="a", atif_sent="s", change="style tone", outcome_text="they replied",
+        worked=worked_out,
+    )  # fmt: skip
+
+
+class CitingDraft(ScriptedDraft):
+    def __init__(self, cited):
+        super().__init__(lambda _p: FINAL)
+        self.cited = cited
+
+    def invoke(self, payload):
+        out = super().invoke(payload)
+        return out.model_copy(update={"context_used": self.cited})
+
+
+@pytest.fixture
+def fake_precedents(monkeypatch):
+    calls = []
+
+    def fake(conn, thread_id, **kw):
+        calls.append({"thread_id": thread_id, **kw})
+        return [_precedent(True), _precedent(False, "prec-2")]
+
+    monkeypatch.setattr(ctx, "precedents_for", fake)
+    return calls
+
+
+def test_replay_gives_the_drafter_precedents_cut_at_the_case_time(conn, me, fake_precedents):
+    case = backfill_case(conn, me)
+    fake_precedents.clear()  # building the stored case looked precedents up too
+    draft = CitingDraft(["msg-1"])
+
+    report = run(conn, draft, limit=5)
+
+    (call,) = fake_precedents
+    assert call["as_of"] == case.reply.sent_at - timedelta(seconds=1)  # the gather's cut-off
+    assert "PREC-THEY-WROTE" in draft.payloads[0].user and 'tag="prec-2"' in draft.payloads[0].user
+    (result,) = report.cases
+    assert result.replay_trajectory["precedents"] != []
+    assert result.trajectory_mismatch == []  # the stored draft predates the key
+    assert "precedents" not in result.stored_trajectory
+
+
+def test_precedents_off_leaves_the_block_empty_and_does_no_lookup(conn, me, fake_precedents):
+    backfill_case(conn, me)
+    fake_precedents.clear()
+    draft = CitingDraft([])
+
+    report = run(conn, draft, candidate=Candidate("draft-v11", precedents=False))
+
+    assert fake_precedents == []
+    user = draft.payloads[0].user
+    assert "(none)\n</precedents>" in user and "PREC-THEY-WROTE" not in user
+    assert report.cases[0].replay_trajectory["precedents"] == []
+    assert "precedents off" in report.as_text()
+
+
+def test_the_report_counts_drafts_citing_a_precedent_and_one_that_worked(conn, me, fake_precedents):
+    for reply_day in (1, 2, 3, 4):
+        backfill_case(conn, me, reply_day=reply_day)
+
+    class PerCase(ScriptedDraft):
+        queue = [["prec-1"], ["prec-2"], ["msg-1"], []]  # worked, did not work, other, none
+
+        def __init__(self):
+            super().__init__(lambda _p: FINAL)
+
+        def invoke(self, payload):
+            out = super().invoke(payload)
+            return out.model_copy(update={"context_used": self.queue[len(self.payloads) - 1]})
+
+    report = run(conn, PerCase(), limit=10)
+
+    assert report.n == 4
+    assert report.mean_precedents_shown == 2.0  # the fake lookup returns two
+    assert report.precedent_copy_rate == 0.0
+    assert report.precedent_citation_rate == 0.5
+    assert report.worked_precedent_citation_rate == 0.25
+    summary = report.to_dict()["summary"]
+    assert summary["precedent_citation_rate"] == 0.5
+    assert summary["mean_precedents_shown"] == 2.0 and summary["precedent_copy_rate"] == 0.0
+    assert summary["worked_precedent_citation_rate"] == 0.25
+    assert "drafts citing a precedent" in report.as_text()
+
+
+def test_precedent_rates_are_none_without_cases(conn, me):
+    report = run(conn, fixed(FINAL))
+    assert report.precedent_citation_rate is None
+    assert report.worked_precedent_citation_rate is None
+    assert report.mean_precedents_shown is None and report.precedent_copy_rate is None
+
+
+def test_a_draft_copying_a_shown_precedent_is_counted_not_revised(conn, me, monkeypatch):
+    backfill_case(conn, me)
+    copied = _precedent(True)
+    copied = replace(copied, atif_sent="I can start the week of the fifteenth if that works.")
+    monkeypatch.setattr(ctx, "precedents_for", lambda *a, **k: [copied])
+    draft = fixed("Hi Alice,\n\nI can start the week of the fifteenth if that works.\n\nPat")
+
+    report = run(conn, draft)
+
+    assert len(draft.payloads) == 1  # no revision call
+    (case,) = report.cases
+    assert case.precedents_shown == 1 and case.candidate_precedent_copy > 0
+    assert report.precedent_copy_rate == 1.0
+
+
+def test_cli_replay_precedent_off_reaches_the_candidate_and_the_config(cli_env, fresh_db):
+    conn, _ = fresh_db
+    result = runner.invoke(
+        cli.app, ["replay", "--prompt-version", "draft-v11", "--precedent", "off"]
+    )
+    assert result.exit_code == 0, result.output
+    (call,) = cli_env
+    assert call["candidate"].precedents is False
+    (config,) = conn.execute("select config from eval_runs").fetchone()
+    assert config["precedent"] == "off"
+    (metrics,) = conn.execute("select metrics from eval_runs").fetchone()
+    assert "precedent_citation_rate" in metrics
+
+
+def test_cli_replay_precedent_defaults_to_on_and_rejects_other_values(cli_env, fresh_db):
+    conn, _ = fresh_db
+    result = runner.invoke(cli.app, ["replay", "--prompt-version", "draft-v11"])
+    assert result.exit_code == 0, result.output
+    assert cli_env[0]["candidate"].precedents is True
+    (config,) = conn.execute("select config from eval_runs").fetchone()
+    assert config["precedent"] == "on"
+
+    bad = runner.invoke(cli.app, ["replay", "--prompt-version", "p", "--precedent", "maybe"])
+    assert bad.exit_code == 2 and len(cli_env) == 1
