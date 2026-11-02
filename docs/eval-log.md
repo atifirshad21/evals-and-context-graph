@@ -750,3 +750,57 @@ the Google Cloud app is in Testing status, whose refresh tokens expire weekly. T
 logged AUTH FAILED every minute and kept running on stale mail. Fix: re-authorise, and
 move the app to production or accept a weekly re-auth; the cycle line should alert, not
 just log.
+
+## 2 Nov 2026: decisions in the context graph, precedents in draft-v11
+
+What changed (4c96df5, 706e69c; plan in `docs/plan-decision-graph.md`). Each logged
+decision is now a graph node, derived read-only from the decision log: the thread it was on,
+the opportunity as of the decision, its situation (counterpart group, opportunity open,
+nudges, days quiet), what the draft used, and an outcome where a reply that closes the
+opportunity counts as rejected instead of replied. draft-v11 shows the drafter up to three
+precedents: past decisions on other threads in a similar situation, each with the agent
+draft, what the user sent, why it changed and what happened next, all as of the draft's
+cutoff. `relay graph decisions --stats` lists the nodes.
+
+Live graph: 72 decisions, 69 linked to an opportunity; outcomes 34 replied, 5 rejected,
+7 meeting booked, 6 no reply, 20 unknown. The 72 decisions sit on only 26 threads.
+
+Pre-replay review (architect) found no future leakage on the exact 25 cases, and three
+things that would have biased the A/B, all fixed first: the copy check fired on the user's
+own recurring recruiter template (4 of 25 real replies), so it now reports and never forces
+a revision; the edit judge saw precedent items as context, so they are hidden from it; and
+callers that never show precedents no longer pay the 2 s lookup.
+
+A/B, 25 backfill reply cases, same draft-v11 prompt, precedents off vs on:
+
+| candidate metric | off | on |
+|---|---|---|
+| similarity to the real reply, mean / median | 0.36 / 0.38 | 0.38 / 0.41 |
+| correctness mean (4) | 0.81 | 0.81 |
+| mean score (6) | 0.76 | 0.78 |
+| sendable rate | 0.56 | 0.52 |
+| voice match | 3.32 | 3.40 |
+| voice failures | 5 | 1 |
+| prose ok | 0.52 | 0.48 |
+| asked the user a question | 9 | 11 |
+| edits judged missing context | 21 | 23 |
+| precedents shown per draft | 0 | 2.56 |
+| drafts citing a precedent | 0 | 1 of 25 |
+| drafts copying a precedent | 0 | 2 of 25 |
+| cost | $2.72 | $2.77 |
+
+Reading. No measurable effect. Correctness is identical, every other move is within the
+noise: the same stored baseline drafts scored sendable 0.48 in one run and 0.52 in the
+other, so the judge alone moves about 0.04 on these 25 cases. The missing-context share did
+not drop. The drafter was shown 2.56 precedents per case and cited one in a single draft, so
+it mostly ignored them. The only hint is voice failures 5 to 1, too few cases to trust.
+
+Why the test is weak, and should be said plainly: the 25 cases come from about 10 threads
+(effective n near 10), the pool of other threads to draw precedents from is about 15, and
+61 of 64 precedents shown had a good outcome because backfill pairs mid-thread always "get a
+reply". So this tested "show related before/after pairs", not learning from outcomes, which
+this data cannot test yet.
+
+Decision: keep draft-v11 with precedents on. It does not regress, it adds 2 s and $0.002 per
+draft, and it is the piece that will matter once inbox decisions with real outcomes
+accumulate. Rerun this A/B when there are about 100 inbox decisions on 50+ threads.
