@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from datetime import UTC, datetime
 from typing import Annotated
 
 import psycopg
 import typer
 
 from relay import db
+from relay.graph import decisions as decision_graph
 from relay.graph import link, orgs
 from relay.graph.store import Node, current_edges
 
@@ -176,3 +179,70 @@ def stats_command() -> None:
     """Count organizations, opportunities (open and closed) and edges."""
     with db.connect() as conn:
         typer.echo("\n".join(stats_lines(conn)))
+
+
+def _parse_as_of(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        typer.echo(f"--as-of is not an ISO date or time: {value}", err=True)
+        raise typer.Exit(2) from None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def decision_line(node: decision_graph.DecisionNode) -> str:
+    where = node.org_label or node.opportunity_label or "-"
+    if node.org_label and node.opportunity_label:
+        where = f"{node.org_label} / {node.opportunity_label}"
+    outcome = node.outcome.kind if node.outcome else "-"
+    return (
+        f"{node.decided_at:%Y-%m-%d}  {where[:40]:<40}  {node.kind:<8}  "
+        f"{node.situation.counterpart_group or '-':<14}  {node.label:<7}  "
+        f"{node.edit_category or '-':<15}  {outcome}"
+    )
+
+
+def decision_stats_lines(nodes: list[decision_graph.DecisionNode], elapsed: float) -> list[str]:
+    by_outcome = Counter(n.outcome.kind if n.outcome else "none" for n in nodes)
+    kinds = ", ".join(f"{k} {v}" for k, v in sorted(by_outcome.items())) or "none"
+    by_reply = sum(1 for n in nodes if n.outcome and n.outcome.via == "reply")
+    by_window = sum(1 for n in nodes if n.outcome and n.outcome.via == "window")
+    linked = sum(1 for n in nodes if n.opportunity_id is not None)
+    return [
+        f"decisions: {len(nodes)}",
+        f"outcomes: {kinds}",
+        f"replied relabelled rejected: {by_reply} (plus {by_window} rejected within 14 days "
+        "of the decision through the opportunity)",
+        f"linked to an opportunity: {linked}",
+        f"elapsed: {elapsed:.1f} s",
+    ]
+
+
+@app.command("decisions")
+def decisions_command(
+    email: Annotated[str | None, typer.Option("--email", help="Only this mailbox.")] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO time: only decisions and outcomes known by then."),
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Only the newest N decisions.")
+    ] = None,
+    stats: Annotated[
+        bool, typer.Option("--stats", help="Count by outcome instead of listing nodes.")
+    ] = False,
+) -> None:
+    """List decisions as graph nodes (read only): date, opportunity, kind, group, label,
+    edit category and outcome, newest first."""
+    moment = _parse_as_of(as_of)
+    with db.connect() as conn:
+        nodes, elapsed = decision_graph.timed_decision_nodes(
+            conn, as_of=moment, account_email=email, limit=limit
+        )
+    if stats:
+        typer.echo("\n".join(decision_stats_lines(nodes, elapsed)))
+        return
+    for node in nodes:
+        typer.echo(decision_line(node))
