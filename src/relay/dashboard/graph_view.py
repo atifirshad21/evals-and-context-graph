@@ -204,8 +204,87 @@ def _bulk_status_and_domains(
     return statuses, {k: sorted(v) for k, v in domains.items()}
 
 
+def _letters(i: int) -> str:
+    """0 -> A, 25 -> Z, 26 -> AA, 27 -> AB ..."""
+    out = ""
+    i += 1
+    while i:
+        i, rem = divmod(i - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def redact_payload(payload: dict[str, Any], opp_keys: dict[str, str]) -> dict[str, Any]:
+    """Replace every piece of real text in a payload with a stable placeholder. `opp_keys` maps
+    an opportunity node id to its graph key (`org|kind|role`), used only to tell a general
+    application from a role. Orgs are lettered in the order of their real labels, threads
+    numbered by first message then id, so the output does not shuffle between loads. Ids are
+    random UUIDs and stay. Everything not rewritten here is a number, a date, a status, a kind
+    or a relation name."""
+    nodes = payload["nodes"]
+    orgs = sorted(
+        (n for n in nodes if n["type"] == "organization"), key=lambda n: (n["label"], n["id"])
+    )
+    org_name = {n["id"]: f"Company {_letters(i)}" for i, n in enumerate(orgs)}
+    org_of = {e["source"]: e["target"] for e in payload["edges"] if e["rel"] == "AT"}
+
+    threads = sorted(
+        (n for n in nodes if n["type"] == "thread"),
+        key=lambda n: (n["first_at"] or "~", n["id"]),
+    )
+    thread_name = {n["id"]: f"Thread {i + 1}" for i, n in enumerate(threads)}
+    inboxes = {a: f"Inbox {i + 1}" for i, a in enumerate(sorted({n["account"] for n in threads}))}
+
+    opps = sorted(
+        (n for n in nodes if n["type"] == "opportunity"),
+        key=lambda n: (opp_keys.get(n["id"], ""), n["id"]),
+    )
+    roles: dict[str, int] = {}
+    opp_name: dict[str, str] = {}
+    for n in opps:
+        company = org_name.get(org_of.get(n["id"], ""), "Company ?")
+        if n["kind"] != link.KIND_APPLICATION:
+            what = "conversation"
+        elif opp_keys.get(n["id"], "").rpartition("|")[2] in ("", link.GENERAL):
+            what = "application"
+        else:
+            roles[company] = roles.get(company, 0) + 1
+            what = f"role {roles[company]}"
+        opp_name[n["id"]] = f"{company} · {what}"
+
+    people = sorted(
+        (n for n in nodes if n["type"] == "person"), key=lambda n: (n["label"], n["id"])
+    )
+    person_name = {n["id"]: f"Person {i + 1}" for i, n in enumerate(people)}
+
+    out_nodes = []
+    for n in nodes:
+        n = dict(n)
+        if n["type"] == "organization":
+            n["label"], n["domains"] = org_name[n["id"]], []
+        elif n["type"] == "opportunity":
+            n["label"] = opp_name[n["id"]]
+            if n["closed_phrase"] is not None:
+                n["closed_phrase"] = "rejection"
+            if n["closed_via_subject"] is not None:
+                n["closed_via_subject"] = "a rejection thread"
+        elif n["type"] == "thread":
+            n["label"], n["account"] = thread_name[n["id"]], inboxes[n["account"]]
+        elif n["type"] == "person":
+            n["label"] = person_name[n["id"]]
+        out_nodes.append(n)
+    out_edges = [
+        {**e, "phrase": "rejection"} if e["rel"] == "CLOSES" else dict(e) for e in payload["edges"]
+    ]
+    return {**payload, "nodes": out_nodes, "edges": out_edges}
+
+
 def graph_payload(
-    conn: psycopg.Connection, *, company: str | None = None, include_people: bool = True
+    conn: psycopg.Connection,
+    *,
+    company: str | None = None,
+    include_people: bool = True,
+    redact: bool = False,
 ) -> dict[str, Any]:
     """Nodes, edges and stats of the live graph, optionally narrowed to one organization's
     neighbourhood (`company`: case-insensitive substring of its label or a domain)."""
@@ -216,7 +295,7 @@ def graph_payload(
 
     all_statuses, all_domains = _bulk_status_and_domains(conn, about)
     domains = {org.id: all_domains.get(org.id, []) for org in org_nodes}
-    needle = (company or "").strip().lower()
+    needle = "" if redact else (company or "").strip().lower()  # redacted: no real-name search
     if needle:
         org_nodes = [o for o in org_nodes if _matches(o, domains[o.id], needle)]
     org_ids = {o.id for o in org_nodes}
@@ -323,9 +402,12 @@ def graph_payload(
         "people": n_people,
         "closures": sum(1 for e in edges if e["rel"] == "CLOSES"),
     }
-    return {
+    payload = {
         "nodes": nodes,
         "edges": edges,
         "stats": stats,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
+    if redact:
+        payload = redact_payload(payload, {str(o.id): o.key for o in opp_nodes})
+    return payload

@@ -40,11 +40,17 @@ def build(
     typer.echo(str(out))
 
 
-def build_graph_json(company: str | None, include_people: bool) -> str:
+def build_graph_json(company: str | None, include_people: bool, redact: bool = False) -> str:
     """The context graph as JSON, read fresh from the database."""
     with db.connect() as conn:
-        data = graph_view.graph_payload(conn, company=company, include_people=include_people)
+        data = graph_view.graph_payload(
+            conn, company=company, include_people=include_people, redact=redact
+        )
     return json.dumps(data)
+
+
+def _flag(query: dict[str, list[str]], name: str) -> bool:
+    return query.get(name, [""])[0] == "1"
 
 
 def make_handler(weeks: int) -> type[BaseHTTPRequestHandler]:
@@ -70,11 +76,15 @@ def make_handler(weeks: int) -> type[BaseHTTPRequestHandler]:
                 if url.path == "/":
                     self._send(build_page(weeks), "text/html; charset=utf-8")
                 elif url.path == "/graph":
-                    self._send(graph_page.render_graph_page(), "text/html; charset=utf-8")
+                    page = graph_page.render_graph_page(
+                        redact=_flag(query, "redact"), film=_flag(query, "film")
+                    )
+                    self._send(page, "text/html; charset=utf-8")
                 elif url.path == "/graph.json":
                     company = (query.get("company", [""])[0]).strip() or None
                     people = query.get("people", ["1"])[0] != "0"
-                    self._send(build_graph_json(company, people), "application/json")
+                    redact = _flag(query, "redact")
+                    self._send(build_graph_json(company, people, redact), "application/json")
                 else:
                     self.send_error(404)
             except Exception as exc:  # noqa: BLE001 - show the failure, keep serving

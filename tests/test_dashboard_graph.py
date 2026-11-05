@@ -296,3 +296,87 @@ def test_bulk_status_and_domains_agree_with_the_per_node_functions(conn):
         assert statuses[opp.id] == link.opportunity_status(conn, opp.id), opp.label
     for org in orgs_:
         assert domains.get(org.id, []) == link.org_domains(conn, org.id), org.label
+
+
+# --- redacted mode ---------------------------------------------------------------------------
+
+
+def _real_strings(conn, plain):
+    """Everything in the database that must not survive redaction."""
+    words = {n["label"] for n in plain["nodes"]} | {
+        d for n in plain["nodes"] for d in n.get("domains", [])
+    }
+    words |= {e["phrase"] for e in plain["edges"] if e.get("phrase")}
+    words |= {n["closed_phrase"] for n in plain["nodes"] if n.get("closed_phrase")}
+    words |= {r[0] for r in conn.execute("select subject from threads") if r[0]}
+    words |= {r[0] for r in conn.execute("select name from people") if r[0]}
+    for (addr,) in conn.execute("select email from accounts union select email from person_emails"):
+        words |= {addr, addr.partition("@")[0], addr.partition("@")[2]}
+    for (addr,) in conn.execute(
+        "select distinct from_email from messages where from_email is not null"
+    ):
+        words |= {addr, addr.partition("@")[2]}
+    return {w for w in words if w and len(w) > 2}
+
+
+def test_redacted_payload_leaks_no_real_text(worlds, conn):
+    plain = graph_payload(conn)
+    red = graph_payload(conn, redact=True)
+    text = json.dumps(red).lower()
+    assert plain["edges"] and any(e.get("phrase") for e in plain["edges"])
+    leaks = [w for w in _real_strings(conn, plain) if w.lower() in text]
+    assert not leaks and "@" not in text
+    # the structure is the plain one
+    assert [n["id"] for n in red["nodes"]] == [n["id"] for n in plain["nodes"]]
+    assert red["stats"] == plain["stats"]
+    assert [(e["source"], e["target"], e["rel"]) for e in red["edges"]] == [
+        (e["source"], e["target"], e["rel"]) for e in plain["edges"]
+    ]
+
+
+def test_redacted_labels_are_placeholders_in_a_stable_order(worlds, conn):
+    red = graph_payload(conn, redact=True)
+    org = {n["id"]: n["label"] for n in by_type(red, "organization")}
+    assert sorted(org.values()) == ["Company A", "Company B"]
+    plain = graph_payload(conn)
+    real = {n["id"]: n["label"] for n in by_type(plain, "organization")}
+    assert org[next(i for i, v in real.items() if v == "Abaka AI")] == "Company A"
+    opp = {n["label"] for n in by_type(red, "opportunity")}
+    assert all(re.fullmatch(r"Company [AB] · (application|role \d+|conversation)", x) for x in opp)
+    assert sorted(n["label"] for n in by_type(red, "thread")) == sorted(
+        f"Thread {i}" for i in range(1, len(by_type(red, "thread")) + 1)
+    )
+    assert {n["account"] for n in by_type(red, "thread")} <= {"Inbox 1", "Inbox 2"}
+    assert all(n["domains"] == [] for n in by_type(red, "organization"))
+    assert {e["phrase"] for e in red["edges"] if e["rel"] == "CLOSES"} == {"rejection"}
+    assert re.fullmatch(r"Person \d+", by_type(red, "person")[0]["label"])
+    # same labels on a second load, and the company filter cannot probe real names
+    again = graph_payload(conn, redact=True, company="abaka")
+    assert {n["label"] for n in again["nodes"]} == {n["label"] for n in red["nodes"]}
+
+
+def test_letters_run_past_z():
+    from relay.dashboard.graph_view import _letters
+
+    assert [_letters(i) for i in (0, 25, 26, 27, 51, 52)] == ["A", "Z", "AA", "AB", "AZ", "BA"]
+
+
+def test_redacted_and_film_flags_on_the_page():
+    plain = graph_page.render_graph_page()
+    assert "const REDACT = false, FILM = false;" in plain
+    page = graph_page.render_graph_page(redact=True, film=True)
+    assert "const REDACT = true, FILM = true;" in page
+    assert "window.relayGraph = cy" in page and "relayGraphReady" in page
+    assert "Shows names and thread subjects" not in page
+
+
+def test_redact_routes(served):
+    _, _, page = get(served + "/graph?redact=1&film=1")
+    assert "const REDACT = true, FILM = true;" in page
+    body = get(served + "/graph.json?redact=1&company=abaka")[2]
+    data = json.loads(body)
+    assert data["stats"]["organizations"] == 2  # company filter ignored when redacted
+    assert "Abaka" not in body and "Stuut" not in body and "@" not in body
+    with pytest.raises(urllib.error.HTTPError) as err:
+        get(served + "/graph.json?redact=1", headers={"Host": "evil.example"})
+    assert err.value.code == 403

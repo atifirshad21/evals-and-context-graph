@@ -6,6 +6,7 @@ from __future__ import annotations
 
 CYTOSCAPE_URL = "https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js"
 NOTE = "Local only. Shows names and thread subjects from your mail."
+NOTE_REDACTED = "Redacted view: companies, threads and people are placeholders."
 
 CSS = """
 :root {
@@ -20,6 +21,13 @@ CSS = """
     --acct-a: #a58cf0; --acct-b: #f0b050; --person: #77776f; --edge: #55554f;
   }
 }
+html.film { --bg: #0b0b0d; --fg: #f2f2f2; --muted: #9a9a92; --line: #26262a; --card: #151517;
+  --org: #1d1d21; --org-line: #7a7a74; --green: #4cc17f; --red: #ef6a6a; --blue: #5aa2ee;
+  --acct-a: #a58cf0; --acct-b: #f0b050; --person: #8d8d88; --edge: #4a4a50; }
+html.film header, html.film #panel, html.film #tip { display: none; }
+html.film .wrap { display: block; height: 100vh; }
+html.film #cy { height: 100vh; }
+html.film, html.film body { overflow: hidden; }
 * { box-sizing: border-box; }
 html, body { margin: 0; max-width: 100%; overflow-x: hidden; background: var(--bg);
   color: var(--fg); font: 14px/1.4 -apple-system, system-ui, "Segoe UI", sans-serif; }
@@ -68,7 +76,7 @@ JS = r"""
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {
-  company: params.get("company") || "",
+  company: REDACT ? "" : (params.get("company") || ""),
   people: params.has("people") ? params.get("people") !== "0" : null,
   apps: params.get("apps") === "1",
   closed: params.get("closed") === "1",
@@ -76,6 +84,9 @@ const state = {
   cy: null,
 };
 const BIG = 400;
+let readyResolve;
+window.relayGraphReady = new Promise((resolve) => { readyResolve = resolve; });
+if (FILM) document.documentElement.classList.add("film");
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -94,6 +105,8 @@ function syncUrl() {
   if (state.people !== null) q.set("people", state.people ? "1" : "0");
   if (state.apps) q.set("apps", "1");
   if (state.closed) q.set("closed", "1");
+  if (REDACT) q.set("redact", "1");
+  if (FILM) q.set("film", "1");
   const s = q.toString();
   history.replaceState(null, "", location.pathname + (s ? "?" + s : ""));
 }
@@ -153,7 +166,7 @@ function styleSheet() {
     a: cssv("--acct-a"), b: cssv("--acct-b"), fg: cssv("--fg"), edge: cssv("--edge"),
     org: cssv("--org"), orgLine: cssv("--org-line"), person: cssv("--person"),
     bg: cssv("--bg") };
-  return [
+  const sheet = [
     { selector: "node", style: { "font-size": 9, color: c.fg, "text-wrap": "ellipsis",
       "text-max-width": 110, "min-zoomed-font-size": 6 } },
     { selector: "node[type='organization']", style: {
@@ -185,6 +198,20 @@ function styleSheet() {
       "overlay-opacity": 0.08 } },
     { selector: "edge:selected", style: { width: 4 } },
   ];
+  if (FILM) {
+    sheet.push(
+      { selector: "node", style: { "font-size": 14, "min-zoomed-font-size": 4 } },
+      { selector: "node[type='organization']", style: { "font-size": 20, height: 44,
+        padding: "14px" } },
+      { selector: "node[type='opportunity']", style: { width: 40, height: 40,
+        "font-size": 14 } },
+      { selector: "node[type='thread']", style: { width: 16, height: 16, label: "" } },
+      { selector: "node[type='person']", style: { width: 20, height: 20, "font-size": 12 } },
+      { selector: "edge", style: { width: 2 } },
+      { selector: "edge[rel='AT']", style: { width: 4 } },
+    );
+  }
+  return sheet;
 }
 
 // --- drawing ------------------------------------------------------------------------------
@@ -203,8 +230,11 @@ function draw() {
   const cy = state.cy;
   cy.elements().remove();
   cy.add(els);
-  cy.layout({ name: "cose", animate: els.length < 300, fit: true, padding: 30,
-    nodeRepulsion: () => 9000, idealEdgeLength: () => 60, randomize: true }).run();
+  window.relayGraph = cy;
+  const layout = cy.layout({ name: "cose", animate: els.length < 300, fit: true, padding: 30,
+    nodeRepulsion: () => 9000, idealEdgeLength: () => 60, randomize: true });
+  layout.one("layoutstop", () => readyResolve());
+  layout.run();
   clearPanel();
 }
 
@@ -324,7 +354,9 @@ function wire(cy) {
   };
   cy.on("tap", "node", (ev) => showNode(ev.target.data()));
   cy.on("tap", (ev) => { if (ev.target === cy) clearPanel(); });
-  cy.on("dbltap", "node[type='organization']", (ev) => setCompany(ev.target.data("label")));
+  if (!REDACT) {
+    cy.on("dbltap", "node[type='organization']", (ev) => setCompany(ev.target.data("label")));
+  }
   cy.on("mouseover", "node", (ev) => {
     const n = ev.target.data();
     if (n.type === "thread" || n.type === "person") showTip(n.label, ev);
@@ -346,6 +378,7 @@ async function load() {
   $("msg").textContent = "Loading…";
   try {
     const q = new URLSearchParams({ company: state.company, people: "1" });
+    if (REDACT) q.set("redact", "1");
     const res = await fetch("/graph.json?" + q.toString(), { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     state.data = await res.json();
@@ -416,10 +449,11 @@ HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 """
 
 
-def render_graph_page() -> str:
+def render_graph_page(*, redact: bool = False, film: bool = False) -> str:
+    flags = f"const REDACT = {str(redact).lower()}, FILM = {str(film).lower()};\n"
     return (
         HTML.replace("__CSS__", CSS)
         .replace("__CYTOSCAPE__", CYTOSCAPE_URL)
-        .replace("__NOTE__", NOTE)
-        .replace("__JS__", JS)
+        .replace("__NOTE__", NOTE_REDACTED if redact else NOTE)
+        .replace("__JS__", flags + JS)
     )
