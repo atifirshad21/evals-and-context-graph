@@ -27,3 +27,6 @@ reports/
 
 # langgraph dev local state
 .langgraph_api/
+
+# Film work (renders, may derive from private data)
+film/
