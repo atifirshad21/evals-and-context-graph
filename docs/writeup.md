@@ -1,7 +1,8 @@
 # Decision capture for an email agent: what 50 real replies taught me
 
-*Draft for Kal. Numbers come from my own two Gmail accounts and one Granola note, so the
-sample is small and personal. The system design is the point; the numbers are early evidence.*
+*Written for people who build agents that act on someone's behalf and need to evaluate
+them. Numbers come from my own two Gmail accounts and one Granola note, so the sample is
+small and personal. The system design is the point; the numbers are early evidence.*
 
 ## What I built
 
@@ -103,13 +104,14 @@ what I sent. The sendable rate is held down by one thing on purpose: the drafter
 when it lacks a fact only I have. The next gain is supplying those facts from meetings
 and person pages on live threads, which the backfill set cannot show.
 
-## Why this is relevant to Ghost
+## Why this matters beyond my inbox
 
-Your eval question per workflow is "did the agent complete the job: yes, no, or needs
-more context". The decision log answers it per draft, the gap report says *why* the
-answer was "needs more context", and the replay harness says whether a change helped.
-The whole loop runs on the cheapest model that the eval can't distinguish from the
-expensive one, which it currently cannot.
+Teams building agents that act for a user (sales follow-ups, support replies, scheduling)
+tend to settle on one eval question per workflow: "did the agent complete the job: yes,
+no, or needs more context". The decision log answers it per draft, the gap report says
+*why* the answer was "needs more context", and the replay harness says whether a change
+helped. The whole loop runs on the cheapest model that the eval can't distinguish from
+the expensive one, which it currently cannot.
 
 ## What I would do next, with real deal data
 
@@ -121,7 +123,7 @@ expensive one, which it currently cannot.
 
 ## Demo outline (two minutes)
 
-1. A real follow-up draft to you, with the rationale naming the messages it used.
+1. A real follow-up draft, with the rationale naming the messages it used.
 2. The review step: edit it, watch the judge classify the edit and the log record it.
 3. The gap report: 65% user-only, 35% retrievable, with examples.
 4. The replay: Sonnet versus Haiku on 25 past decisions, side by side.

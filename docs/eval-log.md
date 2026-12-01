@@ -5,7 +5,7 @@ Real-history evals of the triage workflow. Ground truth is behavioural: a messag
 days, and it is the latest inbound before that reply. Everything else is `no_reply`.
 Only this binary label is trustworthy; ignore-vs-notify has no ground truth.
 
-## 2026-10-19, account atifirshad0710, newest 300 messages
+## 2026-10-19, inbox 1, newest 300 messages
 
 - 98% decided by free rules, 2% by the model (5 messages).
 - Only 2 positives in the sample; both missed. Both were label noise: one reply was a
@@ -63,7 +63,7 @@ becomes a `triage_misses` row when the user replies by hand. The price is a noti
 bucket 3.6× larger (automated senders now notify instead of ignore); the digest needs
 ranking before it is pleasant to read. Rules still decide 95% of mail for free.
 
-## 2026-10-19, first draft backfill, account atifirshad0710, 10 of 108 candidate pairs
+## 2026-10-19, first draft backfill, inbox 1, 10 of 108 candidate pairs
 
 For each past inbound the user replied to, the agent drafted a reply as of the moment
 before the real reply, and the real reply was scored as the human's edit.
@@ -99,7 +99,7 @@ Two findings:
    Raw missing items: availability for a call, availability dates, chosen meeting time,
    answer to whether Atif was joining, confirmation the call took place, start date,
    compensation expectations. A CRM, inbox or meeting note cannot supply any of these.
-   The correct agent behaviour is to *ask* (Kal's "needs more context" outcome) rather
+   The correct agent behaviour is to *ask* (the "needs more context" eval outcome) rather
    than draft a confident guess. A second bucket is retrievable: an attached spreadsheet,
    work examples, a booking reference. That split, user-only vs retrievable, is the
    actionable output of the gap report and needs a model-assisted clustering pass; the
@@ -119,7 +119,7 @@ Two findings:
 
 Two-thirds of what the drafts lacked cannot come from any data source: when the user is
 free, what start date they want, whether they will attend, what they already sent. The
-agent's correct move is to ask, which is Kal's "needs more context" outcome. The
+agent's correct move is to ask, which is the "needs more context" eval outcome. The
 retrievable third is concrete roadmap: better use of earlier threads first, then links
 and attachments; meeting notes barely feature because almost no threads had one (38 of
 40 drafts had no meeting note available).
@@ -140,7 +140,7 @@ after each context change to see when the stronger model starts to matter.
 
 ## 2026-10-20, first live triage run, both accounts, last 7 days
 
-| | atifirshad0710 | atifirshad21 |
+| | inbox 1 | inbox 2 |
 |---|---|---|
 | messages triaged | 430 | 398 |
 | ignore (rules / model) | 315 / 2 | 281 / 1 |
@@ -234,7 +234,7 @@ which for these counterparts is earlier. The judge's run-to-run noise is visible
 the stored baseline drafts scored 0.44 then 0.48 sendable on identical input, so
 differences under about 0.05 on 25 cases mean nothing.
 
-What does show the plumbing: a live follow-up draft to the Ghost contact used 14
+What does show the plumbing: a live follow-up draft to a hiring contact used 14
 extracted facts from their meeting. The same draft also exposed a prompt gap: it wrote
 "I've been working on a project", then said in its own rationale that this was an
 invented user_status fact. The ask-instead-of-guess rule exists but was not followed;
@@ -261,8 +261,8 @@ person record as known, and several triage rules stand down for known senders, s
 person record for every cold sender would have widened those rules silently.
 
 `relay people refresh` wrote a first memory page for the 60 most active counterparts,
-one Haiku call each. Spot check of the page for the Ghost contact: correct timeline of
-the screening, the interview, the "chose another candidate, stay in touch" message and
+one Haiku call each. Spot check of the page for that hiring contact: correct timeline of
+the screening, the interview, the polite rejection and
 the later advice; two open items with dates and sources; the user's greeting, sign-off,
 median length (65 words) and register. Nothing invented. The page is now injected into
 the drafter payload with `as_of` respected, and refreshed by the loop when new mail or a
@@ -733,9 +733,9 @@ Follow-up audit, every past follow-up draft under today's rules:
 | capped at two nudges | 3 |
 | allowed | 17 |
 
-The five are the cases the user named: "BDR (a16Z)" blocked by the Stuut rejection that
-arrived in another thread and account, the Stuut role thread, and Firmable's scheduling
-threads blocked by "Your application to Firmable".
+The five are the cases the user named: a BDR thread blocked by Company A's rejection that
+arrived in another thread and account, Company A's role thread, and Company B's scheduling
+threads blocked by "Your application to Company B".
 
 Replay of the 25 reply cases on draft-v10, now judged by rubric-v3 (Sonnet, voice
 trusted): sendable 0.48 stored vs 0.60 candidate, correctness 0.80 vs 0.86, voice 3.28 vs

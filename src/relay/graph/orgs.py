@@ -5,14 +5,14 @@ organization and the thread takes the majority (ties go to the newest message):
 
 - a hiring or calendar mailer (greenhouse, ashby, teamtailor, calendly ...) says nothing
   about the company by its domain, so the company comes from a non-generic subdomain
-  (`firmable.au.teamtailor-mail.com` is Firmable), else the From display name
-  ("Stuut via Ashby"), else a company named in the subject;
+  (`acme.au.teamtailor-mail.com` is Acme), else the From display name
+  ("Acme via Ashby"), else a company named in the subject;
 - a free-mail address says nothing either: the company is on the counterpart's person page
   ("Who they are"), else `people.company`, else named in the subject;
-- any other domain names the company by its registrable domain (`mail.stuut.co` is Stuut).
+- any other domain names the company by its registrable domain (`mail.acme.co` is Acme).
 
 An organization found by name and one found by domain are the same node when their keys
-match: "Stuut" and stuut.co are both key `stuut`; "Abaka AI" and abaka.ai are both `abaka`.
+match: "Acme" and acme.co are both key `acme`; "Globex AI" and globex.ai are both `globex`.
 """
 
 from __future__ import annotations
@@ -212,8 +212,8 @@ def _ref(name: str, known: dict[str, str], domains: tuple[str, ...] = ()) -> Org
 
 
 def clean_display_name(name: str | None, domain: str) -> str | None:
-    """A company name out of a mailer's From display name ("Stuut via Ashby" -> "Stuut",
-    "Abaka AI Hiring Team" -> "Abaka AI"), or None when nothing company-like is left."""
+    """A company name out of a mailer's From display name ("Acme via Ashby" -> "Acme",
+    "Globex AI Hiring Team" -> "Globex AI"), or None when nothing company-like is left."""
     flat = re.sub(r"\s+via\s+.*$", "", name or "", flags=re.IGNORECASE)
     flat = " ".join(_NAME_NOISE.sub(" ", flat).split())
     flat = _tidy(flat)

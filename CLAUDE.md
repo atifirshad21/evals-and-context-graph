@@ -1,6 +1,6 @@
 # Evals and Context Graph
 
-A portfolio project for Kal Prince at Ghost (ghostgtm.ai). An agent triages Atif's email, drafts replies and follow-ups from relationship context (Gmail across two accounts, plus Granola meeting notes), and logs every human decision to Supabase as an append-only event log. The logged decisions drive a replay eval harness and outcome linking.
+Relay is a personal email agent built as a portfolio project. It triages the owner's email (Atif, the only user), drafts replies and follow-ups from relationship context (Gmail across two accounts, plus Granola meeting notes), and logs every human decision to Supabase as an append-only event log. The logged decisions drive a replay eval harness and outcome linking. The eval model (did the agent finish the job: yes, no, or needs more context) follows the one used by GTM-agent companies, which is the audience the project was built for.
 
 ## Model routing (read this first)
 

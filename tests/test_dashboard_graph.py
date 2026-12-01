@@ -99,8 +99,8 @@ def test_thread_nodes_carry_account_dates_and_no_full_address(worlds, conn):
     assert t3["first_at"].startswith("2026-09-03") and t3["last_at"].startswith("2026-09-11")
     assert t3["last_direction"] == "outbound" and t3["has_draft"] is False
     assert {n["account"] for n in by_type(p, "thread")} == {"me", "2"}  # tags, never addresses
-    assert account_tag("atifirshad0710@gmail.com") == "0710"
-    assert account_tag("atifirshad21@gmail.com") == "21"
+    assert account_tag("someone0710@example.test") == "0710"
+    assert account_tag("someone21@example.test") == "21"
 
 
 def test_no_body_text_and_no_email_addresses_in_the_payload(worlds, conn):
