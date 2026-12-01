@@ -263,7 +263,7 @@ def _domain_org(domain: str, subject: str | None, known: dict[str, str]) -> OrgR
     key = org_key(label)
     mentioned = subject_org(subject, {})
     if mentioned and org_key(mentioned[1]) == key:
-        label = mentioned[1]  # "Abaka AI" in the subject beats the bare "Abaka"
+        label = mentioned[1]  # "Globex AI" in the subject beats the bare "Globex"
     return OrgRef(key=key, label=known.get(key, label), domains=(registrable,))
 
 
