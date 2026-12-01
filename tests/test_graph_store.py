@@ -29,11 +29,11 @@ def test_migration_creates_both_tables_with_rls(conn):
 
 
 def test_nodes_are_append_only_and_unique_per_kind_and_key(conn):
-    first = upsert_node(conn, "organization", "stuut", "Stuut", {"domains": ["stuut.co"]})
-    again = upsert_node(conn, "organization", "stuut", "STUUT INC", {"domains": []})
+    first = upsert_node(conn, "organization", "acme", "Acme", {"domains": ["acme.co"]})
+    again = upsert_node(conn, "organization", "acme", "ACME INC", {"domains": []})
     assert first == again  # the existing node is returned, not changed
-    node = find_node(conn, "organization", "stuut")
-    assert node.label == "Stuut" and node.attrs == {"domains": ["stuut.co"]}
+    node = find_node(conn, "organization", "acme")
+    assert node.label == "Acme" and node.attrs == {"domains": ["acme.co"]}
     for statement in (
         "update graph_nodes set label = 'x'",
         "delete from graph_nodes",

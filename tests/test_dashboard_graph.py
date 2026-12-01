@@ -9,7 +9,7 @@ import urllib.request
 import psycopg
 import pytest
 
-from graph_world import RAE, abaka_world, stuut_world
+from graph_world import RAE, acme_world, vandelay_world
 from relay.dashboard import cli as dashboard_cli
 from relay.dashboard import graph_page
 from relay.dashboard.graph_view import account_tag, graph_payload
@@ -24,13 +24,14 @@ EMAIL = re.compile(r"\S+@\S+\.\S+")
 
 @pytest.fixture
 def worlds(conn):
-    w = stuut_world(conn)
-    abaka_world(conn)
+    w = acme_world(conn)
+    vandelay_world(conn)
     pid = conn.execute("insert into people (name) values ('Rae Stone') returning id").fetchone()[0]
     conn.execute("insert into person_emails (email, person_id) values (%s, %s)", (RAE, pid))
     nameless = conn.execute("insert into people (name) values (null) returning id").fetchone()[0]
     conn.execute(
-        "insert into person_emails (email, person_id) values ('hiring@abaka.ai', %s)", (nameless,)
+        "insert into person_emails (email, person_id) values ('hiring@vandelay.ai', %s)",
+        (nameless,),
     )
     build(conn, now=day(20))
     return w
@@ -49,29 +50,29 @@ def test_every_node_and_edge_type_is_present(worlds, conn):
     p = graph_payload(conn)
     assert {n["type"] for n in p["nodes"]} == {"organization", "opportunity", "thread", "person"}
     assert {e["rel"] for e in p["edges"]} == {"ABOUT", "AT", "WORKS_AT", "CLOSES"}
-    assert sorted(n["label"] for n in by_type(p, "organization")) == ["Abaka AI", "Stuut"]
+    assert sorted(n["label"] for n in by_type(p, "organization")) == ["Acme", "Vandelay AI"]
     assert len(by_type(p, "opportunity")) == 4 and len(by_type(p, "thread")) == 8
     ids = {n["id"] for n in p["nodes"]}
     assert all(e["source"] in ids and e["target"] in ids for e in p["edges"])
     assert len(ids) == len(p["nodes"])  # no id used twice
-    stuut = by_label(p, "organization", "Stuut")
-    assert stuut["domains"] == ["stuut.co"]
-    assert (stuut["n_opportunities"], stuut["n_closed"]) == (1, 1)
+    acme = by_label(p, "organization", "Acme")
+    assert acme["domains"] == ["acme.co"]
+    assert (acme["n_opportunities"], acme["n_closed"]) == (1, 1)
     assert p["generated_at"]
 
 
 def test_closes_is_drawn_from_the_thread_with_the_phrase(worlds, conn):
     p = graph_payload(conn)
-    stuut_opp = by_label(p, "opportunity", "Business Development Representative")
-    (closes,) = [e for e in p["edges"] if e["rel"] == "CLOSES" and e["target"] == stuut_opp["id"]]
+    acme_opp = by_label(p, "opportunity", "Business Development Representative")
+    (closes,) = [e for e in p["edges"] if e["rel"] == "CLOSES" and e["target"] == acme_opp["id"]]
     assert closes["source"] == str(worlds.t4.id)  # the thread that holds the rejection
     assert "decided not to move forward" in closes["phrase"]
     assert closes["source"] in {n["id"] for n in by_type(p, "thread")}
     assert all(n["type"] != "message" for n in p["nodes"])
-    assert stuut_opp["closed_phrase"] == closes["phrase"]
-    assert stuut_opp["closed_on"] == "2026-09-13"
-    assert stuut_opp["kind"] == "application" and stuut_opp["n_threads"] == 4
-    assert stuut_opp["closed_via_subject"] is None  # the rejection is one of its own threads
+    assert acme_opp["closed_phrase"] == closes["phrase"]
+    assert acme_opp["closed_on"] == "2026-09-13"
+    assert acme_opp["kind"] == "application" and acme_opp["n_threads"] == 4
+    assert acme_opp["closed_via_subject"] is None  # the rejection is one of its own threads
 
 
 def test_status_matches_opportunity_status(worlds, conn):
@@ -95,7 +96,7 @@ def test_status_matches_opportunity_status(worlds, conn):
 def test_thread_nodes_carry_account_dates_and_no_full_address(worlds, conn):
     p = graph_payload(conn)
     t3 = next(n for n in by_type(p, "thread") if n["id"] == str(worlds.t3.id))
-    assert t3["label"] == "BDR (a16Z)" and t3["account"] == "2"
+    assert t3["label"] == "BDR (Hooli)" and t3["account"] == "2"
     assert t3["first_at"].startswith("2026-09-03") and t3["last_at"].startswith("2026-09-11")
     assert t3["last_direction"] == "outbound" and t3["has_draft"] is False
     assert {n["account"] for n in by_type(p, "thread")} == {"me", "2"}  # tags, never addresses
@@ -111,11 +112,11 @@ def test_no_body_text_and_no_email_addresses_in_the_payload(worlds, conn):
     assert "example.test" not in text  # not even the mailbox domain
     for n in by_type(p, "thread") + by_type(p, "person"):
         assert EMAIL.search(n["label"]) is None
-    # The Stuut subjects have no "@" at all; one Abaka subject has " @ Abaka AI", which is a
+    # The Acme subjects have no "@" at all; one Vandelay subject has " @ Vandelay AI", which is a
     # place, not an address, and stays.
-    stuut_threads = {str(t.id) for t in (worlds.t1, worlds.t2, worlds.t3, worlds.t4)}
+    acme_threads = {str(t.id) for t in (worlds.t1, worlds.t2, worlds.t3, worlds.t4)}
     for n in by_type(p, "thread"):
-        if n["id"] in stuut_threads:
+        if n["id"] in acme_threads:
             assert "@" not in n["label"]
     for n in by_type(p, "person"):
         assert "@" not in n["label"]
@@ -135,29 +136,29 @@ def test_people_can_be_left_out(worlds, conn):
 
 
 def test_subject_is_cut_to_70_characters_and_addresses_in_it_are_hidden(conn):
-    stuut_world(conn)
-    long = "Stuut - " + "Business Development Representative " * 4
+    acme_world(conn)
+    long = "Acme - " + "Business Development Representative " * 4
     conn.execute("update threads set subject = %s where provider_thread_id = 'st-1'", (long,))
     conn.execute(
-        "update threads set subject = 'Stuut: write to rae@stuut.co' "
+        "update threads set subject = 'Acme: write to rae@acme.co' "
         "where provider_thread_id = 'st-2'"
     )
     build(conn, now=day(20))
     labels = [n["label"] for n in graph_payload(conn)["nodes"] if n["type"] == "thread"]
     assert max(len(label) for label in labels) == 70 and any(x.endswith("…") for x in labels)
-    assert "Stuut: write to [address]" in labels
+    assert "Acme: write to [address]" in labels
 
 
 def test_company_filter_returns_only_that_neighbourhood(worlds, conn):
-    p = graph_payload(conn, company="STUUT")
-    assert [n["label"] for n in by_type(p, "organization")] == ["Stuut"]
+    p = graph_payload(conn, company="ACME")
+    assert [n["label"] for n in by_type(p, "organization")] == ["Acme"]
     assert len(by_type(p, "opportunity")) == 1 and len(by_type(p, "thread")) == 4
     assert [n["label"] for n in by_type(p, "person")] == ["Rae Stone"]
     ids = {n["id"] for n in p["nodes"]}
     assert all(e["source"] in ids and e["target"] in ids for e in p["edges"])
     assert (p["stats"]["organizations"], p["stats"]["threads"]) == (1, 4)
-    by_domain = graph_payload(conn, company="abaka.ai")
-    assert [n["label"] for n in by_type(by_domain, "organization")] == ["Abaka AI"]
+    by_domain = graph_payload(conn, company="vandelay.ai")
+    assert [n["label"] for n in by_type(by_domain, "organization")] == ["Vandelay AI"]
     assert graph_payload(conn, company="nobody")["nodes"] == []
 
 
@@ -174,7 +175,7 @@ def test_an_orphan_opportunity_is_hidden(worlds, conn):
 
 
 def test_a_rejection_in_another_thread_is_named_on_the_opportunity(conn):
-    stuut_world(conn)
+    acme_world(conn)
     build(conn, now=day(20))
     # Retract the rejection thread's link: the closure now comes through a thread that is no
     # longer about the opportunity.
@@ -188,7 +189,7 @@ def test_a_rejection_in_another_thread_is_named_on_the_opportunity(conn):
     p = graph_payload(conn)
     node = by_type(p, "opportunity")[0]
     assert node["status"] == "closed"
-    assert node["closed_via_subject"] == "Stuut Application Update"
+    assert node["closed_via_subject"] == "Acme Application Update"
     assert [e["source"] for e in p["edges"] if e["rel"] == "CLOSES"] == [str(t4)]
     assert str(t4) in {n["id"] for n in p["nodes"]}  # the closing thread is still drawn
 
@@ -225,8 +226,8 @@ def served(fresh_db, monkeypatch):
     conn, url = fresh_db
     run_migrations_on(conn)
     monkeypatch.setattr("relay.db.connect", lambda: psycopg.connect(url, autocommit=True))
-    stuut_world(conn)
-    abaka_world(conn)
+    acme_world(conn)
+    vandelay_world(conn)
     build(conn, now=day(20))
     server = dashboard_cli.make_server(0, 4)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -255,8 +256,8 @@ def test_graph_json_route_returns_the_payload_and_honours_the_query(served):
     assert status == 200 and headers["Content-Type"] == "application/json"
     data = json.loads(body)
     assert data["stats"]["organizations"] == 2 and len(data["nodes"]) > 10
-    narrowed = json.loads(get(served + "/graph.json?company=abaka&people=0")[2])
-    assert [n["label"] for n in narrowed["nodes"] if n["type"] == "organization"] == ["Abaka AI"]
+    narrowed = json.loads(get(served + "/graph.json?company=vandelay&people=0")[2])
+    assert [n["label"] for n in narrowed["nodes"] if n["type"] == "organization"] == ["Vandelay AI"]
     assert not [n for n in narrowed["nodes"] if n["type"] == "person"]
     with pytest.raises(urllib.error.HTTPError) as err:
         get(served + "/graph.jsonx")
@@ -286,8 +287,8 @@ def test_bulk_status_and_domains_agree_with_the_per_node_functions(conn):
     from relay.graph import link
     from relay.graph.store import current_edges
 
-    stuut_world(conn)
-    abaka_world(conn)
+    acme_world(conn)
+    vandelay_world(conn)
     link.build(conn, since_days=3650, model=None)
     statuses, domains = _bulk_status_and_domains(conn, current_edges(conn, rel="ABOUT"))
     orgs_, opps = link.live_graph(conn)
@@ -340,7 +341,7 @@ def test_redacted_labels_are_placeholders_in_a_stable_order(worlds, conn):
     assert sorted(org.values()) == ["Company A", "Company B"]
     plain = graph_payload(conn)
     real = {n["id"]: n["label"] for n in by_type(plain, "organization")}
-    assert org[next(i for i, v in real.items() if v == "Abaka AI")] == "Company A"
+    assert org[next(i for i, v in real.items() if v == "Vandelay AI")] == "Company B"
     opp = {n["label"] for n in by_type(red, "opportunity")}
     assert all(re.fullmatch(r"Company [AB] · (application|role \d+|conversation)", x) for x in opp)
     assert sorted(n["label"] for n in by_type(red, "thread")) == sorted(
@@ -351,7 +352,7 @@ def test_redacted_labels_are_placeholders_in_a_stable_order(worlds, conn):
     assert {e["phrase"] for e in red["edges"] if e["rel"] == "CLOSES"} == {"rejection"}
     assert re.fullmatch(r"Person \d+", by_type(red, "person")[0]["label"])
     # same labels on a second load, and the company filter cannot probe real names
-    again = graph_payload(conn, redact=True, company="abaka")
+    again = graph_payload(conn, redact=True, company="vandelay")
     assert {n["label"] for n in again["nodes"]} == {n["label"] for n in red["nodes"]}
 
 
@@ -373,10 +374,10 @@ def test_redacted_and_film_flags_on_the_page():
 def test_redact_routes(served):
     _, _, page = get(served + "/graph?redact=1&film=1")
     assert "const REDACT = true, FILM = true;" in page
-    body = get(served + "/graph.json?redact=1&company=abaka")[2]
+    body = get(served + "/graph.json?redact=1&company=vandelay")[2]
     data = json.loads(body)
     assert data["stats"]["organizations"] == 2  # company filter ignored when redacted
-    assert "Abaka" not in body and "Stuut" not in body and "@" not in body
+    assert "Vandelay" not in body and "Acme" not in body and "@" not in body
     with pytest.raises(urllib.error.HTTPError) as err:
         get(served + "/graph.json?redact=1", headers={"Host": "evil.example"})
     assert err.value.code == 403

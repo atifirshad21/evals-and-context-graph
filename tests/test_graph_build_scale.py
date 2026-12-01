@@ -9,7 +9,7 @@ import psycopg
 import pytest
 from typer.testing import CliRunner
 
-from graph_world import abaka_world, stuut_world
+from graph_world import acme_world, vandelay_world
 from relay import repo
 from relay.graph import cli as graph_cli
 from relay.graph.link import build
@@ -39,8 +39,8 @@ def graph_rows(conn):
 
 @pytest.mark.parametrize("autocommit", [True, False])
 def test_cli_dry_run_prints_the_report_and_writes_nothing(fresh_db, conn, monkeypatch, autocommit):
-    stuut_world(conn)
-    abaka_world(conn)
+    acme_world(conn)
+    vandelay_world(conn)
     _, url = fresh_db
     cli_conn = psycopg.connect(url, autocommit=autocommit)
     monkeypatch.setattr(graph_cli.db, "connect", lambda: _Borrowed(cli_conn))
@@ -60,7 +60,7 @@ def test_cli_dry_run_prints_the_report_and_writes_nothing(fresh_db, conn, monkey
 
 @pytest.mark.parametrize("autocommit", [True, False])
 def test_cli_build_writes_in_both_modes(fresh_db, conn, monkeypatch, autocommit):
-    stuut_world(conn)
+    acme_world(conn)
     _, url = fresh_db
     cli_conn = psycopg.connect(url, autocommit=autocommit)
 
@@ -80,7 +80,7 @@ def test_cli_build_writes_in_both_modes(fresh_db, conn, monkeypatch, autocommit)
 
 
 def test_cli_prints_progress_to_stderr(conn, monkeypatch):
-    stuut_world(conn)
+    acme_world(conn)
     monkeypatch.setattr(graph_cli.db, "connect", lambda: _Borrowed(conn))
     monkeypatch.setattr("relay.graph.link.PROGRESS_EVERY", 1)
     result = runner.invoke(

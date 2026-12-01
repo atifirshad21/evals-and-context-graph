@@ -1,6 +1,6 @@
 """Precedents: past decisions in a similar situation, shown to the drafter (draft-v11).
 
-Selection is pure and tested on hand-built nodes; the database tests use the Stuut world of
+Selection is pure and tested on hand-built nodes; the database tests use the Acme world of
 the graph tests and check that nothing after the draft's `as_of` leaks into a precedent.
 No test calls a model.
 """
@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from graph_world import stuut_world
+from graph_world import acme_world
 from relay import repo
 from relay.drafting import context as ctx
 from relay.drafting.context import gather
@@ -63,13 +63,13 @@ def node(**kw) -> dg.DecisionNode:
 
 
 def ask(nodes, **kw):
-    """select_precedents for a recruiter follow-up on a Stuut application."""
+    """select_precedents for a recruiter follow-up on a Acme application."""
     args = {
         "thread_id": THREAD,
         "kind": "followup",
         "counterpart_group": "recruiter",
         "opportunity_id": OPP,
-        "org_label": "Stuut",
+        "org_label": "Acme",
         "opportunity_open": True,
         "trigger_text": "",
     }
@@ -88,8 +88,8 @@ def recruiter(**kw):
 
 
 def test_decisions_on_the_same_thread_are_excluded():
-    same = node(thread_id=THREAD, opportunity_id=OPP, org_label="Stuut")
-    other = node(opportunity_id=OPP, org_label="Stuut")
+    same = node(thread_id=THREAD, opportunity_id=OPP, org_label="Acme")
+    other = node(opportunity_id=OPP, org_label="Acme")
     assert ask([same, other]) == [other]
 
 
@@ -124,18 +124,18 @@ def test_same_group_and_same_kind_passes_the_gate_alone():
 
 
 def test_company_match_ignores_case_and_a_missing_company_never_matches():
-    assert ask([node(org_label="stuut ")], opportunity_id=None) != []
+    assert ask([node(org_label="acme ")], opportunity_id=None) != []
     assert ask([node(org_label=None)], opportunity_id=None, org_label=None) == []
 
 
 def test_ranking_opportunity_first_then_the_weights_add_up():
     by_opp = node(opportunity_id=OPP)  # 4
-    by_org = node(org_label="Stuut", opportunity_id=uuid4())  # 2
+    by_org = node(org_label="Acme", opportunity_id=uuid4())  # 2
     by_situation = recruiter()  # group 1 + kind 1 + status 0.5 = 2.5
     assert ask([by_situation, by_org, by_opp]) == [by_opp, by_situation, by_org]
     # a company match outranks a situation match that is only half there
     half = recruiter(open=False)  # group 1 + kind 1 = 2, and decided earlier than by_org
-    older = node(org_label="Stuut", opportunity_id=uuid4(), decided_at=day(5))
+    older = node(org_label="Acme", opportunity_id=uuid4(), decided_at=day(5))
     assert ask([half, older])[0] == older
 
 
@@ -178,9 +178,9 @@ def test_ties_go_to_the_more_recent_decision():
 
 def test_at_most_one_precedent_per_thread_the_best():
     thread = uuid4()
-    weak = node(thread_id=thread, org_label="Stuut", decided_at=day(9))
+    weak = node(thread_id=thread, org_label="Acme", decided_at=day(9))
     strong = node(thread_id=thread, opportunity_id=OPP, decided_at=day(2))
-    other = node(org_label="Stuut", opportunity_id=uuid4())
+    other = node(org_label="Acme", opportunity_id=uuid4())
     assert ask([weak, strong, other]) == [strong, other]
 
 
@@ -238,13 +238,13 @@ def test_change_text():
 def test_precedent_from_trims_and_an_accept_sends_the_draft():
     long = "word " * 300
     p = precedent_from(
-        node(label="accept", final_body=None, agent_draft=long, org_label="Stuut"),
+        node(label="accept", final_body=None, agent_draft=long, org_label="Acme"),
         "prec-1",
         long,
     )
     assert p.atif_sent.startswith("word") and p.atif_sent.endswith("[truncated]")
     assert len(p.atif_sent) < 520 and len(p.agent_draft) < 520 and len(p.they_wrote) < 420
-    assert (p.tag, p.org_label, p.change) == ("prec-1", "Stuut", "sent as drafted")
+    assert (p.tag, p.org_label, p.change) == ("prec-1", "Acme", "sent as drafted")
     assert p.worked is None and p.outcome_text == "outcome not known yet"
 
 
@@ -296,13 +296,13 @@ def _outcome(conn, thread, draft, kind, at):
 
 @pytest.fixture
 def world(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     build(conn, now=NOW)
     return w
 
 
 def _for_t2(conn, w, as_of, **kw):
-    """The precedents for a reply on t2 (an Stuut application thread) at `as_of`."""
+    """The precedents for a reply on t2 (an Acme application thread) at `as_of`."""
     return precedents_for(
         conn,
         w.t2.id,
@@ -310,7 +310,7 @@ def _for_t2(conn, w, as_of, **kw):
         kind="reply",
         counterpart_group=None,
         opportunity_id=None,
-        org_label="Stuut",
+        org_label="Acme",
         opportunity_open=True,
         trigger_text="update on your application",
         **kw,
@@ -325,7 +325,7 @@ def test_a_precedent_carries_the_trigger_both_texts_the_change_and_the_outcome(c
     (p,) = _for_t2(conn, w, day(6))
 
     assert p.tag == "prec-1" and p.decision_id == decision.id and p.draft_id == draft.id
-    assert p.org_label == "Stuut" and p.decided_at == day(1.5)
+    assert p.org_label == "Acme" and p.decided_at == day(1.5)
     assert "next steps for the role" in p.they_wrote
     assert (p.agent_draft, p.atif_sent) == ("What the agent wrote.", "What I sent.")
     assert p.change == "missing context"
@@ -390,7 +390,7 @@ def test_the_gather_fills_trajectory_items_and_the_prompt(conn, world):
     assert "opportunity open" in tags["prec-1"]
     user = build_payload(bundle, "reply").user
     block = user.split("<precedents", 1)[1].split("</precedents>")[0]
-    assert 'tag="prec-1"' in block and 'company="Stuut"' in block
+    assert 'tag="prec-1"' in block and 'company="Acme"' in block
     assert "<they_wrote>" in block and "next steps for the role" in block
     assert "<agent_draft>\nWhat the agent wrote.\n</agent_draft>" in block
     assert "<user_sent>\nWhat I sent.\n</user_sent>" in block
@@ -459,7 +459,7 @@ def _precedent(**kw) -> Precedent:
         "tag": "prec-1",
         "decision_id": uuid4(),
         "decided_at": day(2),
-        "org_label": "Stuut",
+        "org_label": "Acme",
         "opportunity_label": "BDR",
         "situation_text": "recruiter, follow-up, opportunity open, 9 days quiet",
         "they_wrote": "Can you send your availability?",
@@ -481,7 +481,7 @@ def test_the_block_renders_each_precedent_and_none_otherwise():
 
     xml = _precedent_xml(_precedent())
     assert xml.startswith('<precedent tag="prec-1" date="2026-09-03"')
-    assert 'company="Stuut"' in xml
+    assert 'company="Acme"' in xml
     assert 'situation="recruiter, follow-up, opportunity open, 9 days quiet"' in xml
     assert 'outcome="they replied after 2 days"' in xml
     assert "<they_wrote>\nCan you send your availability?\n</they_wrote>" in xml

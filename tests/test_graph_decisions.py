@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from typer.testing import CliRunner
 
-from graph_world import ASHBY, RAE, abaka_world, accounts, headers, stuut_world
+from graph_world import ASHBY, RAE, accounts, acme_world, headers, vandelay_world
 from relay import repo
 from relay.graph import cli as graph_cli
 from relay.graph import decisions as dg
@@ -60,7 +60,7 @@ def _outcome(conn, thread, draft, kind, at, message=None):
 
 
 def _world(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     build(conn, now=NOW)
     return w
 
@@ -83,7 +83,7 @@ def test_node_is_on_its_thread_and_about_the_opportunity_linked_at_decision_time
     node = _node(conn, decision)
 
     assert node.thread_id == w.t1.id and node.account_email == w.me.email
-    assert node.opportunity_id is not None and node.org_label == "Stuut"
+    assert node.opportunity_id is not None and node.org_label == "Acme"
     edges = dg.decision_edges(node)
     assert ("ON", "thread", str(w.t1.id)) in edges
     assert ("ABOUT", "opportunity", str(node.opportunity_id)) in edges
@@ -208,15 +208,15 @@ def test_an_open_opportunity_closed_within_14_days_makes_rejected(conn):
 
 def test_a_closure_beyond_14_days_does_not_count(conn):
     me, _ = accounts(conn)
-    first = add_thread(conn, me, "late-1", "Stuut - Business Development Representative (BDR)")
-    add_message(conn, me, first, "late1-a", "inbound", day(0), "Thanks for applying to Stuut.",
+    first = add_thread(conn, me, "late-1", "Acme - Business Development Representative (BDR)")
+    add_message(conn, me, first, "late1-a", "inbound", day(0), "Thanks for applying to Acme.",
                 from_email=RAE, to_emails=[me.email])  # fmt: skip
     add_message(conn, me, first, "late1-b", "outbound", day(1), "Thank you.", to_emails=[RAE])
-    last = add_thread(conn, me, "late-2", "Stuut Application Update")
+    last = add_thread(conn, me, "late-2", "Acme Application Update")
     add_message(
         conn, me, last, "late2-a", "inbound", day(30),
         "After review we have decided not to move forward with your application.",
-        from_email=ASHBY, to_emails=[me.email], raw=headers("Stuut via Ashby <" + ASHBY + ">"),
+        from_email=ASHBY, to_emails=[me.email], raw=headers("Acme via Ashby <" + ASHBY + ">"),
     )  # fmt: skip
     build(conn, now=day(40))
     _, decision = _decide(conn, first, at=day(1.5))
@@ -360,10 +360,12 @@ def test_nothing_is_written(conn):
 
 
 def test_the_loaded_graph_answers_like_link_py(conn):
-    stuut = stuut_world(conn)
-    abaka = abaka_world(conn)
+    acme = acme_world(conn)
+    vandelay = vandelay_world(conn)
     build(conn, now=NOW)
-    threads = [stuut.t1, stuut.t2, stuut.t3, stuut.t4, abaka.t1, abaka.t2, abaka.t3, abaka.t4]
+    threads = [
+        acme.t1, acme.t2, acme.t3, acme.t4, vandelay.t1, vandelay.t2, vandelay.t3, vandelay.t4
+    ]
     graph = dg._Graph.load(conn, {t.id for t in threads})
     opps = {r[0] for r in conn.execute("select id from graph_nodes where kind = 'opportunity'")}
     assert opps
@@ -407,7 +409,7 @@ def test_cli_lists_and_counts(conn, monkeypatch):
     assert listing.exit_code == 0, listing.output
     lines = listing.output.strip().splitlines()
     assert len(lines) == 2 and lines[0].startswith("2026-09-15")
-    assert "Stuut" in lines[0] and "edit" in lines[0] and "style_tone" in lines[0]
+    assert "Acme" in lines[0] and "edit" in lines[0] and "style_tone" in lines[0]
     assert lines[0].rstrip().endswith("rejected") and lines[1].rstrip().endswith("rejected")
     assert stats.exit_code == 0, stats.output
     assert "decisions: 2" in stats.output and "rejected 2" in stats.output

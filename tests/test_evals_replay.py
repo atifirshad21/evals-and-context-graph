@@ -1095,7 +1095,7 @@ def _precedent(worked_out, tag="prec-1"):
     from relay.drafting.precedents import Precedent
 
     return Precedent(
-        tag=tag, decision_id=uuid4(), decided_at=day(0.5), org_label="Stuut",
+        tag=tag, decision_id=uuid4(), decided_at=day(0.5), org_label="Acme",
         opportunity_label=None, situation_text="recruiter, reply", they_wrote="PREC-THEY-WROTE",
         agent_draft="a", atif_sent="s", change="style tone", outcome_text="they replied",
         worked=worked_out,

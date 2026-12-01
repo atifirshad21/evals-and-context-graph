@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 from typer.testing import CliRunner
 
-from graph_world import accounts, stuut_world
+from graph_world import accounts, acme_world
 from relay.graph import cli as graph_cli
 from relay.graph.link import (
     Linker,
@@ -337,7 +337,7 @@ def test_a_conversation_stays_separate_when_there_are_two_applications(conn):
 
 
 def test_relink_retracts_a_closes_edge_the_patterns_no_longer_match(conn, monkeypatch):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     build(conn, now=NOW)
     assert closure(conn, w.t3.id) is not None
     monkeypatch.setattr(closed, "REJECTION_PATTERNS", ())
@@ -382,7 +382,7 @@ def test_relink_moves_a_thread_off_a_stale_opportunity_and_show_hides_the_orphan
 
 
 def test_relink_unlinks_a_thread_that_no_longer_belongs(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     build(conn, now=NOW)
     assert opportunity_for_thread(conn, w.t2.id) is not None
     conn.execute(
@@ -396,7 +396,7 @@ def test_relink_unlinks_a_thread_that_no_longer_belongs(conn):
 
 
 def test_relink_cli_flag(conn, monkeypatch):
-    stuut_world(conn)
+    acme_world(conn)
     monkeypatch.setattr(graph_cli.db, "connect", lambda: _Borrowed(conn))
     runner.invoke(graph_cli.app, ["build", "--no-model", "--since-days", "5000"])
     result = runner.invoke(

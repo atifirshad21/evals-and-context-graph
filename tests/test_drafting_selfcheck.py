@@ -606,7 +606,7 @@ def _precedent(sent=PRECEDENT_SENT, draft=PRECEDENT_DRAFT) -> Precedent:
     from uuid import uuid4
 
     return Precedent(
-        tag="prec-1", decision_id=uuid4(), decided_at=day(1), org_label="Stuut",
+        tag="prec-1", decision_id=uuid4(), decided_at=day(1), org_label="Acme",
         opportunity_label=None, situation_text="recruiter, reply", they_wrote="Hello",
         agent_draft=draft, atif_sent=sent, change="style tone", outcome_text="no reply",
         worked=False,

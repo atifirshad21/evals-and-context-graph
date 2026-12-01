@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 from typer.testing import CliRunner
 
-from graph_world import RAE, abaka_world, stuut_world
+from graph_world import RAE, acme_world, vandelay_world
 from relay import watch
 from relay.cli import app as root_app
 from relay.graph import cli as graph_cli
@@ -41,7 +41,7 @@ def test_graph_help_lists_the_three_commands():
 
 
 def test_build_dry_run_writes_nothing(borrowed):
-    stuut_world(borrowed)
+    acme_world(borrowed)
     result = runner.invoke(
         graph_cli.app, ["build", "--dry-run", "--no-model", "--since-days", WIDE]
     )
@@ -52,7 +52,7 @@ def test_build_dry_run_writes_nothing(borrowed):
 
 
 def test_build_writes_and_honours_the_mailbox(borrowed):
-    w = stuut_world(borrowed)
+    w = acme_world(borrowed)
     result = runner.invoke(
         graph_cli.app, ["build", "--no-model", "--email", w.me2.email, "--since-days", WIDE]
     )
@@ -62,7 +62,7 @@ def test_build_writes_and_honours_the_mailbox(borrowed):
 
 
 def test_build_uses_the_model_unless_told_not_to(borrowed, monkeypatch):
-    w = abaka_world(borrowed)
+    w = vandelay_world(borrowed)
 
     class Stub:
         model_name = "stub-cli"
@@ -71,7 +71,7 @@ def test_build_uses_the_model_unless_told_not_to(borrowed, monkeypatch):
         def invoke(self, payload):
             Stub.calls += 1
             return OpportunityChoice(
-                opportunity_key="abaka|application|expert operations", reason="r"
+                opportunity_key="vandelay|application|expert operations", reason="r"
             )
 
     monkeypatch.setattr(graph_cli, "make_opportunity_model", lambda: Stub())
@@ -82,7 +82,7 @@ def test_build_uses_the_model_unless_told_not_to(borrowed, monkeypatch):
 
 
 def test_no_model_never_builds_one(borrowed, monkeypatch):
-    abaka_world(borrowed)
+    vandelay_world(borrowed)
 
     def boom():
         raise AssertionError("no model wanted")
@@ -93,34 +93,34 @@ def test_no_model_never_builds_one(borrowed, monkeypatch):
     assert "model_calls=0" in result.output
 
 
-def test_show_prints_the_stuut_neighbourhood_without_bodies(borrowed):
-    w = stuut_world(borrowed)
+def test_show_prints_the_acme_neighbourhood_without_bodies(borrowed):
+    w = acme_world(borrowed)
     pid = borrowed.execute(
         "insert into people (name) values ('Rae Stone') returning id"
     ).fetchone()[0]
     borrowed.execute("insert into person_emails (email, person_id) values (%s, %s)", (RAE, pid))
     build(borrowed, now=day(20))
-    result = runner.invoke(graph_cli.app, ["show", "--company", "Stuut"])
+    result = runner.invoke(graph_cli.app, ["show", "--company", "Acme"])
     assert result.exit_code == 0, result.output
     out = result.output
-    assert out.startswith("Stuut  [stuut]")
-    assert "domains: stuut.co" in out
+    assert out.startswith("Acme  [acme]")
+    assert "domains: acme.co" in out
     assert (
         "application: Business Development Representative  "
         '(closed 2026-09-13: "decided not to move forward")' in out
     )
-    assert f"2026-09-13  {w.me.email}  Stuut Application Update" in out
-    assert f"2026-09-11  {w.me2.email}  BDR (a16Z)" in out
-    assert "Rae Stone <rae@stuut.co>" in out
+    assert f"2026-09-13  {w.me.email}  Acme Application Update" in out
+    assert f"2026-09-11  {w.me2.email}  BDR (Hooli)" in out
+    assert "Rae Stone <rae@acme.co>" in out
     assert "Thursday works for me" not in out and "After review we" not in out  # no bodies
 
 
 def test_show_by_thread_substring_and_errors(borrowed):
-    abaka_world(borrowed)
+    vandelay_world(borrowed)
     build(borrowed, now=day(20))
     result = runner.invoke(graph_cli.app, ["show", "--thread", "expert operations"])
     assert result.exit_code == 0, result.output
-    assert result.output.startswith("Abaka AI  [abaka]")
+    assert result.output.startswith("Vandelay AI  [vandelay]")
     assert "application: Research Program Associate  (closed 2026-09-10" in result.output
     assert "application: Expert Operations  (open)" in result.output
     assert runner.invoke(graph_cli.app, ["show", "--company", "Nope"]).exit_code == 1
@@ -130,8 +130,8 @@ def test_show_by_thread_substring_and_errors(borrowed):
 
 
 def test_stats(borrowed):
-    stuut_world(borrowed)
-    abaka_world(borrowed)
+    acme_world(borrowed)
+    vandelay_world(borrowed)
     build(borrowed, now=day(20))
     result = runner.invoke(graph_cli.app, ["stats"])
     assert result.exit_code == 0, result.output
@@ -153,7 +153,7 @@ def run_cycle(conn, **kw):
 
 
 def test_the_watch_cycle_links_before_the_followup_check_and_logs(borrowed, monkeypatch):
-    stuut_world(borrowed)
+    acme_world(borrowed)
     order = []
     monkeypatch.setattr(
         watch, "link_recent_threads",
@@ -171,7 +171,7 @@ def test_the_watch_cycle_links_before_the_followup_check_and_logs(borrowed, monk
 
 
 def test_the_real_step_links_the_threads_that_got_mail(borrowed, monkeypatch):
-    w = stuut_world(borrowed)
+    w = acme_world(borrowed)
     monkeypatch.setattr(watch, "link_recent_threads", link_recent_threads)
     report = run_cycle(borrowed, since_days=30)
     assert (report.graph_linked, report.graph_closures) == (3, 1)  # the mailbox me, three threads
@@ -184,7 +184,7 @@ def test_the_real_step_links_the_threads_that_got_mail(borrowed, monkeypatch):
 
 
 def test_a_graph_failure_is_reported_and_does_not_stop_the_cycle(borrowed, monkeypatch):
-    stuut_world(borrowed)
+    acme_world(borrowed)
     seen = []
 
     def boom(c, email, **kw):

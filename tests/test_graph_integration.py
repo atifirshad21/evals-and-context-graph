@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from graph_world import RAE, stuut_world
+from graph_world import RAE, acme_world
 from relay import repo
 from relay.drafting import cli as drafting_cli
 from relay.drafting.context import gather
@@ -32,7 +32,7 @@ CLOSED_DAY = "2026-09-13"  # day(12)
 
 
 def built(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     build(conn, now=NOW)
     return w
 
@@ -41,12 +41,12 @@ def built(conn):
 
 
 def test_skip_reason_names_the_sibling_thread(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     assert skip_reason(conn, w.t3.id) is None
     build(conn, now=NOW)
     assert skip_reason(conn, w.t3.id) == (
         "closed",
-        'closed in "Stuut Application Update": decided not to move forward',
+        'closed in "Acme Application Update": decided not to move forward',
     )
     # the thread that holds the rejection reports the bare phrase
     assert skip_reason(conn, w.t4.id) == ("closed", "decided not to move forward")
@@ -55,7 +55,7 @@ def test_skip_reason_names_the_sibling_thread(conn):
 
 
 def test_audit_splits_closed_this_thread_from_closed_via_a_linked_thread(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     own = add_thread(conn, w.me2, "own-closed", "Role at Initech")
     add_message(conn, w.me2, own, "oc-1", "inbound", day(1), "We regret to inform you.",
                 from_email="hr@initech.com", to_emails=[w.me2.email])  # fmt: skip
@@ -77,7 +77,7 @@ def test_audit_splits_closed_this_thread_from_closed_via_a_linked_thread(conn):
         ("closed", True),  # day 13, through the linked thread
     ]
     text = audit_text(rows)
-    assert 'closed in "Stuut Application Update": decided not to move forward' in text
+    assert 'closed in "Acme Application Update": decided not to move forward' in text
     assert text.splitlines()[-1] == (
         "3 follow-up draft(s): closed (this thread) 1, closed (linked thread) 1, capped 0, "
         "allowed 1 under today's rules"
@@ -94,7 +94,7 @@ def test_a_closure_after_the_draft_does_not_block_its_audit(conn):
 
 
 def test_pending_candidates_drops_a_followup_closed_through_a_sibling(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     repo.insert_triage_decision(
         conn,
         TriageDecision(message_id=w.last.id, account_id=w.me2.id, label="draft_followup",
@@ -116,7 +116,7 @@ def test_followups_module_exposes_the_closed_detail_helper(conn):
 
 
 def test_a_thread_outside_the_graph_has_no_opportunity_block(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     bundle = gather(conn, w.t3.id)
     assert bundle.opportunity is None
     payload = build_payload(bundle, "reply")
@@ -130,13 +130,13 @@ def test_the_bundle_carries_the_opportunity_with_siblings_and_status(conn):
     o = bundle.opportunity
     assert (o.label, o.org, o.kind) == (
         "Business Development Representative",
-        "Stuut",
+        "Acme",
         "application",
     )
     assert (
         o.closed
         and o.closed_phrase == "decided not to move forward"
-        and o.closed_in_subject == ("Stuut Application Update")
+        and o.closed_in_subject == ("Acme Application Update")
     )
     assert [s.thread_id for s in o.siblings] == [w.t4.id, w.t2.id, w.t1.id]  # not t3 itself
     assert o.status_text() == f'closed on {CLOSED_DAY}: "decided not to move forward"'
@@ -172,17 +172,17 @@ def test_prompt_has_the_opportunity_block_after_the_counterpart(conn):
     assert DRAFT_PROMPT_VERSION == "draft-v11" and payload.prompt_version == "draft-v11"
     block = user.split('<opportunity tag="opp-1"', 1)[1].split("</opportunity>")[0]
     assert "label: Business Development Representative" in block
-    assert "organization: Stuut" in block
+    assert "organization: Acme" in block
     assert (
         f'status: closed on {CLOSED_DAY}: "decided not to move forward" '
-        '(in "Stuut Application Update")' in block
+        '(in "Acme Application Update")' in block
     )
     assert "other threads about it (3):" in block
     assert (
-        f'"Stuut - Business Development Representative (BDR) - Next Steps" '
+        f'"Acme - Business Development Representative (BDR) - Next Steps" '
         f"({w.me.email}; last message from you)" in block
     )
-    assert f'"Stuut Application Update" ({w.me.email}; last message from them)' in block
+    assert f'"Acme Application Update" ({w.me.email}; last message from them)' in block
     assert user.index("</counterpart>") < user.index("<opportunity") < user.index("<thread ")
     assert (
         CLOSED_LINKED_INSTRUCTION.format(phrase="decided not to move forward")
@@ -260,7 +260,7 @@ def test_card_has_one_opportunity_line_under_the_round_header(conn):
     lines = desc.splitlines()
     header = next(i for i, line in enumerate(lines) if "round 1 of" in line)
     assert lines[header + 2] == (
-        "Opportunity: Business Development Representative (Stuut), "
+        "Opportunity: Business Development Representative (Acme), "
         f'closed on {CLOSED_DAY}: "decided not to move forward", 3 other threads'
     )
     assert desc.count("Opportunity:") == 1
@@ -270,16 +270,16 @@ def test_card_line_for_an_open_opportunity_with_one_other_thread(conn):
     w = built(conn)
     add_message(conn, w.me, w.t1, "st1-late", "inbound", day(15), "Can we talk?", from_email=RAE,
                 to_emails=[w.me.email])  # fmt: skip
-    only = add_thread(conn, w.me, "st-solo", "Stuut - Business Development Representative - Intro")
+    only = add_thread(conn, w.me, "st-solo", "Acme - Business Development Representative - Intro")
     add_message(conn, w.me, only, "solo-a", "inbound", day(16), "Hello again, about your interview",
                 from_email=RAE, to_emails=[w.me.email])  # fmt: skip
     from relay.graph.link import link_thread
 
     link_thread(conn, only.id)
     desc = card(gather(conn, only.id, as_of=NOW))
-    assert "Opportunity: Business Development Representative (Stuut), open, 4 other threads" in desc
+    assert "Opportunity: Business Development Representative (Acme), open, 4 other threads" in desc
 
 
 def test_card_without_a_linked_opportunity_is_unchanged(conn):
-    w = stuut_world(conn)
+    w = acme_world(conn)
     assert "Opportunity:" not in card(gather(conn, w.t3.id))
